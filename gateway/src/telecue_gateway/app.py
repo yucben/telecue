@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from telecue_gateway.config import SlowChannelCircuitBreaker
 from telecue_gateway.domain import (
     CueGenerationRequest,
     LatencyTelemetry,
@@ -18,21 +19,55 @@ from telecue_gateway.domain import (
 from telecue_gateway.fast_cue import FastCueConfig, FastCueCoordinator
 from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
 from telecue_gateway.privacy import PrivacySafeLogger
+from telecue_gateway.review import (
+    MarkdownExportRequest,
+    SellerReviewRequest,
+    SellerReviewResponse,
+    SlowSummaryProvider,
+    generate_seller_review,
+    render_review_markdown,
+)
 
 
 def create_app(
     asr_provider: StreamingAsrProvider,
     llm_provider: LlmProvider,
     fast_cue_config: FastCueConfig | None = None,
+    slow_summary_provider: SlowSummaryProvider | None = None,
+    slow_circuit_breaker: SlowChannelCircuitBreaker | None = None,
     logger: PrivacySafeLogger | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Telecue Gateway", version="0.1.0")
     safe_logger = logger or PrivacySafeLogger()
     cue_cfg = fast_cue_config or FastCueConfig()
+    breaker = slow_circuit_breaker or SlowChannelCircuitBreaker()
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "telecue-gateway"}
+
+    @app.post("/api/v1/sessions/{session_id}/review", response_model=SellerReviewResponse)
+    async def create_session_review(
+        session_id: str,
+        payload: SellerReviewRequest,
+    ) -> SellerReviewResponse:
+        normalized = payload.model_copy(update={"session_id": session_id})
+        return await generate_seller_review(
+            normalized,
+            slow_provider=slow_summary_provider,
+            circuit_breaker=breaker,
+            logger=safe_logger,
+        )
+
+    @app.post("/api/v1/sessions/{session_id}/export-markdown")
+    async def export_session_markdown(
+        session_id: str,
+        payload: MarkdownExportRequest,
+    ) -> dict[str, str]:
+        review = payload.review.model_copy(update={"session_id": session_id})
+        markdown = render_review_markdown(review, session_title=payload.session_title)
+        safe_logger.log("seller_review_exported", session_id=session_id)
+        return {"session_id": session_id, "markdown": markdown}
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
