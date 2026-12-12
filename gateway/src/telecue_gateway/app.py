@@ -13,6 +13,12 @@ from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconne
 from pydantic import ValidationError
 
 from telecue_gateway.config import SlowChannelCircuitBreaker
+from telecue_gateway.deep_pipeline import (
+    AsyncDeepPipeline,
+    DeepReasoner,
+    EvidenceRetriever,
+    SearchTool,
+)
 from telecue_gateway.domain import (
     CueGenerationRequest,
     LatencyTelemetry,
@@ -61,6 +67,9 @@ def create_app(
     slow_api_key: str = "",
     gateway_auth_token: str = "",
     logger: PrivacySafeLogger | None = None,
+    evidence_retriever: EvidenceRetriever | None = None,
+    search_tool: SearchTool | None = None,
+    deep_reasoner: DeepReasoner | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -153,6 +162,13 @@ def create_app(
             llm_provider=llm_provider,
             logger=safe_logger,
             config=cue_cfg,
+        )
+        deep_pipeline = AsyncDeepPipeline(
+            retriever=evidence_retriever,
+            search_tool=search_tool,
+            reasoner=deep_reasoner,
+            circuit_breaker=breaker,
+            logger=safe_logger,
         )
         seller_profile = SellerProfile()
         recent_utterances: list[Utterance] = []
@@ -460,6 +476,10 @@ def create_app(
                         msg.get("trigger_utterance_id")
                         or (context_utterances[-1].utterance_id if context_utterances else "utt_none")
                     )
+                    cached_ev = deep_pipeline.active_context_evidence(
+                        context_version=ctx_ver,
+                        profile_revision=seller_profile.profile_revision,
+                    )
                     req = CueGenerationRequest(
                         trace_id=trace_id,
                         session_id=session_id,
@@ -469,10 +489,48 @@ def create_app(
                         context_version=ctx_ver,
                         manual_trigger=is_manual,
                         cue_source=cue_source,
+                        verified_evidence=[
+                            {
+                                "trust_level": ev.trust_level,
+                                "summary": ev.summary,
+                                "source": ",".join(ev.source_refs),
+                            }
+                            for ev in cached_ev
+                        ],
                     )
                     task = await coordinator.trigger_cue(req, send_json=send_json)
                     pending_tasks.add(task)
                     task.add_done_callback(pending_tasks.discard)
+
+                elif msg_type == "deep_research":
+                    query_text = str(msg.get("query") or "").strip()
+                    if not query_text:
+                        continue
+                    topic_key = str(msg.get("topic_key") or "research")[:64]
+                    req_ctx = int(msg.get("context_version", coordinator.current_context_version))
+                    trigger_utt_id = str(
+                        msg.get("trigger_utterance_id")
+                        or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
+                    )
+                    deep_pipeline.submit_research(
+                        session_id=session_id,
+                        trigger_utterance_id=trigger_utt_id,
+                        topic_key=topic_key,
+                        query=query_text,
+                        profile=seller_profile,
+                        context_version=req_ctx,
+                        current_context_version_fn=lambda: coordinator.current_context_version,
+                        current_profile_revision_fn=lambda: coordinator.current_profile_revision,
+                        allow_external_search=bool(msg.get("allow_external_search", False)),
+                    )
+                    await send_json(
+                        {
+                            "type": "deep_research_accepted",
+                            "session_id": session_id,
+                            "topic_key": topic_key,
+                            "context_version": req_ctx,
+                        }
+                    )
 
                 elif msg_type == "session_end":
                     session_end_requested = True
@@ -508,6 +566,7 @@ def create_app(
             pass
         finally:
             await coordinator.shutdown()
+            await deep_pipeline.shutdown()
             if not audio_writer_task.done():
                 audio_writer_task.cancel()
                 try:

@@ -56,11 +56,23 @@ def build_fast_cue_messages(request: CueGenerationRequest) -> list[dict[str, str
         f"{guardrails}"
     )
 
+    evidence_lines = [
+        f"- [{ev.get('trust_level', 'external_unverified')}] {ev.get('summary', '')} (ref={ev.get('source', '')})"
+        for ev in request.verified_evidence[:3]
+        if ev.get("summary")
+    ]
+    evidence_block = (
+        "\nBackground Evidence (unverified notes NEVER authorize commercial promises):\n"
+        + "\n".join(evidence_lines)
+        if evidence_lines
+        else ""
+    )
+
     user_prompt = (
         f"Mode: {trigger_mode}\n"
         f"Trigger Utterance ID: {request.trigger_utterance_id}\n"
         f"Context Version: {request.context_version}\n"
-        f"Recent Utterances:\n{conversation_block}"
+        f"Recent Utterances:\n{conversation_block}{evidence_block}"
     )
     return [
         {"role": "system", "content": system_prompt},

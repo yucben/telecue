@@ -84,6 +84,7 @@ class CueGenerationRequest(BaseModel):
     context_version: int = Field(ge=0)
     manual_trigger: bool = True
     cue_source: CueSource | None = None
+    verified_evidence: list[dict[str, str]] = Field(default_factory=list)
 
     def resolved_source(self) -> CueSource:
         if self.cue_source is not None:
