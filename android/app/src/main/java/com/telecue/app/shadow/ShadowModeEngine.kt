@@ -7,6 +7,7 @@ import com.telecue.app.data.db.ShadowLogEntity
 import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.SellerProfile
+import com.telecue.app.domain.SpeakerRole
 import kotlin.math.max
 import kotlin.math.min
 
@@ -51,8 +52,8 @@ object ShadowAutoGateEvaluator {
 }
 
 /**
- * Aligns VAD speech segments to Utterance timestamps and writes shadow-mode voiceprint and
- * auto-gating records to Room without ever driving live Cue rendering or auto-confirming commitments.
+ * Aligns VAD speech segments (using stream-relative transmitted PCM offsets matching ASR timestamps)
+ * and writes shadow-mode voiceprint and auto-gating records to Room without ever driving live Cues.
  */
 class ShadowModeCoordinator(
     private val shadowLogDao: ShadowLogDao,
@@ -62,6 +63,10 @@ class ShadowModeCoordinator(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val recentSegments = ArrayDeque<SpeechSegment>()
+
+    fun resetForNewSession() {
+        recentSegments.clear()
+    }
 
     fun recordSpeechSegment(segment: SpeechSegment) {
         recentSegments.addLast(segment)
@@ -75,7 +80,7 @@ class ShadowModeCoordinator(
         val profile = sellerProfileRepository.loadOrDefault()
         val enrolled = sellerProfileRepository.loadVoiceprintEmbedding()
 
-        // 1. Align VAD segment by maximum temporal overlap
+        // Align stream-relative ASR offsets against transmitted VAD stream offsets (P1-11).
         val aligned = findBestOverlappingSegment(utterance.startMs, utterance.endMs)
         val durationMs = max(0L, utterance.endMs - utterance.startMs)
         val match = if (aligned != null) {
@@ -87,7 +92,7 @@ class ShadowModeCoordinator(
             )
         } else {
             VoiceprintMatchResult(
-                role = com.telecue.app.domain.SpeakerRole.UNCERTAIN,
+                role = SpeakerRole.UNCERTAIN,
                 confidence = 0f,
                 reason = "no_aligned_segment",
             )
@@ -112,7 +117,6 @@ class ShadowModeCoordinator(
             ),
         )
 
-        // 2. Shadow auto-gate evaluation (logged ONLY; never offered to CueArbiter)
         val gate = ShadowAutoGateEvaluator.evaluate(utterance.text, profile)
         shadowLogDao.insert(
             ShadowLogEntity(
@@ -129,11 +133,14 @@ class ShadowModeCoordinator(
         )
     }
 
-    private fun findBestOverlappingSegment(startMs: Long, endMs: Long): SpeechSegment? {
+    private fun findBestOverlappingSegment(asrStartMs: Long, asrEndMs: Long): SpeechSegment? {
         var best: SpeechSegment? = null
         var bestOverlap = 0L
         for (seg in recentSegments) {
-            val overlap = min(seg.endMs, endMs) - max(seg.startMs, startMs)
+            // Prefer stream-relative overlap (compatible with DashScope & Mock ASR begin_time/end_time).
+            val streamOverlap = min(seg.streamEndMs, asrEndMs) - max(seg.streamStartMs, asrStartMs)
+            val wallOverlap = min(seg.endMs, asrEndMs) - max(seg.startMs, asrStartMs)
+            val overlap = max(streamOverlap, wallOverlap)
             if (overlap > bestOverlap) {
                 bestOverlap = overlap
                 best = seg

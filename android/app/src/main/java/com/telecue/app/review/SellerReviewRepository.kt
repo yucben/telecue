@@ -47,9 +47,16 @@ interface ReviewGatewayApi {
 }
 
 class OkHttpReviewGatewayApi(
-    private val baseHttpUrl: String,
+    private val baseHttpUrlProvider: () -> String,
+    private val authTokenProvider: () -> String = { "" },
     private val httpClient: OkHttpClient = OkHttpClient(),
 ) : ReviewGatewayApi {
+    constructor(
+        baseHttpUrl: String,
+        authToken: String = "",
+        httpClient: OkHttpClient = OkHttpClient(),
+    ) : this({ baseHttpUrl }, { authToken }, httpClient)
+
     private val json = Json { ignoreUnknownKeys = true }
 
     override suspend fun fetchReview(
@@ -58,7 +65,31 @@ class OkHttpReviewGatewayApi(
         cues: List<CueEntity>,
         profile: SellerProfile,
     ): SessionReviewData? = withContext(Dispatchers.IO) {
-        val bodyJson = buildJsonObject {
+        val bodyJson = buildReviewRequestJson(sessionId, utterances, cues, profile)
+        val reqBuilder = Request.Builder()
+            .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/review")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                parseReviewPayload(sessionId, raw)
+            }
+        }.getOrNull()
+    }
+
+    internal fun buildReviewRequestJson(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+        profile: SellerProfile,
+    ): String =
+        buildJsonObject {
             put("session_id", sessionId)
             put(
                 "utterances",
@@ -79,6 +110,43 @@ class OkHttpReviewGatewayApi(
                 },
             )
             put(
+                "cues",
+                buildJsonArray {
+                    cues.forEach { c ->
+                        val cat = when (c.category) {
+                            "CONCEPT_DECODE" -> "concept_decode"
+                            "REQUIREMENT_PROBE" -> "requirement_probe"
+                            else -> "blind_spot_rescue"
+                        }
+                        val src = when (c.source) {
+                            "AUTO_SHADOW" -> "auto_shadow"
+                            "AUTO_LIVE" -> "auto_live"
+                            else -> "manual"
+                        }
+                        add(
+                            buildJsonObject {
+                                put("trace_id", c.traceId)
+                                put("cue_id", c.cueId)
+                                put("trigger_utterance_id", c.triggerUtteranceId)
+                                put("topic_key", c.topicKey)
+                                put("category", cat)
+                                put("priority", c.priority.coerceIn(1, 100))
+                                put("context_version", c.contextVersion)
+                                put("expires_at_ms", c.expiresAtMs)
+                                put(
+                                    "lines",
+                                    buildJsonArray {
+                                        add(c.line1.ifBlank { "Cue" })
+                                        if (c.line2.isNotBlank()) add(c.line2)
+                                    },
+                                )
+                                put("source", src)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
                 "seller_profile",
                 buildJsonObject {
                     put("owner_name", profile.ownerName)
@@ -91,20 +159,6 @@ class OkHttpReviewGatewayApi(
                 },
             )
         }.toString()
-
-        val req = Request.Builder()
-            .url("${baseHttpUrl.trimEnd('/')}/api/v1/sessions/$sessionId/review")
-            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        runCatching {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val raw = resp.body?.string() ?: return@use null
-                parseReviewPayload(sessionId, raw)
-            }
-        }.getOrNull()
-    }
 
     internal fun parseReviewPayload(sessionId: String, raw: String): SessionReviewData? {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
@@ -154,8 +208,10 @@ class SellerReviewRepository(
             val profile = profileRepository.loadOrDefault()
             val refreshed = onlineApi.fetchReview(sessionId, utterances, cues, profile)
             if (refreshed != null) {
-                persist(refreshed)
-                return refreshed
+                // Preserve prior Owner confirmation/rejection decisions matched by stable source evidence (P1-13).
+                val merged = mergePreservingDecisions(cached, refreshed)
+                persist(merged)
+                return merged
             }
         }
         if (cached != null) return cached
@@ -188,23 +244,49 @@ class SellerReviewRepository(
         cueDao.listUnreviewedDismissed(sessionId)
 
     /**
-     * Approves a dismissed Cue suggestion into SellerProfile.knownTopics AFTER explicit Owner confirmation,
-     * returning the prior SellerProfile snapshot to support immediate one-tap undo.
+     * Approves a dismissed Cue topic into SellerProfile.knownTopics AFTER explicit Owner confirmation.
+     * Returns the added topic key (or null if already present) so undo removes ONLY that topic without
+     * clobbering unrelated later manual edits to SellerProfile.
      */
-    suspend fun approveDismissedCueIntoProfile(cueId: String, topicKey: String): SellerProfile {
+    suspend fun approveDismissedCueIntoProfile(cueId: String, topicKey: String): String? {
+        val cleanTopic = topicKey.trim()
         val before = profileRepository.loadOrDefault()
-        val updatedTopics = (before.knownTopics + topicKey.trim()).filter { it.isNotBlank() }.distinct()
-        profileRepository.save(before.copy(knownTopics = updatedTopics), nowMs = clockMs())
+        val alreadyPresent = before.knownTopics.contains(cleanTopic)
+        if (cleanTopic.isNotBlank() && !alreadyPresent) {
+            profileRepository.save(before.copy(knownTopics = before.knownTopics + cleanTopic), nowMs = clockMs())
+        }
         cueDao.markDismissedReviewed(cueId)
-        return before
+        return if (cleanTopic.isNotBlank() && !alreadyPresent) cleanTopic else null
     }
 
     suspend fun skipDismissedCue(cueId: String) {
         cueDao.markDismissedReviewed(cueId)
     }
 
-    suspend fun undoProfileUpdate(previousSnapshot: SellerProfile) {
-        profileRepository.save(previousSnapshot, nowMs = clockMs())
+    suspend fun undoApprovedTopic(topicKey: String) {
+        val current = profileRepository.loadOrDefault()
+        profileRepository.save(
+            current.copy(knownTopics = current.knownTopics.filterNot { it == topicKey }),
+            nowMs = clockMs(),
+        )
+    }
+
+    private fun mergePreservingDecisions(
+        cached: SessionReviewData?,
+        refreshed: SessionReviewData,
+    ): SessionReviewData {
+        if (cached == null) return refreshed
+        val priorByKey = cached.commitmentCandidates
+            .filter { it.status != CommitmentStatus.UNCONFIRMED }
+            .associateBy { "${it.sourceUtteranceId}::${it.sourceQuote.trim()}" }
+        if (priorByKey.isEmpty()) return refreshed
+
+        val mergedCommitments = refreshed.commitmentCandidates.map { candidate ->
+            val key = "${candidate.sourceUtteranceId}::${candidate.sourceQuote.trim()}"
+            val prior = priorByKey[key]
+            if (prior != null) candidate.copy(status = prior.status) else candidate
+        }
+        return refreshed.copy(commitmentCandidates = mergedCommitments)
     }
 
     private suspend fun persist(review: SessionReviewData) {

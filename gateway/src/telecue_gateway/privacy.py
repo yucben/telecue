@@ -47,17 +47,23 @@ ALLOWED_LOG_KEYS = frozenset(
     }
 )
 
+MAX_LOG_STRING_LEN = 128
+
 
 def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    """Allow only structural telemetry fields; drop all audio or text payloads."""
+    """Allow only bounded scalar structural telemetry fields; drop audio, text, and nested objects."""
     clean: dict[str, Any] = {}
     for key, value in fields.items():
         lowered = key.lower()
         if lowered in FORBIDDEN_LOG_KEYS or lowered not in ALLOWED_LOG_KEYS:
             continue
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            continue
-        clean[key] = value
+        if value is None or isinstance(value, (bool, int, float)):
+            clean[key] = value
+        elif isinstance(value, str):
+            # Reject multiline strings or oversized values that could carry transcript text.
+            sanitized = value.replace("\r", " ").replace("\n", " ").strip()
+            clean[key] = sanitized[:MAX_LOG_STRING_LEN]
+        # Drop bytes, dicts, lists, and arbitrary objects to prevent nested payload smuggling.
     return clean
 
 

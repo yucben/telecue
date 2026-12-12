@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from telecue_gateway.app import create_app
 from telecue_gateway.audio_decode import decode_audio_slice
-from telecue_gateway.config import GatewaySettings
+from telecue_gateway.config import GatewaySettings, validate_fast_channel_endpoint
 from telecue_gateway.domain import SellerProfile
 from telecue_gateway.fast_cue import FastCueConfig
 from telecue_gateway.providers import (
@@ -61,6 +61,7 @@ def run_replay_eval(
     duration_sec: float = 12.0,
     trigger_every_sec: float = 4.0,
     frame_ms: int = 100,
+    pace_ms: int = 0,
     default_feedback: str = "unrated",
     seller_profile: SellerProfile | None = None,
     settings: GatewaySettings | None = None,
@@ -75,15 +76,22 @@ def run_replay_eval(
     )
 
     if mode == "live":
+        # Always enforce ADR-0003 fast-channel routing boundary even if settings defaulted to mock.
+        validated_fast_url = validate_fast_channel_endpoint(
+            cfg.fast_llm_base_url,
+            is_tunneled=cfg.fast_llm_is_tunneled,
+        )
         asr_provider: Any = DashScopeParaformerAsrProvider(
             ws_url=cfg.asr_ws_url,
             api_key=cfg.asr_api_key,
             model=cfg.asr_model,
         )
         llm_provider: Any = OpenAICompatibleLlmProvider(
-            base_url=cfg.fast_llm_base_url,
+            base_url=validated_fast_url,
             api_key=cfg.fast_llm_api_key,
             model=cfg.fast_llm_model,
+            enforce_fast_channel_boundary=True,
+            is_tunneled=cfg.fast_llm_is_tunneled,
         )
     else:
         asr_provider = MockAsrProvider()
@@ -121,6 +129,47 @@ def run_replay_eval(
     feedback_counts = {"up": 0, "down": 0, "unrated": 0}
     context_version = 1
 
+    def consume_message(msg: dict[str, Any]) -> str | None:
+        nonlocal utterances_received, cues_received, cues_cancelled
+        msg_type = msg.get("type")
+        if msg_type == "utterance":
+            utterances_received += 1
+            records.append(
+                {
+                    "event": "utterance_meta",
+                    "utterance_id": msg["utterance"]["utterance_id"],
+                    "start_ms": msg["utterance"]["start_ms"],
+                    "end_ms": msg["utterance"]["end_ms"],
+                    "char_len": len(msg["utterance"]["text"]),
+                }
+            )
+        elif msg_type == "telemetry":
+            stage = msg.get("stage")
+            elapsed = msg.get("elapsed_ms")
+            if stage in stage_latencies and isinstance(elapsed, (int, float)):
+                stage_latencies[stage].append(float(elapsed))
+            records.append({"event": "telemetry", **msg})
+        elif msg_type == "cue_final":
+            cues_received += 1
+            fb = default_feedback if default_feedback in feedback_counts else "unrated"
+            feedback_counts[fb] += 1
+            cue = msg["cue"]
+            records.append(
+                {
+                    "event": "cue_eval",
+                    "trace_id": cue["trace_id"],
+                    "cue_id": cue["cue_id"],
+                    "topic_key": cue["topic_key"],
+                    "category": cue["category"],
+                    "line_count": len(cue["lines"]),
+                    "feedback": fb,
+                }
+            )
+        elif msg_type == "cue_cancelled":
+            cues_cancelled += 1
+            records.append({"event": "cue_cancelled", **msg})
+        return msg_type
+
     client = TestClient(app)
     with client.websocket_connect(f"/ws/sessions/{session_id}") as ws:
         ws.send_json(
@@ -136,6 +185,8 @@ def run_replay_eval(
         triggers_sent = 0
         for idx, pcm_frame in enumerate(frames, start=1):
             ws.send_bytes(pcm_frame)
+            if pace_ms > 0:
+                time.sleep(pace_ms / 1000.0)
             if idx % trigger_interval_frames == 0:
                 triggers_sent += 1
                 context_version += 1
@@ -146,9 +197,13 @@ def run_replay_eval(
                         "context_version": context_version,
                     }
                 )
+                # Wait for this manual cue to reach terminal state before superseding with next slice.
+                while True:
+                    mtype = consume_message(ws.receive_json())
+                    if mtype in ("cue_final", "cue_cancelled"):
+                        break
 
         if triggers_sent == 0:
-            triggers_sent = 1
             ws.send_json(
                 {
                     "type": "manual_cue",
@@ -156,48 +211,15 @@ def run_replay_eval(
                     "context_version": context_version,
                 }
             )
+            while True:
+                mtype = consume_message(ws.receive_json())
+                if mtype in ("cue_final", "cue_cancelled"):
+                    break
 
         ws.send_json({"type": "session_end"})
         while True:
-            msg = ws.receive_json()
-            msg_type = msg.get("type")
-            if msg_type == "utterance":
-                utterances_received += 1
-                records.append(
-                    {
-                        "event": "utterance_meta",
-                        "utterance_id": msg["utterance"]["utterance_id"],
-                        "start_ms": msg["utterance"]["start_ms"],
-                        "end_ms": msg["utterance"]["end_ms"],
-                        "char_len": len(msg["utterance"]["text"]),
-                    }
-                )
-            elif msg_type == "telemetry":
-                stage = msg.get("stage")
-                elapsed = msg.get("elapsed_ms")
-                if stage in stage_latencies and isinstance(elapsed, (int, float)):
-                    stage_latencies[stage].append(float(elapsed))
-                records.append({"event": "telemetry", **msg})
-            elif msg_type == "cue_final":
-                cues_received += 1
-                fb = default_feedback if default_feedback in feedback_counts else "unrated"
-                feedback_counts[fb] += 1
-                cue = msg["cue"]
-                records.append(
-                    {
-                        "event": "cue_eval",
-                        "trace_id": cue["trace_id"],
-                        "cue_id": cue["cue_id"],
-                        "topic_key": cue["topic_key"],
-                        "category": cue["category"],
-                        "line_count": len(cue["lines"]),
-                        "feedback": fb,
-                    }
-                )
-            elif msg_type == "cue_cancelled":
-                cues_cancelled += 1
-                records.append({"event": "cue_cancelled", **msg})
-            elif msg_type == "session_ended":
+            mtype = consume_message(ws.receive_json())
+            if mtype == "session_ended":
                 break
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -235,6 +257,7 @@ def main() -> None:
     parser.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
     parser.add_argument("--duration", type=float, default=12.0, help="Duration slice in seconds")
     parser.add_argument("--trigger-every-sec", type=float, default=4.0, help="Manual cue interval")
+    parser.add_argument("--pace-ms", type=int, default=0, help="Optional inter-frame sleep in ms")
     parser.add_argument("--mode", choices=("mock", "live"), default="mock")
     parser.add_argument("--feedback", choices=("up", "down", "unrated"), default="unrated")
     parser.add_argument("--out-dir", type=Path, default=Path("../eval_runs"))
@@ -247,6 +270,7 @@ def main() -> None:
         start_sec=args.start,
         duration_sec=args.duration,
         trigger_every_sec=args.trigger_every_sec,
+        pace_ms=args.pace_ms,
         default_feedback=args.feedback,
     )
     print(json.dumps(result.__dict__, ensure_ascii=False, indent=2))

@@ -19,14 +19,14 @@ if [[ -f "$SAMPLE_M4A" ]]; then
     --duration 6 \
     --trigger-every-sec 3 \
     --mode mock \
-    --feedback up \
+    --feedback unrated \
     --out-dir "$ROOT_DIR/eval_runs")
 else
   echo "Local private fixture not present; skipping local .m4a replay step."
 fi
 
 echo "=== [3/4] Android Gradle unit tests & debug APK build ==="
-(cd "$ROOT_DIR/android" && ./gradlew testDebugUnitTest assembleDebug)
+(cd "$ROOT_DIR/android" && ./gradlew testDebugUnitTest assembleDebug --rerun-tasks)
 
 APK_PATH="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
 python3 - "$APK_PATH" <<'PY'
@@ -44,7 +44,8 @@ python3 - "$ROOT_DIR" <<'PY'
 import pathlib, re, subprocess, sys
 
 root = pathlib.Path(sys.argv[1])
-tracked = subprocess.check_output(["git", "-C", str(root), "ls-files"], text=True).splitlines()
+raw_tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
+tracked = [p.decode("utf-8", errors="surrogateescape") for p in raw_tracked.split(b"\x00") if p]
 
 forbidden_patterns = (
     r"^素材/",
@@ -60,12 +61,12 @@ for path in tracked:
         if re.search(pat, path, re.IGNORECASE):
             raise SystemExit(f"PRIVACY VIOLATION: tracked forbidden file {path}")
 
-# Verify Android sources never log raw transcript text or PCM buffers via android.util.Log.
+# Verify Android sources never log via android.util.Log or println/System.out.
 android_src = root / "android" / "app" / "src" / "main" / "java"
 for kt in android_src.rglob("*.kt"):
     content = kt.read_text(encoding="utf-8")
-    if re.search(r"android\.util\.Log", content):
-        raise SystemExit(f"PRIVACY AUDIT: unexpected android.util.Log usage in {kt}")
+    if re.search(r"android\.util\.Log|\bprintln\s*\(|System\.out\.", content):
+        raise SystemExit(f"PRIVACY AUDIT: unexpected raw logging API in {kt}")
 
 print(f"Privacy & git hygiene audit passed ({len(tracked)} tracked files checked).")
 PY

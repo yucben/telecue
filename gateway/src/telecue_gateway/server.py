@@ -38,19 +38,24 @@ def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
             base_url=cfg.fast_llm_base_url,
             api_key=cfg.fast_llm_api_key,
             model=cfg.fast_llm_model,
+            enforce_fast_channel_boundary=True,
+            is_tunneled=cfg.fast_llm_is_tunneled,
         )
     else:
         llm_provider = MockLlmProvider()
 
     slow_summary_provider = None
+    slow_health_url = None
     if cfg.slow_llm_provider == "openai_compatible" and cfg.slow_llm_base_url:
         slow_llm = OpenAICompatibleLlmProvider(
             base_url=cfg.slow_llm_base_url,
             api_key=cfg.slow_llm_api_key,
             model=cfg.slow_llm_model or cfg.fast_llm_model,
             timeout_sec=cfg.slow_llm_timeout_sec,
+            enforce_fast_channel_boundary=False,
         )
         slow_summary_provider = _OpenAISlowSummaryAdapter(slow_llm)
+        slow_health_url = cfg.slow_llm_base_url
 
     return create_app(
         asr_provider=asr_provider,
@@ -61,6 +66,10 @@ def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
         ),
         slow_summary_provider=slow_summary_provider,
         slow_circuit_breaker=SlowChannelCircuitBreaker(),
+        slow_health_url=slow_health_url,
+        slow_health_path=cfg.slow_llm_health_path,
+        slow_api_key=cfg.slow_llm_api_key,
+        gateway_auth_token=cfg.gateway_auth_token,
     )
 
 

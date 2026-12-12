@@ -32,6 +32,7 @@ build/
 
 # Android / Gradle / JDK user-space cache
 .gradle/
+.kotlin/
 **/build/
 *.apk
 *.aab

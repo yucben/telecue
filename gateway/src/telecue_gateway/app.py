@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import time
 import uuid
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from telecue_gateway.config import SlowChannelCircuitBreaker
@@ -29,18 +30,40 @@ from telecue_gateway.review import (
 )
 
 
+def _token_matches(expected: str, provided: str | None) -> bool:
+    if not expected:
+        return True
+    if not provided:
+        return False
+    return hmac.compare_digest(expected, provided)
+
+
+def _extract_bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
 def create_app(
     asr_provider: StreamingAsrProvider,
     llm_provider: LlmProvider,
     fast_cue_config: FastCueConfig | None = None,
     slow_summary_provider: SlowSummaryProvider | None = None,
     slow_circuit_breaker: SlowChannelCircuitBreaker | None = None,
+    slow_health_url: str | None = None,
+    slow_health_path: str = "/models",
+    slow_api_key: str = "",
+    gateway_auth_token: str = "",
     logger: PrivacySafeLogger | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Telecue Gateway", version="0.1.0")
     safe_logger = logger or PrivacySafeLogger()
     cue_cfg = fast_cue_config or FastCueConfig()
     breaker = slow_circuit_breaker or SlowChannelCircuitBreaker()
+    auth_token = gateway_auth_token.strip()
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -50,20 +73,29 @@ def create_app(
     async def create_session_review(
         session_id: str,
         payload: SellerReviewRequest,
+        authorization: str | None = Header(default=None),
     ) -> SellerReviewResponse:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
         normalized = payload.model_copy(update={"session_id": session_id})
         return await generate_seller_review(
             normalized,
             slow_provider=slow_summary_provider,
             circuit_breaker=breaker,
             logger=safe_logger,
+            slow_health_url=slow_health_url,
+            slow_health_path=slow_health_path,
+            slow_api_key=slow_api_key,
         )
 
     @app.post("/api/v1/sessions/{session_id}/export-markdown")
     async def export_session_markdown(
         session_id: str,
         payload: MarkdownExportRequest,
+        authorization: str | None = Header(default=None),
     ) -> dict[str, str]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
         review = payload.review.model_copy(update={"session_id": session_id})
         markdown = render_review_markdown(review, session_title=payload.session_title)
         safe_logger.log("seller_review_exported", session_id=session_id)
@@ -71,6 +103,11 @@ def create_app(
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
+        provided_token = _extract_bearer(websocket.headers.get("authorization")) or websocket.query_params.get("token")
+        if not _token_matches(auth_token, provided_token):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
         await websocket.accept()
         send_lock = asyncio.Lock()
 
@@ -78,7 +115,24 @@ def create_app(
             async with send_lock:
                 await websocket.send_json(payload)
 
-        asr_stream = await asr_provider.open_stream(session_id=session_id, sample_rate_hz=16000)
+        try:
+            asr_stream = await asr_provider.open_stream(session_id=session_id, sample_rate_hz=16000)
+        except Exception as exc:
+            safe_logger.log(
+                "asr_open_failed",
+                session_id=session_id,
+                error_code=type(exc).__name__,
+            )
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "asr_open_failed",
+                    "message": "ASR stream startup failed",
+                }
+            )
+            await websocket.close(code=1011)
+            return
+
         coordinator = FastCueCoordinator(
             llm_provider=llm_provider,
             logger=safe_logger,
@@ -93,41 +147,57 @@ def create_app(
 
         async def pump_asr() -> None:
             nonlocal last_audio_ts_ms
-            async for event in asr_stream.events():
-                now_ms = int(time.time() * 1000)
-                utt = Utterance(
-                    utterance_id=event.utterance_id,
+            try:
+                async for event in asr_stream.events():
+                    now_ms = int(time.time() * 1000)
+                    utt = Utterance(
+                        utterance_id=event.utterance_id,
+                        session_id=session_id,
+                        text=event.text,
+                        speaker="uncertain",
+                        start_ms=event.start_ms,
+                        end_ms=event.end_ms,
+                        is_final=event.is_final,
+                    )
+                    if event.is_final:
+                        recent_utterances.append(utt)
+                        if len(recent_utterances) > 30:
+                            del recent_utterances[:-30]
+                        elapsed = (
+                            float(now_ms - last_audio_ts_ms)
+                            if last_audio_ts_ms is not None
+                            else None
+                        )
+                        telemetry = LatencyTelemetry(
+                            trace_id=event.utterance_id,
+                            session_id=session_id,
+                            stage="asr_final",
+                            ts_ms=now_ms,
+                            elapsed_ms=elapsed,
+                        )
+                        safe_logger.log(
+                            "asr_final",
+                            trace_id=event.utterance_id,
+                            session_id=session_id,
+                            elapsed_ms=elapsed,
+                        )
+                        await send_json({"type": "telemetry", **telemetry.model_dump()})
+                    await send_json({"type": "utterance", "utterance": utt.model_dump()})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                safe_logger.log(
+                    "asr_stream_failed",
                     session_id=session_id,
-                    text=event.text,
-                    speaker="uncertain",
-                    start_ms=event.start_ms,
-                    end_ms=event.end_ms,
-                    is_final=event.is_final,
+                    error_code=type(exc).__name__,
                 )
-                if event.is_final:
-                    recent_utterances.append(utt)
-                    if len(recent_utterances) > 30:
-                        del recent_utterances[:-30]
-                    elapsed = (
-                        float(now_ms - last_audio_ts_ms)
-                        if last_audio_ts_ms is not None
-                        else None
-                    )
-                    telemetry = LatencyTelemetry(
-                        trace_id=event.utterance_id,
-                        session_id=session_id,
-                        stage="asr_final",
-                        ts_ms=now_ms,
-                        elapsed_ms=elapsed,
-                    )
-                    safe_logger.log(
-                        "asr_final",
-                        trace_id=event.utterance_id,
-                        session_id=session_id,
-                        elapsed_ms=elapsed,
-                    )
-                    await send_json({"type": "telemetry", **telemetry.model_dump()})
-                await send_json({"type": "utterance", "utterance": utt.model_dump()})
+                await send_json(
+                    {
+                        "type": "error",
+                        "code": "asr_stream_failed",
+                        "message": "ASR stream terminated unexpectedly",
+                    }
+                )
 
         asr_task = asyncio.create_task(pump_asr())
 
@@ -145,7 +215,21 @@ def create_app(
                         session_id=session_id,
                         byte_len=len(pcm_bytes),
                     )
-                    await asr_stream.send_audio(pcm_bytes)
+                    try:
+                        await asr_stream.send_audio(pcm_bytes)
+                    except Exception as exc:
+                        safe_logger.log(
+                            "asr_send_failed",
+                            session_id=session_id,
+                            error_code=type(exc).__name__,
+                        )
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "asr_send_failed",
+                                "message": "Failed to forward PCM frame to ASR",
+                            }
+                        )
                     continue
 
                 text_payload = raw_message.get("text")
@@ -157,6 +241,12 @@ def create_app(
                 except json.JSONDecodeError:
                     await send_json(
                         {"type": "error", "code": "invalid_json", "message": "Malformed JSON frame"}
+                    )
+                    continue
+
+                if not isinstance(msg, dict):
+                    await send_json(
+                        {"type": "error", "code": "invalid_json", "message": "JSON payload must be an object"}
                     )
                     continue
 
@@ -207,12 +297,22 @@ def create_app(
                     )
 
                 elif msg_type in ("manual_cue", "auto_cue"):
+                    try:
+                        ctx_ver = int(msg.get("context_version", coordinator.current_context_version))
+                    except (ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_cue_request",
+                                "message": "context_version must be an integer",
+                            }
+                        )
+                        continue
                     trace_id = str(msg.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}")
                     trigger_utt_id = str(
                         msg.get("trigger_utterance_id")
                         or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
                     )
-                    ctx_ver = int(msg.get("context_version", coordinator.current_context_version))
                     req = CueGenerationRequest(
                         trace_id=trace_id,
                         session_id=session_id,

@@ -4,9 +4,9 @@ import com.telecue.app.cue.LiveCue
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
 import com.telecue.app.domain.SellerProfile
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -32,6 +32,7 @@ sealed interface GatewayEvent {
     data object Connected : GatewayEvent
     data class Disconnected(val reason: String) : GatewayEvent
     data class SessionAck(val sessionId: String, val contextVersion: Int) : GatewayEvent
+    data class SessionEnded(val sessionId: String) : GatewayEvent
     data class UtteranceReceived(
         val utteranceId: String,
         val text: String,
@@ -60,6 +61,8 @@ sealed interface GatewayEvent {
         val tsMs: Long,
         val elapsedMs: Double?,
     ) : GatewayEvent
+
+    data class GatewayError(val code: String, val message: String) : GatewayEvent
 }
 
 interface GatewayClient {
@@ -74,7 +77,7 @@ interface GatewayClient {
 
 /**
  * Bounded in-memory PCM buffer preventing OOM during weak mobile networks or elevators.
- * Drops oldest chunks when maxBytes capacity is exceeded.
+ * Supports non-destructive peek/remove so mid-flush disconnect never discards remaining chunks.
  */
 class BoundedPcmRingBuffer(
     val maxBytes: Int = 512 * 1024,
@@ -104,12 +107,16 @@ class BoundedPcmRingBuffer(
         bufferedBytes += chunk.size
     }
 
-    fun drainAll(): List<ByteArray> {
-        val items = queue.toList()
-        queue.clear()
-        bufferedBytes = 0
-        return items
+    fun peekFirst(): ByteArray? = queue.firstOrNull()
+
+    fun removeFirst(): ByteArray? {
+        if (queue.isEmpty()) return null
+        val item = queue.removeFirst()
+        bufferedBytes = maxOf(0, bufferedBytes - item.size)
+        return item
     }
+
+    fun isNotEmpty(): Boolean = queue.isNotEmpty()
 
     fun clear() {
         queue.clear()
@@ -135,12 +142,19 @@ class ExponentialBackoffPolicy(
 }
 
 class OkHttpGatewayClient(
-    private val baseWsUrl: String,
+    private val baseWsUrlProvider: () -> String,
+    private val authTokenProvider: () -> String = { "" },
     private val httpClient: OkHttpClient = OkHttpClient(),
 ) : GatewayClient {
+    constructor(
+        baseWsUrl: String,
+        authToken: String = "",
+        httpClient: OkHttpClient = OkHttpClient(),
+    ) : this({ baseWsUrl }, { authToken }, httpClient)
+
     private val json = Json { ignoreUnknownKeys = true }
-    private val _events = MutableSharedFlow<GatewayEvent>(extraBufferCapacity = 64)
-    override val events: Flow<GatewayEvent> = _events.asSharedFlow()
+    private val eventChannel = Channel<GatewayEvent>(capacity = Channel.UNLIMITED)
+    override val events: Flow<GatewayEvent> = eventChannel.receiveAsFlow()
 
     @Volatile
     private var socket: WebSocket? = null
@@ -154,33 +168,46 @@ class OkHttpGatewayClient(
         contextVersion: Int,
     ) {
         disconnect()
-        val url = "${baseWsUrl.trimEnd('/')}/ws/sessions/$sessionId"
-        val request = Request.Builder().url(url).build()
+        val base = baseWsUrlProvider().trim().trimEnd('/')
+        val url = "$base/ws/sessions/$sessionId"
+        val reqBuilder = Request.Builder().url(url)
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        val request = reqBuilder.build()
         val startPayload = buildSessionStartJson(sellerProfile, contextVersion)
-        socket = httpClient.newWebSocket(
+
+        lateinit var createdSocket: WebSocket
+        createdSocket = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (socket !== webSocket) return
                     isConnected = true
                     webSocket.send(startPayload)
-                    _events.tryEmit(GatewayEvent.Connected)
+                    eventChannel.trySend(GatewayEvent.Connected)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    parseGatewayMessage(text)?.let { _events.tryEmit(it) }
+                    if (socket !== webSocket) return
+                    parseGatewayMessage(text)?.let { eventChannel.trySend(it) }
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (socket !== webSocket) return
                     isConnected = false
-                    _events.tryEmit(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
+                    eventChannel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (socket !== webSocket) return
                     isConnected = false
-                    _events.tryEmit(GatewayEvent.Disconnected(t.javaClass.simpleName))
+                    eventChannel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
                 }
             },
         )
+        socket = createdSocket
     }
 
     override suspend fun sendAudio(pcm16: ByteArray): Boolean {
@@ -217,9 +244,10 @@ class OkHttpGatewayClient(
     }
 
     override fun disconnect() {
-        isConnected = false
-        socket?.close(1000, "client_disconnect")
+        val old = socket
         socket = null
+        isConnected = false
+        old?.close(1000, "client_disconnect")
     }
 
     private fun buildSessionStartJson(profile: SellerProfile, contextVersion: Int): String =
@@ -246,6 +274,9 @@ class OkHttpGatewayClient(
             "session_ack" -> GatewayEvent.SessionAck(
                 sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
                 contextVersion = obj["context_version"]?.jsonPrimitive?.intOrNull ?: 0,
+            )
+            "session_ended" -> GatewayEvent.SessionEnded(
+                sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
             )
             "utterance" -> {
                 val u = obj["utterance"]?.jsonObject ?: return null
@@ -274,6 +305,10 @@ class OkHttpGatewayClient(
                 stage = obj["stage"]?.jsonPrimitive?.content.orEmpty(),
                 tsMs = obj["ts_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                 elapsedMs = obj["elapsed_ms"]?.jsonPrimitive?.doubleOrNull,
+            )
+            "error" -> GatewayEvent.GatewayError(
+                code = obj["code"]?.jsonPrimitive?.content.orEmpty(),
+                message = obj["message"]?.jsonPrimitive?.content.orEmpty(),
             )
             else -> null
         }

@@ -151,6 +151,7 @@ class FastCueCoordinator:
         cue_id = f"cue_{uuid.uuid4().hex[:12]}"
         first_token_emitted = False
         accumulated: list[str] = []
+        final_override_text: str | None = None
         should_cue: bool | None = None
         topic_key = "general"
         category: CueCategory = "blind_spot_rescue"
@@ -210,19 +211,63 @@ class FastCueCoordinator:
                             )
                             await send_json({"type": "telemetry", **telemetry.model_dump()})
 
-                        accumulated.append(chunk.delta)
-                        await send_json(
-                            {
-                                "type": "cue_delta",
-                                "trace_id": request.trace_id,
-                                "cue_id": cue_id,
-                                "context_version": request.context_version,
-                                "delta": chunk.delta,
-                            }
-                        )
+                        if chunk.done and accumulated and chunk.topic_key is not None:
+                            # Final parsed metadata chunk supersedes raw streamed JSON tokens.
+                            final_override_text = chunk.delta
+                        else:
+                            accumulated.append(chunk.delta)
+                            await send_json(
+                                {
+                                    "type": "cue_delta",
+                                    "trace_id": request.trace_id,
+                                    "cue_id": cue_id,
+                                    "context_version": request.context_version,
+                                    "delta": chunk.delta,
+                                }
+                            )
 
                     if chunk.done:
                         break
+
+                # Finalize & send INSIDE the hard deadline so late cues are never transmitted.
+                if request.context_version < self._current_context_version:
+                    return
+
+                elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
+                if elapsed_ms > self._config.deadline_ms:
+                    raise TimeoutError()
+
+                now_ms = self._clock_ms()
+                final_text = final_override_text if final_override_text is not None else "".join(accumulated)
+                envelope = CueEnvelope(
+                    trace_id=request.trace_id,
+                    cue_id=cue_id,
+                    trigger_utterance_id=request.trigger_utterance_id,
+                    topic_key=topic_key,
+                    category=category,
+                    priority=priority,
+                    context_version=request.context_version,
+                    expires_at_ms=now_ms + self._config.cue_ttl_ms,
+                    lines=clamp_cue_lines(final_text),
+                    source=source,
+                )
+                telemetry = LatencyTelemetry(
+                    trace_id=request.trace_id,
+                    session_id=request.session_id,
+                    stage="llm_complete",
+                    ts_ms=now_ms,
+                    elapsed_ms=elapsed_ms,
+                )
+                self._logger.log(
+                    "cue_complete",
+                    trace_id=request.trace_id,
+                    session_id=request.session_id,
+                    cue_id=cue_id,
+                    elapsed_ms=elapsed_ms,
+                    context_version=request.context_version,
+                )
+                await send_json({"type": "telemetry", **telemetry.model_dump()})
+                await send_json({"type": "cue_final", "cue": envelope.model_dump()})
         except TimeoutError:
             elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
             telemetry = LatencyTelemetry(
@@ -249,41 +294,31 @@ class FastCueCoordinator:
                     "context_version": request.context_version,
                 }
             )
-            return
         except asyncio.CancelledError:
             raise
-
-        if request.context_version < self._current_context_version:
-            return
-
-        now_ms = self._clock_ms()
-        elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
-        envelope = CueEnvelope(
-            trace_id=request.trace_id,
-            cue_id=cue_id,
-            trigger_utterance_id=request.trigger_utterance_id,
-            topic_key=topic_key,
-            category=category,
-            priority=priority,
-            context_version=request.context_version,
-            expires_at_ms=now_ms + self._config.cue_ttl_ms,
-            lines=clamp_cue_lines("".join(accumulated)),
-            source=source,
-        )
-        telemetry = LatencyTelemetry(
-            trace_id=request.trace_id,
-            session_id=request.session_id,
-            stage="llm_complete",
-            ts_ms=now_ms,
-            elapsed_ms=elapsed_ms,
-        )
-        self._logger.log(
-            "cue_complete",
-            trace_id=request.trace_id,
-            session_id=request.session_id,
-            cue_id=cue_id,
-            elapsed_ms=elapsed_ms,
-            context_version=request.context_version,
-        )
-        await send_json({"type": "telemetry", **telemetry.model_dump()})
-        await send_json({"type": "cue_final", "cue": envelope.model_dump()})
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
+            telemetry = LatencyTelemetry(
+                trace_id=request.trace_id,
+                session_id=request.session_id,
+                stage="cue_aborted",
+                ts_ms=self._clock_ms(),
+                elapsed_ms=elapsed_ms,
+            )
+            self._logger.log(
+                "cue_provider_error",
+                trace_id=request.trace_id,
+                session_id=request.session_id,
+                elapsed_ms=elapsed_ms,
+                error_code=type(exc).__name__,
+                context_version=request.context_version,
+            )
+            await send_json({"type": "telemetry", **telemetry.model_dump()})
+            await send_json(
+                {
+                    "type": "cue_cancelled",
+                    "trace_id": request.trace_id,
+                    "reason": "provider_error",
+                    "context_version": request.context_version,
+                }
+            )

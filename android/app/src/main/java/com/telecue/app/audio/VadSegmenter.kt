@@ -8,6 +8,8 @@ data class SpeechSegment(
     val pcm16: ByteArray,
     val startMs: Long,
     val endMs: Long,
+    val streamStartMs: Long = 0L,
+    val streamEndMs: Long = 0L,
     val sampleRateHz: Int = 16000,
 ) {
     override fun equals(other: Any?): Boolean {
@@ -16,6 +18,8 @@ data class SpeechSegment(
         return segmentId == other.segmentId &&
             startMs == other.startMs &&
             endMs == other.endMs &&
+            streamStartMs == other.streamStartMs &&
+            streamEndMs == other.streamEndMs &&
             sampleRateHz == other.sampleRateHz &&
             pcm16.contentEquals(other.pcm16)
     }
@@ -25,6 +29,8 @@ data class SpeechSegment(
         result = 31 * result + pcm16.contentHashCode()
         result = 31 * result + startMs.hashCode()
         result = 31 * result + endMs.hashCode()
+        result = 31 * result + streamStartMs.hashCode()
+        result = 31 * result + streamEndMs.hashCode()
         return result
     }
 }
@@ -62,10 +68,12 @@ data class VadConfig(
     val preSpeechFrames: Int = 3,
     val postSpeechFrames: Int = 4,
     val frameDurationMs: Long = 32L,
+    val maxSegmentDurationMs: Long = 10_000L,
 )
 
 /**
- * On-device VAD framer preserving pre-speech and post-speech buffers with exact monotonic timestamps.
+ * On-device VAD framer preserving pre-speech and post-speech buffers with bounded max segment
+ * duration, wall-clock timestamps, and stream-relative PCM offsets for ASR alignment.
  */
 class VadSegmenter(
     private val detector: SpeechProbabilityDetector = RmsEnergySpeechDetector(),
@@ -77,7 +85,18 @@ class VadSegmenter(
     private var silenceStreak = 0
     private var segmentStartMs = 0L
     private var lastFrameEndMs = 0L
+    private var cumulativeStreamMs = 0L
     private var seq = 0
+
+    fun reset() {
+        preBuffer.clear()
+        activeBuffer.reset()
+        inSpeech = false
+        silenceStreak = 0
+        segmentStartMs = 0L
+        lastFrameEndMs = 0L
+        cumulativeStreamMs = 0L
+    }
 
     fun feed(frame: AudioFrame): SpeechSegment? {
         val prob = detector.speechProbability(frame.pcm16)
@@ -95,6 +114,9 @@ class VadSegmenter(
                 }
                 activeBuffer.write(frame.pcm16)
                 lastFrameEndMs = frameEndMs
+                if (activeDurationMs(frame.sampleRateHz) >= config.maxSegmentDurationMs) {
+                    return emitActiveSegment(frame.sampleRateHz)
+                }
             } else {
                 preBuffer.addLast(frame)
                 while (preBuffer.size > config.preSpeechFrames) {
@@ -104,9 +126,13 @@ class VadSegmenter(
             return null
         }
 
-        // Currently in speech: append frame and track trailing hangover.
+        // Currently in speech: append frame and enforce bounded max segment length.
         activeBuffer.write(frame.pcm16)
         lastFrameEndMs = frameEndMs
+
+        if (activeDurationMs(frame.sampleRateHz) >= config.maxSegmentDurationMs) {
+            return emitActiveSegment(frame.sampleRateHz)
+        }
 
         if (isSpeech) {
             silenceStreak = 0
@@ -125,13 +151,27 @@ class VadSegmenter(
         return emitActiveSegment(sampleRateHz)
     }
 
+    private fun activeDurationMs(sampleRateHz: Int): Long {
+        val bytesPerMs = maxOf((sampleRateHz * 2L) / 1000L, 1L)
+        return activeBuffer.size().toLong() / bytesPerMs
+    }
+
     private fun emitActiveSegment(sampleRateHz: Int): SpeechSegment {
         seq += 1
+        val pcm = activeBuffer.toByteArray()
+        val bytesPerMs = maxOf((sampleRateHz * 2L) / 1000L, 1L)
+        val durationMs = pcm.size.toLong() / bytesPerMs
+        val streamStart = cumulativeStreamMs
+        val streamEnd = streamStart + durationMs
+        cumulativeStreamMs = streamEnd
+
         val segment = SpeechSegment(
             segmentId = "seg_$seq",
-            pcm16 = activeBuffer.toByteArray(),
+            pcm16 = pcm,
             startMs = segmentStartMs,
             endMs = lastFrameEndMs,
+            streamStartMs = streamStart,
+            streamEndMs = streamEnd,
             sampleRateHz = sampleRateHz,
         )
         inSpeech = false

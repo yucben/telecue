@@ -1,9 +1,13 @@
 package com.telecue.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -11,34 +15,36 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.telecue.app.cue.CueArbiter
-import com.telecue.app.cue.CueSlotState
-import com.telecue.app.cue.LiveCue
+import androidx.core.content.ContextCompat
+import com.telecue.app.audio.AndroidAudioInterruptionObserver
+import com.telecue.app.audio.TelecueListeningService
 import com.telecue.app.data.db.CueEntity
-import com.telecue.app.domain.CommitmentCandidate
 import com.telecue.app.domain.CommitmentStatus
-import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueFeedback
-import com.telecue.app.domain.CueSource
 import com.telecue.app.domain.PauseReason
 import com.telecue.app.domain.SellerProfile
-import com.telecue.app.domain.SessionLifecycleReducer
 import com.telecue.app.domain.SessionState
 import com.telecue.app.domain.SessionStatus
 import com.telecue.app.review.SessionReviewData
@@ -53,7 +59,7 @@ import com.telecue.app.ui.theme.SurfaceElevated
 import com.telecue.app.ui.theme.TelecueTheme
 import com.telecue.app.ui.theme.TextMuted
 import com.telecue.app.ui.theme.TextPrimary
-import java.util.UUID
+import kotlinx.coroutines.launch
 
 private enum class TelecueTab {
     LIVE,
@@ -62,57 +68,103 @@ private enum class TelecueTab {
 }
 
 class MainActivity : ComponentActivity() {
+    private lateinit var container: TelecueAppContainer
+    private var interruptionObserver: AndroidAudioInterruptionObserver? = null
+    private var pendingAfterPermission: (() -> Unit)? = null
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true || hasMicPermission()
+        if (micGranted) {
+            pendingAfterPermission?.invoke()
+        }
+        pendingAfterPermission = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        container = (application as TelecueApplication).container
+        interruptionObserver = AndroidAudioInterruptionObserver(
+            context = this,
+            ownAudioSessionIdProvider = { container.audioSource.activeAudioSessionId },
+            onSignal = { signal ->
+                container.appScope.launch {
+                    container.sessionController.onInterruptionSignal(signal)
+                }
+            },
+        ).also { it.start() }
+
         setContent {
             TelecueTheme {
-                TelecueShellScreen()
+                TelecueShellScreen(
+                    container = container,
+                    onEnsurePermissions = { action -> runWithAudioPermissions(action) },
+                )
             }
         }
+    }
+
+    override fun onDestroy() {
+        interruptionObserver?.stop()
+        interruptionObserver = null
+        super.onDestroy()
+    }
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun runWithAudioPermissions(onGranted: () -> Unit) {
+        if (hasMicPermission()) {
+            onGranted()
+            return
+        }
+        val required = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.READ_PHONE_STATE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        pendingAfterPermission = onGranted
+        permissionLauncher.launch(required.toTypedArray())
     }
 }
 
 @Composable
-fun TelecueShellScreen() {
+fun TelecueShellScreen(
+    container: TelecueAppContainer,
+    onEnsurePermissions: (() -> Unit) -> Unit,
+) {
     val context = LocalContext.current
-    var activeTab by remember { mutableStateOf(TelecueTab.LIVE) }
-    var sessionState by remember { mutableStateOf(SessionState()) }
-    val arbiter = remember { CueArbiter() }
-    var slotState by remember { mutableStateOf<CueSlotState>(CueSlotState.Idle) }
+    val uiScope = rememberCoroutineScope()
+    val liveUi by container.sessionController.uiState.collectAsState()
+    val endpointCfg by container.endpointConfig.collectAsState()
+    val enrollment by container.enrollmentState.collectAsState()
+    val sessions by container.database.sessionDao().observeAll().collectAsState(initial = emptyList())
 
-    var sellerProfile by remember {
-        mutableStateOf(
-            SellerProfile(
-                ownerName = "Owner",
-                productSummary = "Telecue Seller Co-pilot",
-                capabilities = listOf("标准云端版本", "实时提词与复盘"),
-                pricingBoundaries = listOf("仅按标准报价，不口头特批折扣"),
-                deliveryBoundaries = listOf("按正式排期交付，不口头承诺加急"),
-            ),
-        )
-    }
-    var previousProfileSnapshot by remember { mutableStateOf<SellerProfile?>(null) }
+    var activeTab by remember { mutableStateOf(TelecueTab.LIVE) }
+    var sellerProfile by remember { mutableStateOf(SellerProfile()) }
+    var lastApprovedTopicForUndo by remember { mutableStateOf<String?>(null) }
+    var selectedReviewSessionId by remember { mutableStateOf<String?>(null) }
+    var reviewData by remember { mutableStateOf<SessionReviewData?>(null) }
     var dismissedCues by remember { mutableStateOf<List<CueEntity>>(emptyList()) }
-    var reviewData by remember {
-        mutableStateOf(
-            SessionReviewData(
-                sessionId = "sess_preview",
-                newKnowledgeAndBlindSpots = listOf("结束一次 Session 后这里会展示自动复盘结果。"),
-                requirementGapsAndNextSteps = listOf("补齐客户上线时间、预算区间与验收指标。"),
-                commitmentCandidates = listOf(
-                    CommitmentCandidate(
-                        commitmentId = "cm_demo_1",
-                        summary = "示例：周五前补发产品能力清单",
-                        sourceUtteranceId = "utt_demo",
-                        sourceQuote = "周五下班前我把能力清单发给你核对",
-                        confidence = 0.72f,
-                        status = CommitmentStatus.UNCONFIRMED,
-                    ),
-                ),
-                sellerCommunicationUpgrades = listOf("遇到超出边界的商务问题时，先反问锁定约束再会后核实。"),
-                channel = "offline_local_fallback",
-            ),
-        )
+
+    LaunchedEffect(Unit) {
+        sellerProfile = container.profileRepository.loadOrDefault()
+    }
+
+    LaunchedEffect(activeTab, selectedReviewSessionId, sessions) {
+        if (activeTab == TelecueTab.REVIEW) {
+            val targetId = selectedReviewSessionId ?: liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId
+            if (targetId != null) {
+                reviewData = container.reviewRepository.loadOfflineOrRefresh(targetId, container.reviewApi)
+                dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(targetId)
+            } else {
+                reviewData = null
+                dismissedCues = emptyList()
+            }
+        }
     }
 
     Surface(
@@ -126,27 +178,31 @@ fun TelecueShellScreen() {
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column {
-                    Text(
-                        text = "TELECUE",
-                        color = AccentCyan,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = statusBanner(sessionState),
-                        color = if (sessionState.pauseReason == PauseReason.SYSTEM_INTERRUPTED) {
-                            AccentAmber
-                        } else {
-                            TextPrimary
-                        },
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+            Column {
+                Text(
+                    text = "TELECUE",
+                    color = AccentCyan,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = statusBanner(liveUi.session),
+                    color = if (liveUi.session.pauseReason == PauseReason.SYSTEM_INTERRUPTED) {
+                        AccentAmber
+                    } else {
+                        TextPrimary
+                    },
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val connStatus = when {
+                    liveUi.connected -> "网关已连接 · ${endpointCfg.wsUrl}"
+                    liveUi.reconnecting -> "弱网重连中（内存缓存 ${liveUi.bufferedAudioBytes / 1024} KB）"
+                    else -> "网关未连接 · ${endpointCfg.wsUrl}"
+                }
+                Text(text = connStatus, color = TextMuted, fontSize = 12.sp)
+                liveUi.lastError?.let { err ->
+                    Text(text = "异常：$err", color = DangerRed, fontSize = 12.sp)
                 }
             }
 
@@ -168,71 +224,63 @@ fun TelecueShellScreen() {
             when (activeTab) {
                 TelecueTab.LIVE -> {
                     SessionControlsBar(
-                        state = sessionState,
+                        state = liveUi.session,
+                        canManuallyResume = liveUi.canManuallyResume,
                         onStart = {
-                            sessionState = SessionLifecycleReducer.start(
-                                sessionId = "sess_${UUID.randomUUID().toString().take(8)}",
-                                nowMs = System.currentTimeMillis(),
-                            )
-                            arbiter.advanceContextVersion(sessionState.contextVersion)
-                            slotState = arbiter.slotState
+                            onEnsurePermissions {
+                                TelecueListeningService.startFromVisibleUi(context)
+                                container.appScope.launch {
+                                    container.sessionController.startSession(container.appScope)
+                                }
+                            }
                         },
-                        onPause = { sessionState = SessionLifecycleReducer.pauseManual(sessionState) },
-                        onResume = { sessionState = SessionLifecycleReducer.resumeManual(sessionState) },
+                        onPause = {
+                            container.appScope.launch {
+                                container.sessionController.pauseManual()
+                                TelecueListeningService.stop(context)
+                            }
+                        },
+                        onResume = {
+                            onEnsurePermissions {
+                                container.appScope.launch {
+                                    if (container.sessionController.resumeManual(container.appScope)) {
+                                        TelecueListeningService.startFromVisibleUi(context)
+                                    }
+                                }
+                            }
+                        },
                         onEnd = {
-                            sessionState = SessionLifecycleReducer.end(sessionState)
-                            activeTab = TelecueTab.REVIEW
+                            val endedId = liveUi.session.sessionId
+                            container.appScope.launch {
+                                container.sessionController.endSession()
+                                TelecueListeningService.stop(context)
+                                selectedReviewSessionId = endedId
+                                activeTab = TelecueTab.REVIEW
+                            }
                         },
                     )
                     GlanceableCueSection(
-                        slotState = slotState,
-                        canTriggerRescue = sessionState.status == SessionStatus.ACTIVE,
+                        slotState = liveUi.cueSlot,
+                        canTriggerRescue = liveUi.session.status == SessionStatus.ACTIVE,
                         onManualRescue = {
-                            val now = System.currentTimeMillis()
-                            val cue = LiveCue(
-                                cueId = "cue_${UUID.randomUUID().toString().take(8)}",
-                                traceId = "tr_${UUID.randomUUID().toString().take(8)}",
-                                triggerUtteranceId = "utt_manual",
-                                topicKey = "commercial_boundary",
-                                category = CueCategory.BLIND_SPOT_RESCUE,
-                                priority = 90,
-                                contextVersion = sessionState.contextVersion,
-                                expiresAtMs = now + 15_000L,
-                                line1 = "先守住边界：${sellerProfile.pricingBoundaries.firstOrNull() ?: "不口头承诺未确认事项"}",
-                                line2 = "反问：贵司当前最关键的验收指标和上线时间是什么？",
-                                source = CueSource.MANUAL,
-                            )
-                            arbiter.offer(cue, now)
-                            slotState = arbiter.slotState
+                            container.appScope.launch {
+                                container.sessionController.triggerManualRescue()
+                            }
                         },
                         onSwipeDismiss = {
-                            val ev = arbiter.dismissActive("swiped_left", System.currentTimeMillis())
-                            if (ev != null) {
-                                dismissedCues = dismissedCues + CueEntity(
-                                    cueId = ev.cue.cueId,
-                                    sessionId = sessionState.sessionId ?: "sess_preview",
-                                    traceId = ev.cue.traceId,
-                                    triggerUtteranceId = ev.cue.triggerUtteranceId,
-                                    topicKey = ev.cue.topicKey,
-                                    category = ev.cue.category.name,
-                                    priority = ev.cue.priority,
-                                    contextVersion = ev.cue.contextVersion,
-                                    expiresAtMs = ev.cue.expiresAtMs,
-                                    line1 = ev.cue.line1,
-                                    line2 = ev.cue.line2,
-                                    dismissed = true,
-                                    dismissReason = ev.reason,
-                                )
+                            container.appScope.launch {
+                                container.sessionController.dismissActiveCue("swiped_left")
                             }
-                            slotState = arbiter.slotState
                         },
                         onToggleBookmark = {
-                            arbiter.toggleBookmark()
-                            slotState = arbiter.slotState
+                            container.appScope.launch {
+                                container.sessionController.toggleActiveBookmark()
+                            }
                         },
                         onFeedback = { fb: CueFeedback ->
-                            arbiter.setFeedback(fb)
-                            slotState = arbiter.slotState
+                            container.appScope.launch {
+                                container.sessionController.setActiveFeedback(fb)
+                            }
                         },
                     )
                     Text(
@@ -242,52 +290,90 @@ fun TelecueShellScreen() {
                     )
                 }
                 TelecueTab.REVIEW -> {
-                    SellerReviewScreen(
-                        review = reviewData,
-                        dismissedCues = dismissedCues,
-                        canUndoProfileUpdate = previousProfileSnapshot != null,
-                        onCommitmentDecision = { id, status ->
-                            reviewData = reviewData.copy(
-                                commitmentCandidates = reviewData.commitmentCandidates.map { item ->
-                                    if (item.commitmentId == id) item.copy(status = status) else item
-                                },
-                            )
-                        },
-                        onApproveDismissedCue = { cue ->
-                            previousProfileSnapshot = sellerProfile
-                            sellerProfile = sellerProfile.copy(
-                                knownTopics = (sellerProfile.knownTopics + cue.topicKey).distinct(),
-                            )
-                            dismissedCues = dismissedCues.filterNot { it.cueId == cue.cueId }
-                        },
-                        onSkipDismissedCue = { cue ->
-                            dismissedCues = dismissedCues.filterNot { it.cueId == cue.cueId }
-                        },
-                        onUndoProfileUpdate = {
-                            previousProfileSnapshot?.let { prev ->
-                                sellerProfile = prev
-                                previousProfileSnapshot = null
-                            }
-                        },
-                        onExportMarkdown = {
-                            val md = renderSellerReviewMarkdown(reviewData, "Telecue Session")
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, md)
-                            }
-                            runCatching {
-                                context.startActivity(Intent.createChooser(shareIntent, "分享 Telecue 复盘"))
-                            }
-                        },
-                    )
+                    val activeReview = reviewData
+                    if (activeReview == null) {
+                        Text(
+                            text = "尚未产生可复盘的 Session，请先在「实时」页开始并结束一次会话。",
+                            color = TextMuted,
+                            fontSize = 14.sp,
+                        )
+                    } else {
+                        SellerReviewScreen(
+                            review = activeReview,
+                            dismissedCues = dismissedCues,
+                            canUndoProfileUpdate = lastApprovedTopicForUndo != null,
+                            onCommitmentDecision = { id, status ->
+                                uiScope.launch {
+                                    reviewData = container.reviewRepository.updateCommitmentStatus(
+                                        activeReview.sessionId,
+                                        id,
+                                        status,
+                                    )
+                                }
+                            },
+                            onApproveDismissedCue = { cue ->
+                                uiScope.launch {
+                                    val addedTopic = container.reviewRepository.approveDismissedCueIntoProfile(
+                                        cue.cueId,
+                                        cue.topicKey,
+                                    )
+                                    if (addedTopic != null) {
+                                        lastApprovedTopicForUndo = addedTopic
+                                    }
+                                    sellerProfile = container.profileRepository.loadOrDefault()
+                                    dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(
+                                        activeReview.sessionId,
+                                    )
+                                }
+                            },
+                            onSkipDismissedCue = { cue ->
+                                uiScope.launch {
+                                    container.reviewRepository.skipDismissedCue(cue.cueId)
+                                    dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(
+                                        activeReview.sessionId,
+                                    )
+                                }
+                            },
+                            onUndoProfileUpdate = {
+                                val topicToUndo = lastApprovedTopicForUndo ?: return@SellerReviewScreen
+                                uiScope.launch {
+                                    container.reviewRepository.undoApprovedTopic(topicToUndo)
+                                    lastApprovedTopicForUndo = null
+                                    sellerProfile = container.profileRepository.loadOrDefault()
+                                }
+                            },
+                            onExportMarkdown = {
+                                val md = renderSellerReviewMarkdown(activeReview, "Session ${activeReview.sessionId}")
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, md)
+                                }
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(shareIntent, "分享 Telecue 复盘"))
+                                }
+                            },
+                        )
+                    }
                 }
                 TelecueTab.PROFILE -> {
-                    SellerProfileEditor(
+                    SellerProfileAndGatewayEditor(
                         profile = sellerProfile,
-                        onSave = { updated ->
-                            sellerProfile = updated
-                            activeTab = TelecueTab.LIVE
+                        endpointConfig = endpointCfg,
+                        enrollmentState = enrollment,
+                        onSaveProfile = { updated ->
+                            uiScope.launch {
+                                container.profileRepository.save(updated)
+                                sellerProfile = updated
+                                activeTab = TelecueTab.LIVE
+                            }
                         },
+                        onSaveEndpoint = { ws, http, token ->
+                            container.updateEndpointConfig(ws, http, token)
+                        },
+                        onStartEnrollment = {
+                            onEnsurePermissions { container.startVoiceprintEnrollment() }
+                        },
+                        onCancelEnrollment = { container.cancelVoiceprintEnrollment() },
                     )
                 }
             }
@@ -298,6 +384,7 @@ fun TelecueShellScreen() {
 @Composable
 private fun SessionControlsBar(
     state: SessionState,
+    canManuallyResume: Boolean,
     onStart: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -332,10 +419,15 @@ private fun SessionControlsBar(
             SessionStatus.PAUSED -> {
                 Button(
                     onClick = onResume,
+                    enabled = canManuallyResume,
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(containerColor = AccentCyan),
                 ) {
-                    Text("恢复监听", color = AmoledBlack, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (canManuallyResume) "恢复监听" else "通话占用中",
+                        color = AmoledBlack,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
                 Button(
                     onClick = onEnd,
@@ -350,22 +442,32 @@ private fun SessionControlsBar(
 }
 
 @Composable
-private fun SellerProfileEditor(
+private fun SellerProfileAndGatewayEditor(
     profile: SellerProfile,
-    onSave: (SellerProfile) -> Unit,
+    endpointConfig: GatewayEndpointConfig,
+    enrollmentState: EnrollmentUiState,
+    onSaveProfile: (SellerProfile) -> Unit,
+    onSaveEndpoint: (String, String, String) -> Unit,
+    onStartEnrollment: () -> Unit,
+    onCancelEnrollment: () -> Unit,
 ) {
     var ownerName by remember(profile) { mutableStateOf(profile.ownerName) }
     var productSummary by remember(profile) { mutableStateOf(profile.productSummary) }
     var pricing by remember(profile) { mutableStateOf(profile.pricingBoundaries.joinToString("\n")) }
     var delivery by remember(profile) { mutableStateOf(profile.deliveryBoundaries.joinToString("\n")) }
+    var wsUrl by remember(endpointConfig) { mutableStateOf(endpointConfig.wsUrl) }
+    var httpUrl by remember(endpointConfig) { mutableStateOf(endpointConfig.httpUrl) }
+    var authToken by remember(endpointConfig) { mutableStateOf(endpointConfig.authToken) }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .background(SurfaceElevated)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        Text("Seller Profile 与商业护栏", color = AccentCyan, fontWeight = FontWeight.Bold)
         OutlinedTextField(
             value = ownerName,
             onValueChange = { ownerName = it },
@@ -392,7 +494,7 @@ private fun SellerProfileEditor(
         )
         Button(
             onClick = {
-                onSave(
+                onSaveProfile(
                     profile.copy(
                         ownerName = ownerName.trim().ifEmpty { "Owner" },
                         productSummary = productSummary.trim(),
@@ -403,7 +505,50 @@ private fun SellerProfileEditor(
             },
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("保存 Seller Profile")
+            Text("保存 Seller Profile（持久化到 Room）")
+        }
+
+        Text("本地 Owner 声纹录入（Shadow 模式）", color = AccentCyan, fontWeight = FontWeight.Bold)
+        Text(enrollmentState.statusMessage, color = TextMuted, fontSize = 13.sp)
+        if (enrollmentState.enrolling) {
+            LinearProgressIndicator(
+                progress = { enrollmentState.progressFraction },
+                modifier = Modifier.fillMaxWidth(),
+                color = AccentCyan,
+            )
+            OutlinedButton(onClick = onCancelEnrollment, modifier = Modifier.fillMaxWidth()) {
+                Text("取消录入")
+            }
+        } else {
+            OutlinedButton(onClick = onStartEnrollment, modifier = Modifier.fillMaxWidth()) {
+                Text(if (enrollmentState.enrolled) "重新录入 30 秒本地声纹" else "开始 30 秒本地声纹录入")
+            }
+        }
+
+        Text("FastAPI Gateway 连接配置", color = AccentCyan, fontWeight = FontWeight.Bold)
+        OutlinedTextField(
+            value = wsUrl,
+            onValueChange = { wsUrl = it },
+            label = { Text("Gateway WebSocket URL (ws://...)") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = httpUrl,
+            onValueChange = { httpUrl = it },
+            label = { Text("Gateway HTTP URL (http://...)") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = authToken,
+            onValueChange = { authToken = it },
+            label = { Text("Gateway Auth Token（局域网访问必填）") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedButton(
+            onClick = { onSaveEndpoint(wsUrl, httpUrl, authToken) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("保存 Gateway 配置")
         }
     }
 }

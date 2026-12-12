@@ -58,6 +58,25 @@ COMMITMENT_PATTERNS = re.compile(
 )
 
 
+def _normalize_quote(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def verify_commitment_evidence(
+    utterance_id: str,
+    quote: str,
+    utterances_by_id: dict[str, Utterance],
+) -> bool:
+    """Reject hallucinated or empty commitment quotes; require exact substring of referenced Utterance."""
+    if not utterance_id or utterance_id not in utterances_by_id:
+        return False
+    norm_quote = _normalize_quote(quote)
+    if len(norm_quote) < 2:
+        return False
+    norm_source = _normalize_quote(utterances_by_id[utterance_id].text)
+    return norm_quote in norm_source
+
+
 def build_seller_review_messages(request: SellerReviewRequest) -> list[dict[str, str]]:
     guardrails = build_commercial_guardrail_block(request.seller_profile)
     utt_block = "\n".join(
@@ -77,7 +96,7 @@ def build_seller_review_messages(request: SellerReviewRequest) -> list[dict[str,
         '"source_utterance_id": "utt_x", "source_quote": "verbatim quote", "confidence": 0.75}], '
         '"seller_communication_upgrades": ["..."]}\n'
         "Rules:\n"
-        "- Every commitment candidate MUST include a verbatim source_quote from the utterances and stay unconfirmed.\n"
+        "- Every commitment candidate MUST reference an existing source_utterance_id and exact verbatim source_quote.\n"
         "- Respect commercial fact boundaries strictly.\n"
         f"{guardrails}"
     )
@@ -148,23 +167,37 @@ def build_deterministic_review(request: SellerReviewRequest) -> SellerReviewResp
     )
 
 
-def parse_review_json(raw_text: str, session_id: str) -> SellerReviewResponse:
+def parse_review_json(
+    raw_text: str,
+    session_id: str,
+    utterances: list[Utterance],
+) -> SellerReviewResponse:
     stripped = raw_text.strip()
     if stripped.startswith("```"):
         lines = [line for line in stripped.splitlines() if not line.strip().startswith("```")]
         stripped = "\n".join(lines).strip()
     data = json.loads(stripped)
+    if not isinstance(data, dict):
+        raise ValueError("Review payload must be a JSON object")
+
+    utterances_by_id = {u.utterance_id: u for u in utterances}
     raw_commitments = data.get("commitment_candidates") or []
     candidates: list[CommitmentCandidate] = []
     for idx, item in enumerate(raw_commitments, start=1):
         if not isinstance(item, dict):
             continue
+        source_utt_id = str(item.get("source_utterance_id") or "").strip()
+        source_quote = str(item.get("source_quote") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        if not summary or not verify_commitment_evidence(source_utt_id, source_quote, utterances_by_id):
+            # Drop fabricated, unreferenced, or empty commitment evidence at the boundary.
+            continue
         candidates.append(
             CommitmentCandidate(
                 commitment_id=str(item.get("commitment_id") or f"cm_{idx}"),
-                summary=str(item.get("summary") or "").strip() or "Pending confirmation",
-                source_utterance_id=str(item.get("source_utterance_id") or "utt_unknown"),
-                source_quote=str(item.get("source_quote") or "").strip() or "(quote unavailable)",
+                summary=summary,
+                source_utterance_id=source_utt_id,
+                source_quote=source_quote,
                 confidence=max(0.0, min(1.0, float(item.get("confidence", 0.5)))),
                 # Force unconfirmed at synthesis boundary per ADR-0002.
                 status="unconfirmed",
@@ -194,6 +227,9 @@ async def generate_seller_review(
     slow_provider: SlowSummaryProvider | None,
     circuit_breaker: SlowChannelCircuitBreaker,
     logger: PrivacySafeLogger,
+    slow_health_url: str | None = None,
+    slow_health_path: str = "/models",
+    slow_api_key: str = "",
 ) -> SellerReviewResponse:
     started = time.perf_counter()
     if not request.utterances or slow_provider is None or circuit_breaker.is_open:
@@ -208,10 +244,33 @@ async def generate_seller_review(
         )
         return result
 
+    if slow_health_url:
+        healthy = await circuit_breaker.probe_health(
+            base_url=slow_health_url,
+            health_path=slow_health_path,
+            api_key=slow_api_key,
+        )
+        if not healthy:
+            result = build_deterministic_review(request)
+            logger.log(
+                "seller_review_generated",
+                session_id=request.session_id,
+                utterance_count=len(request.utterances),
+                cue_count=len(request.cues),
+                channel=result.channel,
+                reason="slow_health_probe_failed",
+                elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+            )
+            return result
+
     messages = build_seller_review_messages(request)
     try:
         raw_json = await slow_provider.synthesize_review_json(messages)
-        result = parse_review_json(raw_json, session_id=request.session_id)
+        result = parse_review_json(
+            raw_json,
+            session_id=request.session_id,
+            utterances=request.utterances,
+        )
         circuit_breaker.record_success()
     except Exception:
         circuit_breaker.record_failure()

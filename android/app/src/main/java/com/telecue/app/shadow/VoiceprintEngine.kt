@@ -11,6 +11,7 @@ import kotlin.math.sqrt
 data class VoiceprintConfig(
     val minEnrollmentDurationMs: Long = 30_000L,
     val minUtteranceDurationMs: Long = 1_500L,
+    val minSignalRms: Float = 0.005f,
     val ownerThreshold: Float = 0.85f,
     val interlocutorThreshold: Float = 0.55f,
     val sampleRateHz: Int = 16_000,
@@ -24,7 +25,8 @@ data class VoiceprintMatchResult(
 
 /**
  * Deterministic on-device spectral-band acoustic embedding extractor.
- * Computes a compact 16-dim L2-normalized vector locally so raw enrollment audio is never uploaded.
+ * Averages spectral magnitudes across multiple windows over the full PCM buffer and guards
+ * against near-silent enrollment clips.
  */
 object OnDeviceVoiceprintExtractor {
     private val probeFrequenciesHz = floatArrayOf(
@@ -32,43 +34,58 @@ object OnDeviceVoiceprintExtractor {
         1600f, 2000f, 2500f, 3100f, 3800f, 4600f, 5600f,
     )
 
-    fun extractEmbedding(pcm16: ByteArray, sampleRateHz: Int = 16_000): List<Float> {
+    fun extractEmbedding(
+        pcm16: ByteArray,
+        sampleRateHz: Int = 16_000,
+        minSignalRms: Float = 0.005f,
+    ): List<Float>? {
         val sampleCount = pcm16.size / 2
-        if (sampleCount < 16) return List(16) { 0f }
+        if (sampleCount < 16) return null
 
         val samples = FloatArray(sampleCount)
+        var sumSq = 0.0
         var zcr = 0
         for (i in 0 until sampleCount) {
             val lo = pcm16[i * 2].toInt() and 0xFF
             val hi = pcm16[i * 2 + 1].toInt()
             val v = ((hi shl 8) or lo) / 32768f
             samples[i] = v
+            sumSq += v.toDouble() * v.toDouble()
             if (i > 0 && ((samples[i - 1] >= 0f && v < 0f) || (samples[i - 1] < 0f && v >= 0f))) {
                 zcr += 1
             }
         }
+        val rms = sqrt(sumSq / sampleCount).toFloat()
+        if (rms < minSignalRms) return null
 
-        // Goertzel-like DFT magnitude at 15 log-spaced speech bands + normalized zero-crossing rate.
-        val windowLen = minOf(sampleCount, 4096)
+        // Sample up to 12 evenly distributed 1024-sample windows across the entire recording.
+        val windowLen = minOf(sampleCount, 1024)
+        val maxWindows = 12
+        val windowCount = minOf(maxWindows, maxOf(1, sampleCount / windowLen))
+        val stride = if (windowCount > 1) (sampleCount - windowLen) / (windowCount - 1) else 0
+
         val raw = FloatArray(16)
-        for (b in probeFrequenciesHz.indices) {
-            val freq = probeFrequenciesHz[b]
-            val omega = (2.0 * PI * freq) / sampleRateHz.toDouble()
-            var real = 0.0
-            var imag = 0.0
-            for (n in 0 until windowLen) {
-                val s = samples[n].toDouble()
-                real += s * cos(omega * n)
-                imag += s * sin(omega * n)
+        for (w in 0 until windowCount) {
+            val offset = w * stride
+            for (b in probeFrequenciesHz.indices) {
+                val freq = probeFrequenciesHz[b]
+                val omega = (2.0 * PI * freq) / sampleRateHz.toDouble()
+                var real = 0.0
+                var imag = 0.0
+                for (n in 0 until windowLen) {
+                    val s = samples[offset + n].toDouble()
+                    real += s * cos(omega * n)
+                    imag += s * sin(omega * n)
+                }
+                raw[b] += (sqrt(real * real + imag * imag) / windowLen).toFloat() / windowCount
             }
-            raw[b] = (sqrt(real * real + imag * imag) / windowLen).toFloat()
         }
         raw[15] = (zcr.toFloat() / sampleCount.toFloat()).coerceIn(0f, 1f)
 
         var normSq = 0.0
         for (x in raw) normSq += x.toDouble() * x.toDouble()
         val norm = sqrt(normSq).toFloat()
-        if (norm <= 1e-6f) return List(16) { 0f }
+        if (norm <= 1e-6f) return null
         return raw.map { abs(it) / norm }
     }
 
@@ -93,14 +110,15 @@ object OnDeviceVoiceprintExtractor {
         enrolledEmbedding: List<Float>?,
         config: VoiceprintConfig = VoiceprintConfig(),
     ): VoiceprintMatchResult {
-        if (enrolledEmbedding == null) {
+        if (enrolledEmbedding == null || enrolledEmbedding.all { it == 0f }) {
             return VoiceprintMatchResult(SpeakerRole.UNCERTAIN, 0f, "not_enrolled")
         }
         // ADR-0002: short utterances (0.5-1.5s like "周五发你") have high far-field error rates.
         if (durationMs < config.minUtteranceDurationMs) {
             return VoiceprintMatchResult(SpeakerRole.UNCERTAIN, 0f, "short_utterance_guard")
         }
-        val candidate = extractEmbedding(pcm16, config.sampleRateHz)
+        val candidate = extractEmbedding(pcm16, config.sampleRateHz, config.minSignalRms)
+            ?: return VoiceprintMatchResult(SpeakerRole.UNCERTAIN, 0f, "low_signal_energy")
         val sim = cosineSimilarity(candidate, enrolledEmbedding)
         return when {
             sim >= config.ownerThreshold -> VoiceprintMatchResult(SpeakerRole.OWNER, sim, "similarity_high")
@@ -139,7 +157,7 @@ class OwnerVoiceprintEnroller(
         val raw = buffer.toByteArray()
         buffer.reset()
         accumulatedDurationMs = 0L
-        return OnDeviceVoiceprintExtractor.extractEmbedding(raw, config.sampleRateHz)
+        return OnDeviceVoiceprintExtractor.extractEmbedding(raw, config.sampleRateHz, config.minSignalRms)
     }
 
     fun reset() {

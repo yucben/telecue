@@ -78,7 +78,9 @@ private class FakeGatewayClient : GatewayClient {
         updatedContextVersions.add(contextVersion)
     }
 
-    override suspend fun endSession() = Unit
+    override suspend fun endSession() {
+        _events.emit(GatewayEvent.SessionEnded("sess_live_1"))
+    }
     override fun disconnect() = Unit
 
     suspend fun emitEvent(event: GatewayEvent) {
@@ -134,6 +136,7 @@ class SessionControllerAndStreamingTest {
             pcmBuffer = buffer,
             backoffPolicy = ExponentialBackoffPolicy(initialDelayMs = 100L, maxDelayMs = 500L),
             clockMs = { now },
+            tickIntervalMs = 0L,
         )
 
         controller.startSession(this, sessionId = "sess_live_1")

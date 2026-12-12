@@ -88,6 +88,15 @@ fun GlanceableCueSection(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
+                    if (slotState.streamingPreview.isNotBlank()) {
+                        Text(
+                            text = slotState.streamingPreview,
+                            color = TextPrimary,
+                            fontSize = 16.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     LinearProgressIndicator(
                         modifier = Modifier.fillMaxWidth(),
                         color = AccentCyan,

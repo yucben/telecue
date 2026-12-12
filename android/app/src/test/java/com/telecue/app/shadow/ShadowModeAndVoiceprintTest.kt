@@ -99,7 +99,7 @@ class ShadowModeAndVoiceprintTest {
     fun shadowCoordinatorLogsAlignmentAndAutoGateWithoutTouchingLiveCueSlot() = runTest {
         val profileRepo = SellerProfileRepository(db.sellerProfileDao())
         profileRepo.save(SellerProfile(ownerName = "Alex", blindSpots = listOf("SOC2")))
-        val ownerEmbedding = OnDeviceVoiceprintExtractor.extractEmbedding(sinePcm(250.0, 2_000))
+        val ownerEmbedding = OnDeviceVoiceprintExtractor.extractEmbedding(sinePcm(250.0, 2_000))!!
         profileRepo.saveVoiceprintEmbedding(ownerEmbedding)
 
         val arbiter = CueArbiter()

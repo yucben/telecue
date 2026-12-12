@@ -117,22 +117,24 @@ async def test_openai_compatible_llm_adapter_parses_sse_and_validates_key() -> N
         transport=httpx.MockTransport(sse_handler),
     )
     chunks = [c async for c in provider.stream_merged_gate_and_cue(req)]
-    assert len(chunks) == 1
-    assert chunks[0].should_cue is True
-    assert chunks[0].topic_key == "on_prem_deployment"
-    assert chunks[0].category == "blind_spot_rescue"
-    assert "云端标准版" in chunks[0].delta
+    # Incremental SSE deltas emitted before final parsed metadata chunk
+    assert len(chunks) >= 2
+    assert chunks[0].done is False
+    assert chunks[-1].done is True
+    assert chunks[-1].should_cue is True
+    assert chunks[-1].topic_key == "on_prem_deployment"
+    assert chunks[-1].category == "blind_spot_rescue"
+    assert "云端标准版" in chunks[-1].delta
 
 
-def test_parse_merged_cue_json_handles_markdown_fences_and_fallback() -> None:
+def test_parse_merged_cue_json_handles_markdown_fences_and_rejects_malformed() -> None:
     fenced = '```json\n{"should_cue": false, "topic_key": "chit_chat", "category": "concept_decode", "priority": 20, "lines": []}\n```'
     parsed = parse_merged_cue_json(fenced)
     assert parsed.should_cue is False
     assert parsed.topic_key == "chit_chat"
 
-    plain = parse_merged_cue_json("先确认对方真实预算范围")
-    assert plain.should_cue is True
-    assert plain.delta == "先确认对方真实预算范围"
+    with pytest.raises(Exception):
+        parse_merged_cue_json("NOT JSON AT ALL")
 
 
 @pytest.mark.skipif(not LOCAL_FIXTURE.exists(), reason="Local private .m4a fixture not present")

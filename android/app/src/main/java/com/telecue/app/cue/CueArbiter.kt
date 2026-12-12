@@ -28,6 +28,7 @@ sealed interface CueSlotState {
         val contextVersion: Int,
         val startedAtMs: Long,
         val deadlineAtMs: Long,
+        val streamingPreview: String = "",
     ) : CueSlotState
 
     data class Showing(val cue: LiveCue) : CueSlotState
@@ -78,6 +79,17 @@ class CueArbiter(
 
     fun dismissalHistory(): List<DismissedCueEvent> = dismissedLog.toList()
 
+    /**
+     * Explicitly resets arbitration state at Session boundaries so prior context versions,
+     * topic cooldowns, or active cards never leak into a new Session.
+     */
+    fun resetForNewSession() {
+        slotState = CueSlotState.Idle
+        currentContextVersion = 0
+        topicLastShownAtMs.clear()
+        dismissedLog.clear()
+    }
+
     fun advanceContextVersion(newVersion: Int) {
         if (newVersion <= currentContextVersion) return
         currentContextVersion = newVersion
@@ -108,6 +120,14 @@ class CueArbiter(
             startedAtMs = nowMs,
             deadlineAtMs = nowMs + config.shimmerTimeoutMs,
         )
+    }
+
+    fun appendStreamingDelta(traceId: String, contextVersion: Int, delta: String) {
+        if (contextVersion < currentContextVersion || delta.isEmpty()) return
+        val current = slotState
+        if (current is CueSlotState.Loading && current.traceId == traceId) {
+            slotState = current.copy(streamingPreview = (current.streamingPreview + delta).take(160))
+        }
     }
 
     fun onCueCancelled(traceId: String) {

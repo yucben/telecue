@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import websockets
 
+from telecue_gateway.config import validate_fast_channel_endpoint
 from telecue_gateway.domain import CueCategory, CueGenerationRequest
 from telecue_gateway.ports import AsrEvent, AsrStream, LlmCueChunk
 from telecue_gateway.prompts import build_fast_cue_messages
@@ -31,15 +32,11 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
 
     try:
         payload = json.loads(stripped)
-    except json.JSONDecodeError:
-        return LlmCueChunk(
-            delta=stripped,
-            should_cue=True,
-            topic_key="general",
-            category="blind_spot_rescue",
-            priority=75,
-            done=True,
-        )
+    except json.JSONDecodeError as exc:
+        raise ProviderRequestError("LLM returned malformed non-JSON cue payload") from exc
+
+    if not isinstance(payload, dict):
+        raise ProviderRequestError("LLM cue payload must be a JSON object")
 
     should_cue = bool(payload.get("should_cue", True))
     topic_key = str(payload.get("topic_key") or "general")[:64]
@@ -76,7 +73,7 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
 
 
 class OpenAICompatibleLlmProvider:
-    """Thin OpenAI-compatible non-reasoning fast LLM adapter."""
+    """Thin OpenAI-compatible non-reasoning LLM adapter with true SSE token streaming."""
 
     def __init__(
         self,
@@ -85,8 +82,13 @@ class OpenAICompatibleLlmProvider:
         model: str,
         timeout_sec: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        enforce_fast_channel_boundary: bool = True,
+        is_tunneled: bool = False,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        if enforce_fast_channel_boundary:
+            self._base_url = validate_fast_channel_endpoint(base_url, is_tunneled=is_tunneled)
+        else:
+            self._base_url = base_url.strip().rstrip("/")
         self._api_key = api_key.strip()
         self._model = model
         self._timeout_sec = timeout_sec
@@ -144,6 +146,8 @@ class OpenAICompatibleLlmProvider:
                         token = delta_obj.get("content")
                         if isinstance(token, str) and token:
                             collected.append(token)
+                            # Stream incremental tokens immediately so TTFT telemetry is genuine.
+                            yield LlmCueChunk(delta=token, done=False)
             except httpx.HTTPError as exc:
                 raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
 
@@ -202,24 +206,33 @@ class DashScopeParaformerAsrStream:
         model: str,
         session_id: str,
         sample_rate_hz: int = 16000,
+        startup_timeout_sec: float = 5.0,
+        ws_factory: Any = None,
     ) -> None:
         self._ws_url = ws_url
         self._api_key = api_key
         self._model = model
         self._session_id = session_id
         self._sample_rate_hz = sample_rate_hz
+        self._startup_timeout_sec = startup_timeout_sec
+        self._ws_factory = ws_factory
         self._task_id = uuid.uuid4().hex
+        self._stream_id = uuid.uuid4().hex[:8]
         self._ws: Any = None
+        self._task_started = False
         self._seq = 0
 
     async def connect(self) -> None:
         if not self._api_key:
             raise ProviderConfigError("TELECUE_ASR_API_KEY is required for live DashScope ASR")
-        self._ws = await websockets.connect(
-            self._ws_url,
-            additional_headers={"Authorization": f"bearer {self._api_key}"},
-            open_timeout=5.0,
-        )
+        if self._ws_factory is not None:
+            self._ws = await self._ws_factory(self._ws_url, self._api_key)
+        else:
+            self._ws = await websockets.connect(
+                self._ws_url,
+                additional_headers={"Authorization": f"bearer {self._api_key}"},
+                open_timeout=self._startup_timeout_sec,
+            )
         run_task = {
             "header": {
                 "action": "run-task",
@@ -240,12 +253,33 @@ class DashScopeParaformerAsrStream:
         }
         await self._ws.send(json.dumps(run_task))
 
+        # DashScope protocol requires waiting for `task-started` before streaming binary PCM frames.
+        try:
+            async with asyncio.timeout(self._startup_timeout_sec):
+                while True:
+                    raw = await self._ws.recv()
+                    if not isinstance(raw, str):
+                        continue
+                    frame = json.loads(raw)
+                    event_name = (frame.get("header") or {}).get("event")
+                    if event_name == "task-started":
+                        self._task_started = True
+                        break
+                    if event_name == "task-failed":
+                        await self.close()
+                        raise ProviderRequestError("DashScope ASR rejected run-task startup")
+        except TimeoutError as exc:
+            await self.close()
+            raise ProviderRequestError("DashScope ASR timed out waiting for task-started") from exc
+
     async def send_audio(self, pcm_bytes: bytes) -> None:
-        if self._ws is not None and pcm_bytes:
+        if not self._task_started or self._ws is None:
+            raise ProviderRequestError("Cannot send PCM before DashScope task-started acknowledgment")
+        if pcm_bytes:
             await self._ws.send(pcm_bytes)
 
     async def finish(self) -> None:
-        if self._ws is None:
+        if self._ws is None or not self._task_started:
             return
         finish_msg = {
             "header": {
@@ -280,7 +314,7 @@ class DashScopeParaformerAsrStream:
                 continue
             self._seq += 1
             yield AsrEvent(
-                utterance_id=f"utt_{self._session_id}_{self._seq}",
+                utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
                 text=text,
                 is_final=bool(sentence.get("sentence_end", False)),
                 start_ms=int(sentence.get("begin_time") or 0),
@@ -288,16 +322,18 @@ class DashScopeParaformerAsrStream:
             )
 
     async def close(self) -> None:
+        self._task_started = False
         if self._ws is not None:
             await self._ws.close()
             self._ws = None
 
 
 class DashScopeParaformerAsrProvider:
-    def __init__(self, ws_url: str, api_key: str, model: str) -> None:
+    def __init__(self, ws_url: str, api_key: str, model: str, ws_factory: Any = None) -> None:
         self._ws_url = ws_url
         self._api_key = api_key.strip()
         self._model = model
+        self._ws_factory = ws_factory
 
     async def open_stream(
         self, session_id: str, sample_rate_hz: int = 16000
@@ -308,16 +344,18 @@ class DashScopeParaformerAsrProvider:
             model=self._model,
             session_id=session_id,
             sample_rate_hz=sample_rate_hz,
+            ws_factory=self._ws_factory,
         )
         await stream.connect()
         return stream
 
 
 class MockAsrStream:
-    """Offline deterministic ASR stream for Slice 0 replay smoke tests."""
+    """Offline deterministic ASR stream with globally unique per-stream utterance IDs."""
 
     def __init__(self, session_id: str, sample_rate_hz: int = 16000) -> None:
         self._session_id = session_id
+        self._stream_id = uuid.uuid4().hex[:8]
         self._bytes_per_ms = (sample_rate_hz * 2) / 1000.0
         self._total_bytes = 0
         self._last_emit_bytes = 0
@@ -326,7 +364,6 @@ class MockAsrStream:
 
     async def send_audio(self, pcm_bytes: bytes) -> None:
         self._total_bytes += len(pcm_bytes)
-        # Emit one synthetic utterance every ~3 seconds of PCM audio (96,000 bytes at 16 kHz s16le).
         chunk_threshold = int(self._bytes_per_ms * 3000)
         if (self._total_bytes - self._last_emit_bytes) >= chunk_threshold:
             start_ms = int(self._last_emit_bytes / self._bytes_per_ms)
@@ -335,7 +372,7 @@ class MockAsrStream:
             self._seq += 1
             await self._queue.put(
                 AsrEvent(
-                    utterance_id=f"utt_mock_{self._seq}",
+                    utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
                     text=f"[mock-segment-{self._seq}] 客户询问交付周期、报价边界与合规能力",
                     is_final=True,
                     start_ms=start_ms,
@@ -350,7 +387,7 @@ class MockAsrStream:
             self._seq += 1
             await self._queue.put(
                 AsrEvent(
-                    utterance_id=f"utt_mock_{self._seq}",
+                    utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
                     text=f"[mock-segment-{self._seq}] 确认下周沟通细节与试用范围",
                     is_final=True,
                     start_ms=start_ms,

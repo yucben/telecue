@@ -96,17 +96,24 @@ class SellerReviewAndUndoTest {
         assertTrue(md.contains("[x] Confirmed"))
         assertTrue(md.contains("周五前我把报价和演示视频发你"))
 
-        // 3. Dismissed Cue appears in review queue; approving updates SellerProfile and undo restores snapshot
+        // 3. Dismissed Cue appears in review queue; approving updates SellerProfile and targeted undo restores without clobbering manual edits
         val queue = repo.listUnreviewedDismissedCues("sess_rev")
         assertEquals(1, queue.size)
         assertFalse(profileRepo.loadOrDefault().knownTopics.contains("basic_oauth"))
 
-        val beforeSnapshot = repo.approveDismissedCueIntoProfile("cue_dismissed_1", "basic_oauth")
+        val addedTopic = repo.approveDismissedCueIntoProfile("cue_dismissed_1", "basic_oauth")
+        assertEquals("basic_oauth", addedTopic)
         assertTrue(profileRepo.loadOrDefault().knownTopics.contains("basic_oauth"))
         assertTrue(repo.listUnreviewedDismissedCues("sess_rev").isEmpty())
 
-        repo.undoProfileUpdate(beforeSnapshot)
-        assertFalse(profileRepo.loadOrDefault().knownTopics.contains("basic_oauth"))
-        assertEquals(listOf("saas_billing"), profileRepo.loadOrDefault().knownTopics)
+        // Simulate unrelated manual profile edit before pressing undo
+        val manualEdit = profileRepo.loadOrDefault().copy(ownerName = "Alex Edited")
+        profileRepo.save(manualEdit)
+
+        repo.undoApprovedTopic(addedTopic!!)
+        val afterUndo = profileRepo.loadOrDefault()
+        assertFalse(afterUndo.knownTopics.contains("basic_oauth"))
+        assertEquals(listOf("saas_billing"), afterUndo.knownTopics)
+        assertEquals("Alex Edited", afterUndo.ownerName)
     }
 }

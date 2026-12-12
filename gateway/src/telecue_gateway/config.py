@@ -50,6 +50,9 @@ class GatewaySettings(BaseSettings):
         extra="ignore",
     )
 
+    # Optional bearer/query token required when exposing gateway beyond localhost.
+    gateway_auth_token: str = ""
+
     asr_provider: Literal["dashscope", "mock"] = "mock"
     asr_api_key: str = ""
     asr_ws_url: str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference/"

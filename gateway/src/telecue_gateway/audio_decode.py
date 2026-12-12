@@ -19,6 +19,15 @@ class DecodedAudioSummary:
     frame_count: int
 
 
+def _extract_valid_pcm_bytes(resampled: av.AudioFrame) -> bytes:
+    """Extract only valid mono s16le PCM bytes, stripping FFmpeg SIMD plane stride padding."""
+    expected_bytes = resampled.samples * BYTES_PER_SAMPLE
+    if expected_bytes <= 0:
+        return b""
+    plane_bytes = bytes(resampled.planes[0])
+    return plane_bytes[:expected_bytes]
+
+
 def iter_pcm16_frames(
     audio_path: Path,
     *,
@@ -64,9 +73,8 @@ def iter_pcm16_frames(
             try:
                 seek_pts = int(start_sec / float(stream.time_base))
                 container.seek(seek_pts, stream=stream, backward=True, any_frame=False)
-                # After seeking, track timestamp from frame PTS when available; fall back to 0 skip.
                 skip_bytes = 0
-            except av.AVError:
+            except (av.FFmpegError, ValueError, RuntimeError):
                 pass
 
         for packet in container.demux(stream):
@@ -76,7 +84,9 @@ def iter_pcm16_frames(
                     if frame_start_sec + (frame.samples / max(frame.sample_rate, 1)) < start_sec:
                         continue
                 for resampled in resampler.resample(frame):
-                    raw = bytes(resampled.planes[0])
+                    raw = _extract_valid_pcm_bytes(resampled)
+                    if not raw:
+                        continue
                     if skip_bytes > 0:
                         if seen_bytes + len(raw) <= skip_bytes:
                             seen_bytes += len(raw)
@@ -106,7 +116,9 @@ def iter_pcm16_frames(
 
         # Flush resampler tail
         for resampled in resampler.resample(None):
-            raw = bytes(resampled.planes[0])
+            raw = _extract_valid_pcm_bytes(resampled)
+            if not raw:
+                continue
             if max_emit_bytes is not None:
                 remaining = max_emit_bytes - emitted_bytes - len(buffer)
                 if remaining <= 0:

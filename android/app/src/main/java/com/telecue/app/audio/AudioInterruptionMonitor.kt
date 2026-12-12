@@ -1,11 +1,14 @@
 package com.telecue.app.audio
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
 import android.os.Build
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
 import com.telecue.app.domain.PauseReason
 import com.telecue.app.domain.SessionLifecycleReducer
 import com.telecue.app.domain.SessionState
@@ -28,8 +31,7 @@ data class InterruptionSnapshot(
 
     val canManuallyResume: Boolean
         get() = sessionState.status == SessionStatus.PAUSED &&
-            sessionState.pauseReason == PauseReason.SYSTEM_INTERRUPTED &&
-            !isSystemPreempted
+            (sessionState.pauseReason == PauseReason.OWNER_MANUAL || !isSystemPreempted)
 }
 
 /**
@@ -59,19 +61,29 @@ object AudioInterruptionStateMachine {
 }
 
 /**
- * Android system bridge watching AudioRecordingConfiguration.isClientSilenced(),
- * AudioManager.getMode(), and TelephonyCallback (API 31+).
+ * Android system bridge watching AudioRecordingConfiguration.isClientSilenced() (scoped to our
+ * active audio session when known), AudioManager.getMode(), and TelephonyCallback (API 31+).
  */
 class AndroidAudioInterruptionObserver(
     private val context: Context,
+    private val ownAudioSessionIdProvider: () -> Int? = { null },
     private val onSignal: (AudioInterruptionSignal) -> Unit,
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
 
+    var telephonyCallbackRegistered: Boolean = false
+        private set
+
     private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
         override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
-            val silenced = configs.any { it.isClientSilenced }
+            val ownId = ownAudioSessionIdProvider()
+            val relevant = if (ownId != null) {
+                configs.filter { it.clientAudioSessionId == ownId }
+            } else {
+                configs
+            }
+            val silenced = relevant.any { it.isClientSilenced }
             onSignal(AudioInterruptionSignal.MicSilenced(silenced))
             onSignal(AudioInterruptionSignal.AudioModeChanged(audioManager.mode))
         }
@@ -84,17 +96,24 @@ class AndroidAudioInterruptionObserver(
         onSignal(AudioInterruptionSignal.AudioModeChanged(audioManager.mode))
 
         val tm = telephonyManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && tm != null) {
+        val hasPhonePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && tm != null && hasPhonePerm) {
             val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
                 override fun onCallStateChanged(state: Int) {
                     val active = state != TelephonyManager.CALL_STATE_IDLE
                     onSignal(AudioInterruptionSignal.TelephonyCallActive(active))
                 }
             }
-            runCatching {
+            telephonyCallbackRegistered = runCatching {
                 tm.registerTelephonyCallback(context.mainExecutor, cb)
                 telephonyCallback = cb
-            }
+                true
+            }.getOrDefault(false)
+        } else {
+            telephonyCallbackRegistered = false
         }
     }
 
@@ -107,5 +126,6 @@ class AndroidAudioInterruptionObserver(
             }
             telephonyCallback = null
         }
+        telephonyCallbackRegistered = false
     }
 }
