@@ -5,6 +5,7 @@ import com.telecue.app.audio.AudioInterruptionSignal
 import com.telecue.app.audio.AudioInterruptionStateMachine
 import com.telecue.app.audio.AudioStreamSource
 import com.telecue.app.audio.InterruptionSnapshot
+import com.telecue.app.audio.SpeechEvent
 import com.telecue.app.audio.SpeechSegment
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.ArbiterDecision
@@ -109,6 +110,8 @@ class SessionController(
     private var activeConnectionGeneration: Long = 0L
     private var connectionTransmittedStreamMs: Long = 0L
     private var sessionTimelineBaseMs: Long = 0L
+    private var activeSpanStreamStartMs: Long? = null
+    private var activeSpanDeliveredFully: Boolean = true
 
     private var eventsJob: Job? = null
     private var audioJob: Job? = null
@@ -265,11 +268,31 @@ class SessionController(
         val sid = _uiState.value.session.sessionId
         var finalizationError: String? = null
 
-        val trailing = vadSegmenter.flush()
-        if (trailing != null && sid != null) {
-            val sent = if (asrReady) transmitSegment(sid, trailing) else false
-            if (!sent) {
-                finalizationError = "incomplete_finalization: trailing audio could not be transmitted"
+        val trailingEvents = vadSegmenter.flushStreaming()
+        if (trailingEvents.isNotEmpty() && sid != null) {
+            for (ev in trailingEvents) {
+                when (ev) {
+                    is SpeechEvent.Audio -> {
+                        val sent = if (asrReady) transmitAudioChunk(ev.pcm16, ev.startMs, ev.endMs, ev.sampleRateHz) else false
+                        if (!sent) {
+                            activeSpanDeliveredFully = false
+                            finalizationError = "incomplete_finalization: trailing audio could not be transmitted"
+                        }
+                    }
+                    is SpeechEvent.Ended -> {
+                        if (activeSpanDeliveredFully) {
+                            val spanStart = activeSpanStreamStartMs ?: ev.segment.streamStartMs
+                            val spanEnd = connectionTransmittedStreamMs
+                            onSpeechSegmentCaptured?.invoke(
+                                sid,
+                                ev.segment.copy(streamStartMs = spanStart, streamEndMs = spanEnd),
+                            )
+                        }
+                        activeSpanStreamStartMs = null
+                        activeSpanDeliveredFully = true
+                    }
+                    is SpeechEvent.Started -> Unit
+                }
             }
         }
         vadSegmenter.reset()
@@ -387,6 +410,8 @@ class SessionController(
         activeConnectionGeneration = 0L
         connectionTransmittedStreamMs = 0L
         sessionTimelineBaseMs = 0L
+        activeSpanStreamStartMs = null
+        activeSpanDeliveredFully = true
         asrReady = false
         if (ownedAudioPump) {
             audioSource.stop()
@@ -423,36 +448,80 @@ class SessionController(
         audioJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             audioSource.capture(AudioCaptureConfig()).collect { frame ->
                 if (_uiState.value.session.status != SessionStatus.ACTIVE) return@collect
-                val segment = vadSegmenter.feed(frame) ?: return@collect
-                val sent = if (asrReady) transmitSegment(sessionId, segment) else false
-                if (!sent) {
-                    pcmBuffer.enqueue(segment.pcm16, segment.startMs, segment.endMs)
-                    _uiState.value = _uiState.value.copy(bufferedAudioBytes = pcmBuffer.bufferedBytes)
+                val events = vadSegmenter.feedStreaming(frame)
+                for (ev in events) {
+                    when (ev) {
+                        is SpeechEvent.Started -> {
+                            activeSpanStreamStartMs = connectionTransmittedStreamMs
+                            activeSpanDeliveredFully = true
+                        }
+                        is SpeechEvent.Audio -> {
+                            val sent = if (asrReady) {
+                                transmitAudioChunk(ev.pcm16, ev.startMs, ev.endMs, ev.sampleRateHz)
+                            } else {
+                                false
+                            }
+                            if (!sent) {
+                                activeSpanDeliveredFully = false
+                                pcmBuffer.enqueue(ev.pcm16, ev.startMs, ev.endMs)
+                                _uiState.value = _uiState.value.copy(bufferedAudioBytes = pcmBuffer.bufferedBytes)
+                            }
+                        }
+                        is SpeechEvent.Ended -> {
+                            if (activeSpanDeliveredFully) {
+                                val spanStart = activeSpanStreamStartMs ?: ev.segment.streamStartMs
+                                val spanEnd = connectionTransmittedStreamMs
+                                onSpeechSegmentCaptured?.invoke(
+                                    sessionId,
+                                    ev.segment.copy(streamStartMs = spanStart, streamEndMs = spanEnd),
+                                )
+                            }
+                            activeSpanStreamStartMs = null
+                            activeSpanDeliveredFully = true
+                        }
+                    }
                 }
             }
         }
     }
 
     /**
-     * Transmits PCM over the active ASR stream and advances the stream-relative timeline ONLY for
-     * delivered chunks so shadow attribution never drifts on dropped audio.
+     * Transmits an incremental PCM chunk over the active ASR stream and advances the stream-relative
+     * timeline ONLY for delivered chunks so shadow attribution never drifts on dropped audio.
      */
-    private suspend fun transmitSegment(sessionId: String, segment: SpeechSegment): Boolean {
-        val sent = gatewayClient.sendAudio(segment.pcm16)
+    private suspend fun transmitAudioChunk(
+        pcm16: ByteArray,
+        captureStartMs: Long,
+        captureEndMs: Long,
+        sampleRateHz: Int = 16000,
+    ): Boolean {
+        val sent = gatewayClient.sendAudio(pcm16)
         if (!sent) return false
-        val bytesPerMs = maxOf((segment.sampleRateHz * 2L) / 1000L, 1L)
-        val durationMs = segment.pcm16.size.toLong() / bytesPerMs
+        val bytesPerMs = maxOf((sampleRateHz * 2L) / 1000L, 1L)
+        val durationMs = pcm16.size.toLong() / bytesPerMs
         val streamStart = connectionTransmittedStreamMs
         val streamEnd = streamStart + durationMs
         connectionTransmittedStreamMs = streamEnd
-        lastCaptureEndMs = segment.endMs
-        transmittedIntervals.addLast(TransmittedInterval(streamStart, streamEnd, segment.endMs))
-        while (transmittedIntervals.size > 64) {
+        lastCaptureEndMs = captureEndMs
+        transmittedIntervals.addLast(TransmittedInterval(streamStart, streamEnd, captureEndMs))
+        while (transmittedIntervals.size > 128) {
             transmittedIntervals.removeFirst()
         }
+        return true
+    }
+
+    private suspend fun transmitSegment(sessionId: String, segment: SpeechSegment): Boolean {
+        val streamStart = connectionTransmittedStreamMs
+        val sent = transmitAudioChunk(
+            pcm16 = segment.pcm16,
+            captureStartMs = segment.startMs,
+            captureEndMs = segment.endMs,
+            sampleRateHz = segment.sampleRateHz,
+        )
+        if (!sent) return false
         onSpeechSegmentCaptured?.invoke(
             sessionId,
-            segment.copy(streamStartMs = streamStart, streamEndMs = streamEnd),
+            segment.copy(streamStartMs = streamStart, streamEndMs = connectionTransmittedStreamMs),
         )
         return true
     }
@@ -572,6 +641,16 @@ class SessionController(
                     )
                     utteranceDao.upsert(persistedEntity)
                     onUtterancePersisted?.invoke(shadowEntity)
+                    _uiState.value = _uiState.value.copy(lastUtteranceId = event.utteranceId)
+                } else if (event.stability >= 0.5) {
+                    // Track stable in-flight partial so manual rescue binds to current live speech (U1).
+                    utteranceTelemetryById.putIfAbsent(
+                        event.utteranceId,
+                        UtteranceTelemetry(
+                            captureEndMs = lookupCaptureEndMs(event.startMs, event.endMs),
+                            asrFinalMs = null,
+                        ),
+                    )
                     _uiState.value = _uiState.value.copy(lastUtteranceId = event.utteranceId)
                 }
             }

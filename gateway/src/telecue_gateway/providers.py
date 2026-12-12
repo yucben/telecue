@@ -166,7 +166,7 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
 
 
 class OpenAICompatibleLlmProvider:
-    """Thin OpenAI-compatible non-reasoning LLM adapter with true SSE token streaming."""
+    """Thin OpenAI-compatible non-reasoning LLM adapter with pooled HTTP client & SSE streaming."""
 
     def __init__(
         self,
@@ -175,6 +175,7 @@ class OpenAICompatibleLlmProvider:
         model: str,
         timeout_sec: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
         enforce_fast_channel_boundary: bool = True,
         is_tunneled: bool = False,
     ) -> None:
@@ -186,6 +187,25 @@ class OpenAICompatibleLlmProvider:
         self._model = model
         self._timeout_sec = timeout_sec
         self._transport = transport
+        self._external_client = http_client
+        self._pooled_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._pooled_client is None or self._pooled_client.is_closed:
+            self._pooled_client = httpx.AsyncClient(
+                timeout=self._timeout_sec,
+                transport=self._transport,
+                trust_env=should_trust_env_proxy(self._base_url),
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            )
+        return self._pooled_client
+
+    async def aclose(self) -> None:
+        if self._pooled_client is not None and not self._pooled_client.is_closed:
+            await self._pooled_client.aclose()
+        self._pooled_client = None
 
     async def stream_merged_gate_and_cue(
         self, request: CueGenerationRequest
@@ -208,47 +228,43 @@ class OpenAICompatibleLlmProvider:
 
         collected: list[str] = []
         emitted_display_chars = 0
-        async with httpx.AsyncClient(
-            timeout=self._timeout_sec,
-            transport=self._transport,
-            trust_env=should_trust_env_proxy(self._base_url),
-        ) as client:
-            try:
-                async with client.stream(
-                    "POST",
-                    f"{self._base_url}/chat/completions",
-                    headers=headers,
-                    json=body,
-                ) as response:
-                    if response.status_code >= 400:
-                        raise ProviderRequestError(
-                            f"LLM endpoint returned HTTP {response.status_code}"
-                        )
-                    async for line in response.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = event.get("choices") or []
-                        if not choices:
-                            continue
-                        delta_obj = choices[0].get("delta") or {}
-                        token = delta_obj.get("content")
-                        if isinstance(token, str) and token:
-                            collected.append(token)
-                            # Extract only human-readable cue text inside `"lines":[...]` — never stream raw JSON syntax.
-                            display_so_far = extract_partial_cue_lines("".join(collected))
-                            if len(display_so_far) > emitted_display_chars:
-                                new_text = display_so_far[emitted_display_chars:]
-                                emitted_display_chars = len(display_so_far)
-                                yield LlmCueChunk(delta=new_text, done=False)
-            except httpx.HTTPError as exc:
-                raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
+        client = self._get_client()
+        try:
+            async with client.stream(
+                "POST",
+                f"{self._base_url}/chat/completions",
+                headers=headers,
+                json=body,
+            ) as response:
+                if response.status_code >= 400:
+                    raise ProviderRequestError(
+                        f"LLM endpoint returned HTTP {response.status_code}"
+                    )
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    delta_obj = choices[0].get("delta") or {}
+                    token = delta_obj.get("content")
+                    if isinstance(token, str) and token:
+                        collected.append(token)
+                        # Extract only human-readable cue text inside `"lines":[...]` — never stream raw JSON syntax.
+                        display_so_far = extract_partial_cue_lines("".join(collected))
+                        if len(display_so_far) > emitted_display_chars:
+                            new_text = display_so_far[emitted_display_chars:]
+                            emitted_display_chars = len(display_so_far)
+                            yield LlmCueChunk(delta=new_text, done=False)
+        except httpx.HTTPError as exc:
+            raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
 
         yield parse_merged_cue_json("".join(collected))
 
@@ -270,22 +286,18 @@ class OpenAICompatibleLlmProvider:
             "max_tokens": max_tokens,
             "stream": False,
         }
-        async with httpx.AsyncClient(
-            timeout=self._timeout_sec,
-            transport=self._transport,
-            trust_env=should_trust_env_proxy(self._base_url),
-        ) as client:
-            try:
-                resp = await client.post(
-                    f"{self._base_url}/chat/completions",
-                    headers=headers,
-                    json=body,
-                )
-                if resp.status_code >= 400:
-                    raise ProviderRequestError(f"LLM endpoint returned HTTP {resp.status_code}")
-                data = resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
-                raise ProviderRequestError(f"LLM completion failure: {type(exc).__name__}") from exc
+        client = self._get_client()
+        try:
+            resp = await client.post(
+                f"{self._base_url}/chat/completions",
+                headers=headers,
+                json=body,
+            )
+            if resp.status_code >= 400:
+                raise ProviderRequestError(f"LLM endpoint returned HTTP {resp.status_code}")
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderRequestError(f"LLM completion failure: {type(exc).__name__}") from exc
 
         choices = data.get("choices") or []
         if not choices:
@@ -321,6 +333,8 @@ class DashScopeParaformerAsrStream:
         self._ws: Any = None
         self._task_started = False
         self._seq = 0
+        self._active_utt_id: str | None = None
+        self._active_revision = 0
 
     async def connect(self) -> None:
         if not self._api_key:
@@ -414,13 +428,25 @@ class DashScopeParaformerAsrStream:
             text = str(sentence.get("text") or "").strip()
             if not text:
                 continue
-            self._seq += 1
+            is_final = bool(sentence.get("sentence_end", False))
+            if self._active_utt_id is None:
+                self._seq += 1
+                self._active_utt_id = f"utt_{self._session_id}_{self._stream_id}_{self._seq}"
+                self._active_revision = 0
+            self._active_revision += 1
+            utt_id = self._active_utt_id
+            rev = self._active_revision
+            if is_final:
+                self._active_utt_id = None
+                self._active_revision = 0
             yield AsrEvent(
-                utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
+                utterance_id=utt_id,
                 text=text,
-                is_final=bool(sentence.get("sentence_end", False)),
+                is_final=is_final,
                 start_ms=int(sentence.get("begin_time") or 0),
                 end_ms=int(sentence.get("end_time") or 0),
+                revision=rev,
+                stability=1.0 if is_final else 0.75,
             )
         if not saw_task_finished:
             raise ProviderRequestError("DashScope ASR closed without task-finished acknowledgment")

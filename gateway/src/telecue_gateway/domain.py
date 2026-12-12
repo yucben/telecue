@@ -34,6 +34,8 @@ class Utterance(BaseModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     is_final: bool = True
+    revision: int = Field(default=1, ge=1)
+    stability: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class CueEnvelope(BaseModel):

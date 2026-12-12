@@ -44,10 +44,11 @@ def build_fast_cue_messages(request: CueGenerationRequest) -> list[dict[str, str
     system_prompt = (
         "You are Telecue, a real-time Seller co-pilot for a founder/builder Owner.\n"
         "Perform gating and Cue generation in ONE response.\n"
-        "Output strictly compact JSON on one line:\n"
-        '{"should_cue": true|false, "topic_key": "short_snake_case", '
+        "Output strictly compact JSON on one line (keep key order so lines stream early):\n"
+        '{"should_cue": true|false, "lines": ["line 1 (<=28 chars/12 words)", "optional line 2"], '
+        '"topic_key": "short_snake_case", '
         '"category": "blind_spot_rescue"|"concept_decode"|"requirement_probe", '
-        '"priority": 1-100, "lines": ["line 1 (<=28 chars/12 words)", "optional line 2"]}\n'
+        '"priority": 1-100}\n'
         "Constraints:\n"
         "- Maximum 2 short glanceable lines (conversational handles + clarifying question, never paragraphs).\n"
         "- For MANUAL_RESCUE, should_cue MUST be true unless conversation is empty.\n"

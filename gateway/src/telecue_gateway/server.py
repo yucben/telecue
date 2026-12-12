@@ -22,6 +22,9 @@ class _OpenAISlowSummaryAdapter:
     async def synthesize_review_json(self, messages: list[dict[str, str]]) -> str:
         return await self._provider.complete_json(messages)
 
+    async def aclose(self) -> None:
+        await self._provider.aclose()
+
 
 def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
     install_transport_log_redaction()

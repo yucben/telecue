@@ -163,11 +163,13 @@ class SessionControllerAndStreamingTest {
         advanceUntilIdle()
         assertTrue(controller.uiState.value.connected)
 
-        // Emit speech -> VAD segment -> sent over WebSocket
+        // Emit speech -> incremental VAD streaming -> sent immediately over WebSocket (U1)
         audio.frames.emit(pcmFrame(4000, tsMs = 10_000L))
-        audio.frames.emit(pcmFrame(10, tsMs = 10_032L))
         advanceUntilIdle()
         assertEquals(1, gateway.sentAudioChunks.size)
+        audio.frames.emit(pcmFrame(10, tsMs = 10_032L))
+        advanceUntilIdle()
+        assertEquals(1024, gateway.sentAudioChunks.sumOf { it.size })
 
         // Gateway emits ASR final + telemetry + manual rescue cue
         gateway.emitEvent(GatewayEvent.TelemetryReceived("utt_1", "asr_final", tsMs = 10_150L, elapsedMs = 110.0))

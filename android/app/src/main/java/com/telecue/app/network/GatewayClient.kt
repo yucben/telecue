@@ -41,6 +41,8 @@ sealed interface GatewayEvent {
         val startMs: Long,
         val endMs: Long,
         val isFinal: Boolean,
+        val revision: Int = 1,
+        val stability: Double = 1.0,
     ) : GatewayEvent
 
     data class CueDelta(
@@ -345,6 +347,8 @@ class OkHttpGatewayClient(
                     startMs = u["start_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                     endMs = u["end_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                     isFinal = u["is_final"]?.jsonPrimitive?.booleanOrNull ?: true,
+                    revision = u["revision"]?.jsonPrimitive?.intOrNull ?: 1,
+                    stability = u["stability"]?.jsonPrimitive?.doubleOrNull ?: 1.0,
                 )
             }
             "cue_delta" -> GatewayEvent.CueDelta(

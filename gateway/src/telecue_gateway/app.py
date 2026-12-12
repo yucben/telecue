@@ -5,6 +5,8 @@ import hmac
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
@@ -59,7 +61,19 @@ def create_app(
     gateway_auth_token: str = "",
     logger: PrivacySafeLogger | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Telecue Gateway", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            aclose_fn = getattr(llm_provider, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+            slow_aclose = getattr(slow_summary_provider, "aclose", None)
+            if callable(slow_aclose):
+                await slow_aclose()
+
+    app = FastAPI(title="Telecue Gateway", version="0.2.0", lifespan=lifespan)
     safe_logger = logger or PrivacySafeLogger()
     cue_cfg = fast_cue_config or FastCueConfig()
     breaker = slow_circuit_breaker or SlowChannelCircuitBreaker()
@@ -141,6 +155,7 @@ def create_app(
         )
         seller_profile = SellerProfile()
         recent_utterances: list[Utterance] = []
+        active_partial: Utterance | None = None
         first_unfinalized_audio_ts_ms: int | None = None
         pending_tasks: set[asyncio.Task[None]] = set()
         session_end_requested = False
@@ -166,7 +181,7 @@ def create_app(
                 pass
 
         async def pump_asr() -> None:
-            nonlocal first_unfinalized_audio_ts_ms
+            nonlocal first_unfinalized_audio_ts_ms, active_partial
             try:
                 async for event in asr_stream.events():
                     now_ms = int(time.time() * 1000)
@@ -178,9 +193,21 @@ def create_app(
                         start_ms=event.start_ms,
                         end_ms=event.end_ms,
                         is_final=event.is_final,
+                        revision=event.revision,
+                        stability=event.stability,
                     )
                     if event.is_final:
-                        recent_utterances.append(utt)
+                        if active_partial is not None and active_partial.utterance_id == utt.utterance_id:
+                            active_partial = None
+                        # Deduplicate by utterance_id if final revision supersedes an earlier record.
+                        replaced = False
+                        for idx, existing in enumerate(recent_utterances):
+                            if existing.utterance_id == utt.utterance_id:
+                                recent_utterances[idx] = utt
+                                replaced = True
+                                break
+                        if not replaced:
+                            recent_utterances.append(utt)
                         if len(recent_utterances) > 30:
                             del recent_utterances[:-30]
                         elapsed = (
@@ -203,6 +230,8 @@ def create_app(
                             elapsed_ms=elapsed,
                         )
                         await send_json({"type": "telemetry", **telemetry.model_dump()})
+                    else:
+                        active_partial = utt
                     await send_json({"type": "utterance", "utterance": utt.model_dump()})
                 # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
                 if not session_end_requested:
@@ -324,19 +353,29 @@ def create_app(
                             }
                         )
                         continue
+                    is_manual = msg_type == "manual_cue"
+                    context_utterances = list(recent_utterances)
+                    # Allow manual rescue to inspect the latest stable in-flight partial without polluting finals (U1).
+                    if (
+                        is_manual
+                        and active_partial is not None
+                        and active_partial.stability >= 0.5
+                        and all(u.utterance_id != active_partial.utterance_id for u in context_utterances)
+                    ):
+                        context_utterances.append(active_partial)
                     trace_id = str(msg.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}")
                     trigger_utt_id = str(
                         msg.get("trigger_utterance_id")
-                        or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
+                        or (context_utterances[-1].utterance_id if context_utterances else "utt_none")
                     )
                     req = CueGenerationRequest(
                         trace_id=trace_id,
                         session_id=session_id,
                         trigger_utterance_id=trigger_utt_id,
-                        recent_utterances=list(recent_utterances),
+                        recent_utterances=context_utterances,
                         seller_profile=seller_profile,
                         context_version=ctx_ver,
-                        manual_trigger=(msg_type == "manual_cue"),
+                        manual_trigger=is_manual,
                     )
                     task = await coordinator.trigger_cue(req, send_json=send_json)
                     pending_tasks.add(task)
