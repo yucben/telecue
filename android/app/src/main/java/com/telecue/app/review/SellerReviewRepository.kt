@@ -1,0 +1,459 @@
+package com.telecue.app.review
+
+import com.telecue.app.data.SellerProfileRepository
+import com.telecue.app.data.db.CueDao
+import com.telecue.app.data.db.CueEntity
+import com.telecue.app.data.db.SessionReviewDao
+import com.telecue.app.data.db.SessionReviewEntity
+import com.telecue.app.data.db.UtteranceDao
+import com.telecue.app.data.db.UtteranceEntity
+import com.telecue.app.domain.CommitmentCandidate
+import com.telecue.app.domain.CommitmentStatus
+import com.telecue.app.domain.SellerProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.security.MessageDigest
+import kotlin.math.roundToInt
+
+private fun stableCommitmentId(
+    sourceUtteranceId: String,
+    sourceQuote: String,
+    summary: String = "",
+): String {
+    // Preserve case-sensitive commercial units (e.g., 100 Mb/s vs 100 MB/s) in commitment identity (P1-5).
+    val normQuote = sourceQuote.trim().replace(Regex("\\s+"), " ")
+    val normSummary = summary.trim().replace(Regex("\\s+"), " ")
+    val norm = "${sourceUtteranceId.trim()}::$normQuote::$normSummary"
+    val digest = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
+    val hex = digest.take(6).joinToString("") { "%02x".format(it) }
+    return "cm_$hex"
+}
+
+data class SessionReviewData(
+    val sessionId: String,
+    val newKnowledgeAndBlindSpots: List<String>,
+    val requirementGapsAndNextSteps: List<String>,
+    val commitmentCandidates: List<CommitmentCandidate>,
+    val sellerCommunicationUpgrades: List<String>,
+    val channel: String,
+)
+
+interface ReviewGatewayApi {
+    suspend fun fetchReview(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+        profile: SellerProfile,
+    ): SessionReviewData?
+}
+
+class OkHttpReviewGatewayApi(
+    private val baseHttpUrlProvider: () -> String,
+    private val authTokenProvider: () -> String = { "" },
+    private val httpClient: OkHttpClient = OkHttpClient(),
+) : ReviewGatewayApi {
+    constructor(
+        baseHttpUrl: String,
+        authToken: String = "",
+        httpClient: OkHttpClient = OkHttpClient(),
+    ) : this({ baseHttpUrl }, { authToken }, httpClient)
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    override suspend fun fetchReview(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+        profile: SellerProfile,
+    ): SessionReviewData? = withContext(Dispatchers.IO) {
+        val bodyJson = buildReviewRequestJson(sessionId, utterances, cues, profile)
+        val reqBuilder = Request.Builder()
+            .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/review")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                parseReviewPayload(sessionId, raw)
+            }
+        }.getOrNull()
+    }
+
+    internal fun buildReviewRequestJson(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+        profile: SellerProfile,
+    ): String =
+        buildJsonObject {
+            put("session_id", sessionId)
+            put(
+                "utterances",
+                buildJsonArray {
+                    utterances.forEach { u ->
+                        add(
+                            buildJsonObject {
+                                put("utterance_id", u.utteranceId)
+                                put("session_id", u.sessionId)
+                                put("text", u.text)
+                                put("speaker", u.speakerRole.lowercase())
+                                put("start_ms", u.startMs)
+                                put("end_ms", u.endMs)
+                                put("is_final", u.isFinal)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "cues",
+                buildJsonArray {
+                    cues.forEach { c ->
+                        val cat = when (c.category) {
+                            "CONCEPT_DECODE" -> "concept_decode"
+                            "REQUIREMENT_PROBE" -> "requirement_probe"
+                            else -> "blind_spot_rescue"
+                        }
+                        val src = when (c.source) {
+                            "AUTO_SHADOW" -> "auto_shadow"
+                            "AUTO_LIVE" -> "auto_live"
+                            else -> "manual"
+                        }
+                        add(
+                            buildJsonObject {
+                                put("trace_id", c.traceId)
+                                put("cue_id", c.cueId)
+                                put("trigger_utterance_id", c.triggerUtteranceId)
+                                put("topic_key", c.topicKey)
+                                put("category", cat)
+                                put("priority", c.priority.coerceIn(1, 100))
+                                put("context_version", c.contextVersion)
+                                put("expires_at_ms", c.expiresAtMs)
+                                put(
+                                    "lines",
+                                    buildJsonArray {
+                                        add(c.line1.ifBlank { "Cue" })
+                                        if (c.line2.isNotBlank()) add(c.line2)
+                                    },
+                                )
+                                put("source", src)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "seller_profile",
+                buildJsonObject {
+                    put("owner_name", profile.ownerName)
+                    put("product_summary", profile.productSummary)
+                    put("capabilities", buildJsonArray { profile.capabilities.forEach { add(it) } })
+                    put("pricing_boundaries", buildJsonArray { profile.pricingBoundaries.forEach { add(it) } })
+                    put("delivery_boundaries", buildJsonArray { profile.deliveryBoundaries.forEach { add(it) } })
+                    put("known_topics", buildJsonArray { profile.knownTopics.forEach { add(it) } })
+                    put("blind_spots", buildJsonArray { profile.blindSpots.forEach { add(it) } })
+                },
+            )
+        }.toString()
+
+    internal fun parseReviewPayload(sessionId: String, raw: String): SessionReviewData? {
+        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val seenIds = mutableSetOf<String>()
+        val commitments = obj["commitment_candidates"]?.jsonArray?.mapNotNull { el ->
+            val item = el.jsonObject
+            val uttId = item["source_utterance_id"]?.jsonPrimitive?.content.orEmpty().trim()
+            val quote = item["source_quote"]?.jsonPrimitive?.content.orEmpty().trim()
+            val summary = item["summary"]?.jsonPrimitive?.content.orEmpty().trim()
+            if (summary.isEmpty() || quote.isEmpty()) return@mapNotNull null
+            val uniqueId = stableCommitmentId(uttId, quote, summary)
+            if (!seenIds.add(uniqueId)) return@mapNotNull null
+            CommitmentCandidate(
+                commitmentId = uniqueId,
+                summary = summary,
+                sourceUtteranceId = uttId,
+                sourceQuote = quote,
+                confidence = item["confidence"]?.jsonPrimitive?.floatOrNull ?: 0.5f,
+                status = CommitmentStatus.UNCONFIRMED,
+            )
+        } ?: emptyList()
+
+        return SessionReviewData(
+            sessionId = sessionId,
+            newKnowledgeAndBlindSpots = obj["new_knowledge_and_blind_spots"]?.jsonArray?.map { it.jsonPrimitive.content }
+                ?: emptyList(),
+            requirementGapsAndNextSteps = obj["requirement_gaps_and_next_steps"]?.jsonArray?.map { it.jsonPrimitive.content }
+                ?: emptyList(),
+            commitmentCandidates = commitments,
+            sellerCommunicationUpgrades = obj["seller_communication_upgrades"]?.jsonArray?.map { it.jsonPrimitive.content }
+                ?: emptyList(),
+            channel = obj["channel"]?.jsonPrimitive?.content ?: "slow_llm",
+        )
+    }
+}
+
+class SellerReviewRepository(
+    private val reviewDao: SessionReviewDao,
+    private val utteranceDao: UtteranceDao,
+    private val cueDao: CueDao,
+    private val profileRepository: SellerProfileRepository,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val reviewMutex = Mutex()
+
+    suspend fun loadOfflineOrRefresh(
+        sessionId: String,
+        onlineApi: ReviewGatewayApi? = null,
+    ): SessionReviewData {
+        val refreshed = if (onlineApi != null) {
+            val utterances = utteranceDao.listForSession(sessionId)
+            val cues = cueDao.listForSession(sessionId)
+            val profile = profileRepository.loadOrDefault()
+            onlineApi.fetchReview(sessionId, utterances, cues, profile)
+        } else {
+            null
+        }
+
+        // Re-read the latest persisted decisions atomically under mutex so clicks during network I/O are never lost (P1-5).
+        return reviewMutex.withLock {
+            val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
+            if (refreshed != null) {
+                val merged = mergePreservingDecisions(latestCached, refreshed)
+                persist(merged)
+                return@withLock merged
+            }
+            if (latestCached != null) return@withLock latestCached
+
+            val localFallback = buildLocalFallback(
+                sessionId = sessionId,
+                utterances = utteranceDao.listForSession(sessionId),
+                cues = cueDao.listForSession(sessionId),
+            )
+            persist(localFallback)
+            localFallback
+        }
+    }
+
+    suspend fun updateCommitmentStatus(
+        sessionId: String,
+        commitmentId: String,
+        status: CommitmentStatus,
+    ): SessionReviewData? = reviewMutex.withLock {
+        val current = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) } ?: return@withLock null
+        val updated = current.copy(
+            commitmentCandidates = current.commitmentCandidates.map { item ->
+                if (item.commitmentId == commitmentId) item.copy(status = status) else item
+            },
+        )
+        persist(updated)
+        updated
+    }
+
+    suspend fun listUnreviewedDismissedCues(sessionId: String): List<CueEntity> =
+        cueDao.listUnreviewedDismissed(sessionId)
+
+    /**
+     * Approves a dismissed Cue topic into SellerProfile.knownTopics AFTER explicit Owner confirmation.
+     * Returns the added topic key (or null if already present) so undo removes ONLY that topic without
+     * clobbering unrelated later manual edits to SellerProfile.
+     */
+    suspend fun approveDismissedCueIntoProfile(cueId: String, topicKey: String): String? {
+        val cleanTopic = topicKey.trim()
+        val before = profileRepository.loadOrDefault()
+        val alreadyPresent = before.knownTopics.contains(cleanTopic)
+        if (cleanTopic.isNotBlank() && !alreadyPresent) {
+            profileRepository.save(before.copy(knownTopics = before.knownTopics + cleanTopic), nowMs = clockMs())
+        }
+        cueDao.markDismissedReviewed(cueId)
+        return if (cleanTopic.isNotBlank() && !alreadyPresent) cleanTopic else null
+    }
+
+    suspend fun skipDismissedCue(cueId: String) {
+        cueDao.markDismissedReviewed(cueId)
+    }
+
+    suspend fun undoApprovedTopic(topicKey: String) {
+        val current = profileRepository.loadOrDefault()
+        profileRepository.save(
+            current.copy(knownTopics = current.knownTopics.filterNot { it == topicKey }),
+            nowMs = clockMs(),
+        )
+    }
+
+    private fun mergePreservingDecisions(
+        cached: SessionReviewData?,
+        refreshed: SessionReviewData,
+    ): SessionReviewData {
+        // Normalize refreshed candidate IDs using source evidence AND distinct promise summary (P1-5).
+        val normalizedRefreshed = refreshed.commitmentCandidates.map { candidate ->
+            candidate.copy(
+                commitmentId = stableCommitmentId(
+                    candidate.sourceUtteranceId,
+                    candidate.sourceQuote,
+                    candidate.summary,
+                ),
+            )
+        }.distinctBy { it.commitmentId }
+
+        if (cached == null) return refreshed.copy(commitmentCandidates = normalizedRefreshed)
+
+        val decidedCached = cached.commitmentCandidates
+            .filter { it.status != CommitmentStatus.UNCONFIRMED }
+            .associateBy {
+                stableCommitmentId(it.sourceUtteranceId, it.sourceQuote, it.summary)
+            }
+        if (decidedCached.isEmpty()) return refreshed.copy(commitmentCandidates = normalizedRefreshed)
+
+        val matchedIds = mutableSetOf<String>()
+        val merged = normalizedRefreshed.map { candidate ->
+            val prior = decidedCached[candidate.commitmentId]
+            if (prior != null) {
+                matchedIds.add(candidate.commitmentId)
+                candidate.copy(status = prior.status)
+            } else {
+                candidate
+            }
+        }
+        // Retain prior Owner Confirmed/Rejected decisions even when omitted or re-quoted by a later refresh.
+        val retainedUnmatched = decidedCached
+            .filterKeys { it !in matchedIds }
+            .values
+            .toList()
+
+        return refreshed.copy(commitmentCandidates = merged + retainedUnmatched)
+    }
+
+    private suspend fun persist(review: SessionReviewData) {
+        reviewDao.upsert(
+            SessionReviewEntity(
+                sessionId = review.sessionId,
+                newKnowledgeJson = json.encodeToString(review.newKnowledgeAndBlindSpots),
+                requirementGapsJson = json.encodeToString(review.requirementGapsAndNextSteps),
+                commitmentsJson = json.encodeToString(review.commitmentCandidates),
+                upgradesJson = json.encodeToString(review.sellerCommunicationUpgrades),
+                channel = review.channel,
+                updatedAtMs = clockMs(),
+            ),
+        )
+    }
+
+    private fun entityToDomain(entity: SessionReviewEntity): SessionReviewData =
+        SessionReviewData(
+            sessionId = entity.sessionId,
+            newKnowledgeAndBlindSpots = runCatching { json.decodeFromString<List<String>>(entity.newKnowledgeJson) }.getOrDefault(emptyList()),
+            requirementGapsAndNextSteps = runCatching { json.decodeFromString<List<String>>(entity.requirementGapsJson) }.getOrDefault(emptyList()),
+            commitmentCandidates = runCatching { json.decodeFromString<List<CommitmentCandidate>>(entity.commitmentsJson) }.getOrDefault(emptyList()),
+            sellerCommunicationUpgrades = runCatching { json.decodeFromString<List<String>>(entity.upgradesJson) }.getOrDefault(emptyList()),
+            channel = entity.channel,
+        )
+
+    private fun buildLocalFallback(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+    ): SessionReviewData {
+        val blindSpots = cues
+            .filter { it.category == "BLIND_SPOT_RESCUE" || it.category == "CONCEPT_DECODE" }
+            .map { "[${it.topicKey}] ${it.line1}" }
+            .ifEmpty { listOf("离线模式：本次会话暂无盲区提词记录。") }
+
+        val gaps = cues
+            .filter { it.category == "REQUIREMENT_PROBE" }
+            .map { "[${it.topicKey}] ${it.line1}" }
+            .ifEmpty { listOf("下次跟进前补齐对方预算、时间线与验收标准。") }
+
+        val commitmentRegex = Regex("(发你|发给您|周五|明天|下周|给你报价|安排演示|follow up|send you)", RegexOption.IGNORE_CASE)
+        val candidates = utterances.mapNotNull { u ->
+            if (commitmentRegex.containsMatchIn(u.text)) {
+                val summary = u.text.take(90)
+                CommitmentCandidate(
+                    commitmentId = stableCommitmentId(u.utteranceId, u.text, summary),
+                    summary = summary,
+                    sourceUtteranceId = u.utteranceId,
+                    sourceQuote = u.text,
+                    confidence = if (u.speakerRole == "OWNER") 0.72f else 0.45f,
+                    status = CommitmentStatus.UNCONFIRMED,
+                )
+            } else {
+                null
+            }
+        }.distinctBy { it.commitmentId }
+
+        return SessionReviewData(
+            sessionId = sessionId,
+            newKnowledgeAndBlindSpots = blindSpots,
+            requirementGapsAndNextSteps = gaps,
+            commitmentCandidates = candidates,
+            sellerCommunicationUpgrades = listOf("遇到超出边界的商务问题时，先反问锁定约束再会后确认。"),
+            channel = "offline_local_fallback",
+        )
+    }
+}
+
+fun renderSellerReviewMarkdown(review: SessionReviewData, sessionTitle: String = ""): String {
+    val heading = sessionTitle.trim().ifEmpty { "Session ${review.sessionId}" }
+    val sb = StringBuilder()
+    sb.appendLine("# Telecue Seller Review: $heading")
+    sb.appendLine()
+    sb.appendLine("- Session ID: `${review.sessionId}`")
+    sb.appendLine("- Synthesis Channel: `${review.channel}`")
+    sb.appendLine()
+    sb.appendLine("## New Knowledge & Blind Spots")
+    if (review.newKnowledgeAndBlindSpots.isEmpty()) {
+        sb.appendLine("- None recorded.")
+    } else {
+        review.newKnowledgeAndBlindSpots.forEach { sb.appendLine("- $it") }
+    }
+    sb.appendLine()
+    sb.appendLine("## Requirement Gaps & Next Steps")
+    if (review.requirementGapsAndNextSteps.isEmpty()) {
+        sb.appendLine("- None recorded.")
+    } else {
+        review.requirementGapsAndNextSteps.forEach { sb.appendLine("- $it") }
+    }
+    sb.appendLine()
+    sb.appendLine("## Owner Commitments")
+    if (review.commitmentCandidates.isEmpty()) {
+        sb.appendLine("- No commitment candidates extracted.")
+    } else {
+        review.commitmentCandidates.forEach { item ->
+            val badge = when (item.status) {
+                CommitmentStatus.CONFIRMED -> "[x] Confirmed"
+                CommitmentStatus.UNCONFIRMED -> "[ ] Unconfirmed"
+                CommitmentStatus.REJECTED -> "[-] Rejected"
+            }
+            val pct = (item.confidence * 100f).roundToInt()
+            sb.appendLine("- $badge ($pct% confidence) ${item.summary}")
+            sb.appendLine("  > Source (`${item.sourceUtteranceId}`): ${item.sourceQuote}")
+        }
+    }
+    sb.appendLine()
+    sb.appendLine("## Seller Communication Upgrades")
+    if (review.sellerCommunicationUpgrades.isEmpty()) {
+        sb.appendLine("- None recorded.")
+    } else {
+        review.sellerCommunicationUpgrades.forEach { sb.appendLine("- $it") }
+    }
+    return sb.toString()
+}

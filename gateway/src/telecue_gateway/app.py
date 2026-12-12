@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import time
+import uuid
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
+
+from telecue_gateway.config import SlowChannelCircuitBreaker
+from telecue_gateway.domain import (
+    CueGenerationRequest,
+    LatencyTelemetry,
+    SellerProfile,
+    Utterance,
+)
+from telecue_gateway.fast_cue import FastCueConfig, FastCueCoordinator
+from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
+from telecue_gateway.privacy import PrivacySafeLogger
+from telecue_gateway.review import (
+    MarkdownExportRequest,
+    SellerReviewRequest,
+    SellerReviewResponse,
+    SlowSummaryProvider,
+    generate_seller_review,
+    render_review_markdown,
+)
+
+
+def _token_matches(expected: str, provided: str | None) -> bool:
+    if not expected:
+        return True
+    if not provided:
+        return False
+    return hmac.compare_digest(expected, provided)
+
+
+def _extract_bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+def create_app(
+    asr_provider: StreamingAsrProvider,
+    llm_provider: LlmProvider,
+    fast_cue_config: FastCueConfig | None = None,
+    slow_summary_provider: SlowSummaryProvider | None = None,
+    slow_circuit_breaker: SlowChannelCircuitBreaker | None = None,
+    slow_health_url: str | None = None,
+    slow_health_path: str = "/models",
+    slow_api_key: str = "",
+    gateway_auth_token: str = "",
+    logger: PrivacySafeLogger | None = None,
+) -> FastAPI:
+    app = FastAPI(title="Telecue Gateway", version="0.1.0")
+    safe_logger = logger or PrivacySafeLogger()
+    cue_cfg = fast_cue_config or FastCueConfig()
+    breaker = slow_circuit_breaker or SlowChannelCircuitBreaker()
+    auth_token = gateway_auth_token.strip()
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "telecue-gateway"}
+
+    @app.post("/api/v1/sessions/{session_id}/review", response_model=SellerReviewResponse)
+    async def create_session_review(
+        session_id: str,
+        payload: SellerReviewRequest,
+        authorization: str | None = Header(default=None),
+    ) -> SellerReviewResponse:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        normalized = payload.model_copy(update={"session_id": session_id})
+        return await generate_seller_review(
+            normalized,
+            slow_provider=slow_summary_provider,
+            circuit_breaker=breaker,
+            logger=safe_logger,
+            slow_health_url=slow_health_url,
+            slow_health_path=slow_health_path,
+            slow_api_key=slow_api_key,
+        )
+
+    @app.post("/api/v1/sessions/{session_id}/export-markdown")
+    async def export_session_markdown(
+        session_id: str,
+        payload: MarkdownExportRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, str]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        review = payload.review.model_copy(update={"session_id": session_id})
+        markdown = render_review_markdown(review, session_title=payload.session_title)
+        safe_logger.log("seller_review_exported", session_id=session_id)
+        return {"session_id": session_id, "markdown": markdown}
+
+    @app.websocket("/ws/sessions/{session_id}")
+    async def session_ws(websocket: WebSocket, session_id: str) -> None:
+        # Require Authorization Bearer header only (never query-string tokens that leak in access logs).
+        provided_token = _extract_bearer(websocket.headers.get("authorization"))
+        if not _token_matches(auth_token, provided_token):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
+        await websocket.accept()
+        send_lock = asyncio.Lock()
+
+        async def send_json(payload: dict[str, Any]) -> None:
+            async with send_lock:
+                await websocket.send_json(payload)
+
+        try:
+            asr_stream = await asr_provider.open_stream(session_id=session_id, sample_rate_hz=16000)
+        except Exception as exc:
+            safe_logger.log(
+                "asr_open_failed",
+                session_id=session_id,
+                error_code=type(exc).__name__,
+            )
+            await send_json(
+                {
+                    "type": "error",
+                    "code": "asr_open_failed",
+                    "message": "ASR stream startup failed",
+                }
+            )
+            await websocket.close(code=1011)
+            return
+
+        coordinator = FastCueCoordinator(
+            llm_provider=llm_provider,
+            logger=safe_logger,
+            config=cue_cfg,
+        )
+        seller_profile = SellerProfile()
+        recent_utterances: list[Utterance] = []
+        first_unfinalized_audio_ts_ms: int | None = None
+        pending_tasks: set[asyncio.Task[None]] = set()
+        session_end_requested = False
+
+        safe_logger.log("ws_session_connected", session_id=session_id)
+
+        asr_failed = False
+
+        async def fail_asr_session(event_name: str, error_code: str, message: str) -> None:
+            nonlocal asr_failed
+            if asr_failed:
+                return
+            asr_failed = True
+            safe_logger.log(
+                event_name,
+                session_id=session_id,
+                error_code=error_code,
+            )
+            try:
+                await send_json({"type": "error", "code": event_name, "message": message})
+                await websocket.close(code=1011, reason=event_name)
+            except Exception:
+                pass
+
+        async def pump_asr() -> None:
+            nonlocal first_unfinalized_audio_ts_ms
+            try:
+                async for event in asr_stream.events():
+                    now_ms = int(time.time() * 1000)
+                    utt = Utterance(
+                        utterance_id=event.utterance_id,
+                        session_id=session_id,
+                        text=event.text,
+                        speaker="uncertain",
+                        start_ms=event.start_ms,
+                        end_ms=event.end_ms,
+                        is_final=event.is_final,
+                    )
+                    if event.is_final:
+                        recent_utterances.append(utt)
+                        if len(recent_utterances) > 30:
+                            del recent_utterances[:-30]
+                        elapsed = (
+                            float(now_ms - first_unfinalized_audio_ts_ms)
+                            if first_unfinalized_audio_ts_ms is not None
+                            else None
+                        )
+                        first_unfinalized_audio_ts_ms = None
+                        telemetry = LatencyTelemetry(
+                            trace_id=event.utterance_id,
+                            session_id=session_id,
+                            stage="asr_final",
+                            ts_ms=now_ms,
+                            elapsed_ms=elapsed,
+                        )
+                        safe_logger.log(
+                            "asr_final",
+                            trace_id=event.utterance_id,
+                            session_id=session_id,
+                            elapsed_ms=elapsed,
+                        )
+                        await send_json({"type": "telemetry", **telemetry.model_dump()})
+                    await send_json({"type": "utterance", "utterance": utt.model_dump()})
+                # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
+                if not session_end_requested:
+                    await fail_asr_session(
+                        "asr_stream_ended_unexpectedly",
+                        "RuntimeError",
+                        "ASR stream ended before session_end",
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await fail_asr_session(
+                    "asr_stream_failed",
+                    type(exc).__name__,
+                    "ASR stream terminated unexpectedly",
+                )
+
+        asr_task = asyncio.create_task(pump_asr())
+
+        try:
+            while not asr_failed:
+                raw_message = await websocket.receive()
+                if asr_failed or raw_message.get("type") == "websocket.disconnect":
+                    break
+
+                if raw_message.get("bytes") is not None:
+                    pcm_bytes: bytes = raw_message["bytes"]
+                    if first_unfinalized_audio_ts_ms is None:
+                        first_unfinalized_audio_ts_ms = int(time.time() * 1000)
+                    safe_logger.log(
+                        "audio_chunk_received",
+                        session_id=session_id,
+                        byte_len=len(pcm_bytes),
+                    )
+                    try:
+                        await asr_stream.send_audio(pcm_bytes)
+                    except Exception as exc:
+                        await fail_asr_session(
+                            "asr_send_failed",
+                            type(exc).__name__,
+                            "Failed to forward PCM frame to ASR",
+                        )
+                        break
+                    continue
+
+                text_payload = raw_message.get("text")
+                if not text_payload:
+                    continue
+
+                try:
+                    msg = json.loads(text_payload)
+                except json.JSONDecodeError:
+                    await send_json(
+                        {"type": "error", "code": "invalid_json", "message": "Malformed JSON frame"}
+                    )
+                    continue
+
+                if not isinstance(msg, dict):
+                    await send_json(
+                        {"type": "error", "code": "invalid_json", "message": "JSON payload must be an object"}
+                    )
+                    continue
+
+                msg_type = msg.get("type")
+                if msg_type == "session_start":
+                    try:
+                        if "seller_profile" in msg and msg["seller_profile"] is not None:
+                            seller_profile = SellerProfile.model_validate(msg["seller_profile"])
+                        if "context_version" in msg:
+                            await coordinator.update_context_version(
+                                int(msg["context_version"]),
+                                session_id=session_id,
+                                send_json=send_json,
+                            )
+                    except (ValidationError, ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_session_start",
+                                "message": "Invalid seller_profile or context_version",
+                            }
+                        )
+                        continue
+                    await send_json(
+                        {
+                            "type": "session_ack",
+                            "session_id": session_id,
+                            "context_version": coordinator.current_context_version,
+                        }
+                    )
+
+                elif msg_type == "context_update":
+                    try:
+                        new_ver = int(msg["context_version"])
+                    except (KeyError, ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_context_update",
+                                "message": "context_version integer required",
+                            }
+                        )
+                        continue
+                    await coordinator.update_context_version(
+                        new_ver,
+                        session_id=session_id,
+                        send_json=send_json,
+                    )
+
+                elif msg_type in ("manual_cue", "auto_cue"):
+                    try:
+                        ctx_ver = int(msg.get("context_version", coordinator.current_context_version))
+                    except (ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_cue_request",
+                                "message": "context_version must be an integer",
+                            }
+                        )
+                        continue
+                    trace_id = str(msg.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}")
+                    trigger_utt_id = str(
+                        msg.get("trigger_utterance_id")
+                        or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
+                    )
+                    req = CueGenerationRequest(
+                        trace_id=trace_id,
+                        session_id=session_id,
+                        trigger_utterance_id=trigger_utt_id,
+                        recent_utterances=list(recent_utterances),
+                        seller_profile=seller_profile,
+                        context_version=ctx_ver,
+                        manual_trigger=(msg_type == "manual_cue"),
+                    )
+                    task = await coordinator.trigger_cue(req, send_json=send_json)
+                    pending_tasks.add(task)
+                    task.add_done_callback(pending_tasks.discard)
+
+                elif msg_type == "session_end":
+                    session_end_requested = True
+                    await asr_stream.finish()
+                    await asr_task
+                    if pending_tasks:
+                        await asyncio.gather(*list(pending_tasks), return_exceptions=True)
+                    if not asr_failed:
+                        await send_json({"type": "session_ended", "session_id": session_id})
+                    break
+                else:
+                    await send_json(
+                        {
+                            "type": "error",
+                            "code": "unknown_message_type",
+                            "message": f"Unsupported message type: {msg_type}",
+                        }
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await coordinator.shutdown()
+            if not asr_task.done():
+                asr_task.cancel()
+                try:
+                    await asr_task
+                except asyncio.CancelledError:
+                    pass
+            await asr_stream.close()
+            safe_logger.log("ws_session_closed", session_id=session_id)
+
+    return app
