@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+SpeakerRole = Literal["owner", "interlocutor", "uncertain"]
+CueCategory = Literal["blind_spot_rescue", "concept_decode", "requirement_probe"]
+CueSource = Literal["manual", "auto_shadow", "auto_live"]
+LatencyStageName = Literal[
+    "audio_received",
+    "asr_final",
+    "llm_first_token",
+    "llm_complete",
+    "cue_aborted",
+]
+
+
+class SellerProfile(BaseModel):
+    owner_name: str = "Owner"
+    product_summary: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+    pricing_boundaries: list[str] = Field(default_factory=list)
+    delivery_boundaries: list[str] = Field(default_factory=list)
+    known_topics: list[str] = Field(default_factory=list)
+    blind_spots: list[str] = Field(default_factory=list)
+
+
+class Utterance(BaseModel):
+    utterance_id: str
+    session_id: str
+    text: str
+    speaker: SpeakerRole = "uncertain"
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    is_final: bool = True
+
+
+class CueEnvelope(BaseModel):
+    trace_id: str
+    cue_id: str
+    trigger_utterance_id: str
+    topic_key: str
+    category: CueCategory
+    priority: int = Field(ge=1, le=100)
+    context_version: int = Field(ge=0)
+    expires_at_ms: int = Field(ge=0)
+    lines: list[str] = Field(min_length=1, max_length=2)
+    source: CueSource = "manual"
+
+
+class LatencyTelemetry(BaseModel):
+    trace_id: str
+    session_id: str
+    stage: LatencyStageName
+    ts_ms: int = Field(ge=0)
+    elapsed_ms: float | None = None
+
+
+class CueGenerationRequest(BaseModel):
+    trace_id: str
+    session_id: str
+    trigger_utterance_id: str
+    recent_utterances: list[Utterance] = Field(default_factory=list)
+    seller_profile: SellerProfile = Field(default_factory=SellerProfile)
+    context_version: int = Field(ge=0)
+    manual_trigger: bool = True
