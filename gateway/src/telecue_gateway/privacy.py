@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -47,11 +48,12 @@ ALLOWED_LOG_KEYS = frozenset(
     }
 )
 
-MAX_LOG_STRING_LEN = 128
+# Strict ASCII token identifier pattern preventing arbitrary transcript prose from entering logs.
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    """Allow only bounded scalar structural telemetry fields; drop audio, text, and nested objects."""
+    """Allow only strict ASCII identifier tokens and numeric telemetry; drop prose, audio, and nested objects."""
     clean: dict[str, Any] = {}
     for key, value in fields.items():
         lowered = key.lower()
@@ -60,10 +62,12 @@ def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:
         if value is None or isinstance(value, (bool, int, float)):
             clean[key] = value
         elif isinstance(value, str):
-            # Reject multiline strings or oversized values that could carry transcript text.
-            sanitized = value.replace("\r", " ").replace("\n", " ").strip()
-            clean[key] = sanitized[:MAX_LOG_STRING_LEN]
-        # Drop bytes, dicts, lists, and arbitrary objects to prevent nested payload smuggling.
+            stripped = value.strip()
+            if SAFE_IDENTIFIER_RE.match(stripped):
+                clean[key] = stripped
+            else:
+                clean[key] = "redacted_invalid_id"
+        # Drop bytes, dicts, lists, and arbitrary objects.
     return clean
 
 

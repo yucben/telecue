@@ -190,6 +190,10 @@ class FastCueCoordinator:
                         )
                         return
 
+                    if chunk.done and chunk.topic_key is not None:
+                        # Final parsed metadata chunk is authoritative (even if empty!).
+                        final_override_text = chunk.delta
+
                     if chunk.delta:
                         if not first_token_emitted:
                             first_token_emitted = True
@@ -211,10 +215,7 @@ class FastCueCoordinator:
                             )
                             await send_json({"type": "telemetry", **telemetry.model_dump()})
 
-                        if chunk.done and accumulated and chunk.topic_key is not None:
-                            # Final parsed metadata chunk supersedes raw streamed JSON tokens.
-                            final_override_text = chunk.delta
-                        else:
+                        if not (chunk.done and accumulated and chunk.topic_key is not None):
                             accumulated.append(chunk.delta)
                             await send_json(
                                 {
@@ -237,8 +238,28 @@ class FastCueCoordinator:
                 if elapsed_ms > self._config.deadline_ms:
                     raise TimeoutError()
 
+                final_text = (
+                    final_override_text if final_override_text is not None else "".join(accumulated)
+                ).strip()
+                if not final_text:
+                    self._logger.log(
+                        "cue_empty_rejected",
+                        trace_id=request.trace_id,
+                        session_id=request.session_id,
+                        reason="empty_cue",
+                        context_version=request.context_version,
+                    )
+                    await send_json(
+                        {
+                            "type": "cue_cancelled",
+                            "trace_id": request.trace_id,
+                            "reason": "empty_cue",
+                            "context_version": request.context_version,
+                        }
+                    )
+                    return
+
                 now_ms = self._clock_ms()
-                final_text = final_override_text if final_override_text is not None else "".join(accumulated)
                 envelope = CueEnvelope(
                     trace_id=request.trace_id,
                     cue_id=cue_id,

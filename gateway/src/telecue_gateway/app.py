@@ -103,7 +103,8 @@ def create_app(
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
-        provided_token = _extract_bearer(websocket.headers.get("authorization")) or websocket.query_params.get("token")
+        # Require Authorization Bearer header only (never query-string tokens that leak in access logs).
+        provided_token = _extract_bearer(websocket.headers.get("authorization"))
         if not _token_matches(auth_token, provided_token):
             await websocket.close(code=4401, reason="Unauthorized")
             return
@@ -145,8 +146,10 @@ def create_app(
 
         safe_logger.log("ws_session_connected", session_id=session_id)
 
+        asr_failed = False
+
         async def pump_asr() -> None:
-            nonlocal last_audio_ts_ms
+            nonlocal last_audio_ts_ms, asr_failed
             try:
                 async for event in asr_stream.events():
                     now_ms = int(time.time() * 1000)
@@ -186,25 +189,30 @@ def create_app(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                asr_failed = True
                 safe_logger.log(
                     "asr_stream_failed",
                     session_id=session_id,
                     error_code=type(exc).__name__,
                 )
-                await send_json(
-                    {
-                        "type": "error",
-                        "code": "asr_stream_failed",
-                        "message": "ASR stream terminated unexpectedly",
-                    }
-                )
+                try:
+                    await send_json(
+                        {
+                            "type": "error",
+                            "code": "asr_stream_failed",
+                            "message": "ASR stream terminated unexpectedly",
+                        }
+                    )
+                    await websocket.close(code=1011, reason="asr_stream_failed")
+                except Exception:
+                    pass
 
         asr_task = asyncio.create_task(pump_asr())
 
         try:
-            while True:
+            while not asr_failed:
                 raw_message = await websocket.receive()
-                if raw_message.get("type") == "websocket.disconnect":
+                if asr_failed or raw_message.get("type") == "websocket.disconnect":
                     break
 
                 if raw_message.get("bytes") is not None:

@@ -30,8 +30,7 @@ data class InterruptionSnapshot(
         get() = micSilenced || inCallAudioMode || telephonyActive
 
     val canManuallyResume: Boolean
-        get() = sessionState.status == SessionStatus.PAUSED &&
-            (sessionState.pauseReason == PauseReason.OWNER_MANUAL || !isSystemPreempted)
+        get() = sessionState.status == SessionStatus.PAUSED && !isSystemPreempted
 }
 
 /**
@@ -90,11 +89,22 @@ class AndroidAudioInterruptionObserver(
     }
 
     private var telephonyCallback: TelephonyCallback? = null
+    private var recordingRegistered: Boolean = false
 
     fun start() {
-        audioManager.registerAudioRecordingCallback(recordingCallback, null)
+        if (!recordingRegistered) {
+            audioManager.registerAudioRecordingCallback(recordingCallback, null)
+            recordingRegistered = true
+        }
         onSignal(AudioInterruptionSignal.AudioModeChanged(audioManager.mode))
+        refreshTelephonyRegistration()
+    }
 
+    /**
+     * Re-attempts TelephonyCallback registration after runtime READ_PHONE_STATE approval.
+     */
+    fun refreshTelephonyRegistration() {
+        if (telephonyCallbackRegistered) return
         val tm = telephonyManager
         val hasPhonePerm = ContextCompat.checkSelfPermission(
             context,
@@ -112,13 +122,14 @@ class AndroidAudioInterruptionObserver(
                 telephonyCallback = cb
                 true
             }.getOrDefault(false)
-        } else {
-            telephonyCallbackRegistered = false
         }
     }
 
     fun stop() {
-        runCatching { audioManager.unregisterAudioRecordingCallback(recordingCallback) }
+        if (recordingRegistered) {
+            runCatching { audioManager.unregisterAudioRecordingCallback(recordingCallback) }
+            recordingRegistered = false
+        }
         val tm = telephonyManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && tm != null) {
             telephonyCallback?.let { cb ->

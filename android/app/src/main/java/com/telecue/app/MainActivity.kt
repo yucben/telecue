@@ -69,12 +69,12 @@ private enum class TelecueTab {
 
 class MainActivity : ComponentActivity() {
     private lateinit var container: TelecueAppContainer
-    private var interruptionObserver: AndroidAudioInterruptionObserver? = null
     private var pendingAfterPermission: (() -> Unit)? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
+        container.refreshInterruptionObserverAfterPermissions()
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true || hasMicPermission()
         if (micGranted) {
             pendingAfterPermission?.invoke()
@@ -85,15 +85,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         container = (application as TelecueApplication).container
-        interruptionObserver = AndroidAudioInterruptionObserver(
-            context = this,
-            ownAudioSessionIdProvider = { container.audioSource.activeAudioSessionId },
-            onSignal = { signal ->
-                container.appScope.launch {
-                    container.sessionController.onInterruptionSignal(signal)
-                }
-            },
-        ).also { it.start() }
+        container.refreshInterruptionObserverAfterPermissions()
 
         setContent {
             TelecueTheme {
@@ -105,17 +97,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        interruptionObserver?.stop()
-        interruptionObserver = null
-        super.onDestroy()
-    }
-
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun runWithAudioPermissions(onGranted: () -> Unit) {
         if (hasMicPermission()) {
+            container.refreshInterruptionObserverAfterPermissions()
             onGranted()
             return
         }
@@ -229,14 +216,13 @@ fun TelecueShellScreen(
                         onStart = {
                             onEnsurePermissions {
                                 TelecueListeningService.startFromVisibleUi(context)
-                                container.appScope.launch {
-                                    container.sessionController.startSession(container.appScope)
-                                }
+                                container.startExclusiveSession()
                             }
                         },
                         onPause = {
                             container.appScope.launch {
                                 container.sessionController.pauseManual()
+                                container.releaseSessionMicOwnership()
                                 TelecueListeningService.stop(context)
                             }
                         },
@@ -253,6 +239,7 @@ fun TelecueShellScreen(
                             val endedId = liveUi.session.sessionId
                             container.appScope.launch {
                                 container.sessionController.endSession()
+                                container.releaseSessionMicOwnership()
                                 TelecueListeningService.stop(context)
                                 selectedReviewSessionId = endedId
                                 activeTab = TelecueTab.REVIEW

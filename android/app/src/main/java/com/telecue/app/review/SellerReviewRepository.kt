@@ -26,7 +26,15 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.security.MessageDigest
 import kotlin.math.roundToInt
+
+private fun stableCommitmentId(sourceUtteranceId: String, sourceQuote: String): String {
+    val norm = "${sourceUtteranceId.trim()}::${sourceQuote.trim().replace(Regex("\\s+"), " ").lowercase()}"
+    val digest = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
+    val hex = digest.take(6).joinToString("") { "%02x".format(it) }
+    return "cm_$hex"
+}
 
 data class SessionReviewData(
     val sessionId: String,
@@ -162,13 +170,20 @@ class OkHttpReviewGatewayApi(
 
     internal fun parseReviewPayload(sessionId: String, raw: String): SessionReviewData? {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
-        val commitments = obj["commitment_candidates"]?.jsonArray?.mapIndexed { idx, el ->
+        val seenIds = mutableSetOf<String>()
+        val commitments = obj["commitment_candidates"]?.jsonArray?.mapNotNull { el ->
             val item = el.jsonObject
+            val uttId = item["source_utterance_id"]?.jsonPrimitive?.content.orEmpty().trim()
+            val quote = item["source_quote"]?.jsonPrimitive?.content.orEmpty().trim()
+            val summary = item["summary"]?.jsonPrimitive?.content.orEmpty().trim()
+            if (summary.isEmpty() || quote.isEmpty()) return@mapNotNull null
+            val uniqueId = stableCommitmentId(uttId, quote)
+            if (!seenIds.add(uniqueId)) return@mapNotNull null
             CommitmentCandidate(
-                commitmentId = item["commitment_id"]?.jsonPrimitive?.content ?: "cm_${idx + 1}",
-                summary = item["summary"]?.jsonPrimitive?.content.orEmpty(),
-                sourceUtteranceId = item["source_utterance_id"]?.jsonPrimitive?.content.orEmpty(),
-                sourceQuote = item["source_quote"]?.jsonPrimitive?.content.orEmpty(),
+                commitmentId = uniqueId,
+                summary = summary,
+                sourceUtteranceId = uttId,
+                sourceQuote = quote,
                 confidence = item["confidence"]?.jsonPrimitive?.floatOrNull ?: 0.5f,
                 status = CommitmentStatus.UNCONFIRMED,
             )
@@ -275,18 +290,35 @@ class SellerReviewRepository(
         cached: SessionReviewData?,
         refreshed: SessionReviewData,
     ): SessionReviewData {
-        if (cached == null) return refreshed
-        val priorByKey = cached.commitmentCandidates
-            .filter { it.status != CommitmentStatus.UNCONFIRMED }
-            .associateBy { "${it.sourceUtteranceId}::${it.sourceQuote.trim()}" }
-        if (priorByKey.isEmpty()) return refreshed
+        // Normalize refreshed candidate IDs to stable evidence-based IDs so two distinct commitments never collide.
+        val normalizedRefreshed = refreshed.commitmentCandidates.map { candidate ->
+            candidate.copy(commitmentId = stableCommitmentId(candidate.sourceUtteranceId, candidate.sourceQuote))
+        }.distinctBy { it.commitmentId }
 
-        val mergedCommitments = refreshed.commitmentCandidates.map { candidate ->
-            val key = "${candidate.sourceUtteranceId}::${candidate.sourceQuote.trim()}"
-            val prior = priorByKey[key]
-            if (prior != null) candidate.copy(status = prior.status) else candidate
+        if (cached == null) return refreshed.copy(commitmentCandidates = normalizedRefreshed)
+
+        val decidedCached = cached.commitmentCandidates
+            .filter { it.status != CommitmentStatus.UNCONFIRMED }
+            .associateBy { stableCommitmentId(it.sourceUtteranceId, it.sourceQuote) }
+        if (decidedCached.isEmpty()) return refreshed.copy(commitmentCandidates = normalizedRefreshed)
+
+        val matchedIds = mutableSetOf<String>()
+        val merged = normalizedRefreshed.map { candidate ->
+            val prior = decidedCached[candidate.commitmentId]
+            if (prior != null) {
+                matchedIds.add(candidate.commitmentId)
+                candidate.copy(status = prior.status)
+            } else {
+                candidate
+            }
         }
-        return refreshed.copy(commitmentCandidates = mergedCommitments)
+        // Retain prior Owner Confirmed/Rejected decisions even when omitted or re-quoted by a later refresh (P1-13).
+        val retainedUnmatched = decidedCached
+            .filterKeys { it !in matchedIds }
+            .values
+            .toList()
+
+        return refreshed.copy(commitmentCandidates = merged + retainedUnmatched)
     }
 
     private suspend fun persist(review: SessionReviewData) {
@@ -329,10 +361,10 @@ class SellerReviewRepository(
             .ifEmpty { listOf("下次跟进前补齐对方预算、时间线与验收标准。") }
 
         val commitmentRegex = Regex("(发你|发给您|周五|明天|下周|给你报价|安排演示|follow up|send you)", RegexOption.IGNORE_CASE)
-        val candidates = utterances.mapIndexedNotNull { idx, u ->
+        val candidates = utterances.mapNotNull { u ->
             if (commitmentRegex.containsMatchIn(u.text)) {
                 CommitmentCandidate(
-                    commitmentId = "cm_local_${idx + 1}",
+                    commitmentId = stableCommitmentId(u.utteranceId, u.text),
                     summary = u.text.take(90),
                     sourceUtteranceId = u.utteranceId,
                     sourceQuote = u.text,
@@ -342,7 +374,7 @@ class SellerReviewRepository(
             } else {
                 null
             }
-        }
+        }.distinctBy { it.commitmentId }
 
         return SessionReviewData(
             sessionId = sessionId,

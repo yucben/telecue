@@ -25,6 +25,7 @@ import com.telecue.app.domain.SessionStatus
 import com.telecue.app.domain.SpeakerRole
 import com.telecue.app.network.BoundedPcmRingBuffer
 import com.telecue.app.network.GatewayClient
+import com.telecue.app.network.GatewayConnectionHandle
 import com.telecue.app.network.GatewayEvent
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.ReviewGatewayApi
@@ -35,9 +36,11 @@ import com.telecue.app.shadow.OnDeviceVoiceprintExtractor
 import com.telecue.app.shadow.OwnerVoiceprintEnroller
 import com.telecue.app.shadow.ShadowModeCoordinator
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -63,8 +66,8 @@ private class RegressionAudioSource : AudioStreamSource {
 }
 
 private class RegressionGatewayClient : GatewayClient {
-    private val _events = MutableSharedFlow<GatewayEvent>(extraBufferCapacity = 64)
-    override val events: Flow<GatewayEvent> = _events.asSharedFlow()
+    var activeChannel: Channel<GatewayEvent> = Channel(Channel.UNLIMITED)
+    private var generation = 0L
 
     var connected = true
     var failAfterNSends: Int = Int.MAX_VALUE
@@ -73,15 +76,22 @@ private class RegressionGatewayClient : GatewayClient {
     var connectCalls = 0
     var onEndSession: (suspend () -> Unit)? = null
 
-    override suspend fun connect(sessionId: String, sellerProfile: SellerProfile, contextVersion: Int) {
+    override suspend fun connect(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+    ): GatewayConnectionHandle {
         connectCalls += 1
+        generation += 1
         sendsSinceConnect = 0
+        activeChannel = Channel(Channel.UNLIMITED)
         if (connected) {
-            _events.emit(GatewayEvent.Connected)
-            _events.emit(GatewayEvent.SessionAck(sessionId, contextVersion))
+            activeChannel.trySend(GatewayEvent.Connected)
+            activeChannel.trySend(GatewayEvent.SessionAck(sessionId, contextVersion))
         } else {
-            _events.emit(GatewayEvent.Disconnected("offline"))
+            activeChannel.trySend(GatewayEvent.Disconnected("offline"))
         }
+        return GatewayConnectionHandle(sessionId, generation, activeChannel.receiveAsFlow())
     }
 
     override suspend fun sendAudio(pcm16: ByteArray): Boolean {
@@ -97,10 +107,12 @@ private class RegressionGatewayClient : GatewayClient {
         onEndSession?.invoke()
     }
 
-    override fun disconnect() = Unit
+    override fun disconnect() {
+        activeChannel.close()
+    }
 
     suspend fun emit(event: GatewayEvent) {
-        _events.emit(event)
+        activeChannel.trySend(event)
     }
 }
 
@@ -298,16 +310,62 @@ class ReviewRegressionsTest {
         assertEquals(SessionStatus.ACTIVE, controller.uiState.value.session.status)
         assertTrue(gateway.connectCalls > connectsBeforeResume)
 
-        // P1-4: Non-destructive flush retains unsent chunks when mid-flush send fails
+        // P1-4: Non-destructive flush retains unsent chunks when mid-flush send fails AND schedules reconnect
         buffer.enqueue(ByteArray(100) { 1 })
         buffer.enqueue(ByteArray(100) { 2 })
         buffer.enqueue(ByteArray(100) { 3 })
         gateway.failAfterNSends = 1
         gateway.emit(GatewayEvent.Connected)
         runCurrent()
-        // 1st chunk sent, 2nd & 3rd chunks MUST remain intact in buffer (200 bytes)!
+        // 1st chunk sent, 2nd & 3rd chunks MUST remain intact in buffer (200 bytes) AND reconnecting=true!
         assertEquals(200, buffer.bufferedBytes)
+        assertFalse(controller.uiState.value.connected)
+        assertTrue(controller.uiState.value.reconnecting)
 
+        // Ending while disconnected with buffered audio surfaces incomplete_finalization error (P1-2)
+        controller.endSession()
+        assertTrue(controller.uiState.value.lastError?.startsWith("incomplete_finalization") == true)
+    }
+
+    @Test
+    fun p0_crossSessionQueuedEventsNeverContaminateNextSessionAndManualPauseBlocksPreemptedResume() = runTest {
+        val audio = RegressionAudioSource()
+        val gateway = RegressionGatewayClient()
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+        )
+
+        controller.startSession(this, sessionId = "sess_old")
+        runCurrent()
+        val oldChannel = gateway.activeChannel
+
+        // Manual pause + incoming system preemption MUST block manual resume until preemption clears
+        controller.pauseManual()
+        controller.onInterruptionSignal(AudioInterruptionSignal.MicSilenced(true))
+        assertFalse(controller.resumeManual(this))
+        controller.onInterruptionSignal(AudioInterruptionSignal.MicSilenced(false))
+
+        // Start a brand-new session while oldChannel receives a delayed stale transcript from sess_old
+        controller.startSession(this, sessionId = "sess_new")
+        runCurrent()
+        oldChannel.trySend(
+            GatewayEvent.UtteranceReceived(
+                utteranceId = "utt_stale_leak",
+                text = "旧会话泄露文本",
+                startMs = 0L,
+                endMs = 1000L,
+                isFinal = true,
+            ),
+        )
+        runCurrent()
+
+        assertTrue(db.utteranceDao().listForSession("sess_new").isEmpty())
         controller.endSession()
     }
 
@@ -416,10 +474,28 @@ class ReviewRegressionsTest {
         val initial = repo.loadOfflineOrRefresh("sess_merge", fakeApi)
         assertEquals(CommitmentStatus.UNCONFIRMED, initial.commitmentCandidates.single().status)
 
-        repo.updateCommitmentStatus("sess_merge", "cm_refreshed_id", CommitmentStatus.CONFIRMED)
+        val stableId = initial.commitmentCandidates.single().commitmentId
+        repo.updateCommitmentStatus("sess_merge", stableId, CommitmentStatus.CONFIRMED)
 
-        // Second online refresh returns UNCONFIRMED from server -> local CONFIRMED decision MUST survive!
-        val afterRefresh = repo.loadOfflineOrRefresh("sess_merge", fakeApi)
-        assertEquals(CommitmentStatus.CONFIRMED, afterRefresh.commitmentCandidates.single().status)
+        // Second online refresh omits the candidate completely -> Owner's CONFIRMED decision MUST still be retained!
+        val emptyApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData =
+                SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = listOf("第二次刷新"),
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = emptyList(),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow_llm",
+                )
+        }
+        val afterOmittedRefresh = repo.loadOfflineOrRefresh("sess_merge", emptyApi)
+        assertEquals(1, afterOmittedRefresh.commitmentCandidates.size)
+        assertEquals(CommitmentStatus.CONFIRMED, afterOmittedRefresh.commitmentCandidates.single().status)
     }
 }

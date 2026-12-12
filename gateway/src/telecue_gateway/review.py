@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -77,6 +78,13 @@ def verify_commitment_evidence(
     return norm_quote in norm_source
 
 
+def _stable_commitment_id(source_utterance_id: str, source_quote: str) -> str:
+    digest = hashlib.sha256(
+        f"{source_utterance_id}::{_normalize_quote(source_quote)}".encode("utf-8")
+    ).hexdigest()[:12]
+    return f"cm_{digest}"
+
+
 def build_seller_review_messages(request: SellerReviewRequest) -> list[dict[str, str]]:
     guardrails = build_commercial_guardrail_block(request.seller_profile)
     utt_block = "\n".join(
@@ -136,12 +144,17 @@ def build_deterministic_review(request: SellerReviewRequest) -> SellerReviewResp
         elif cue.category == "requirement_probe":
             req_gaps.append(f"[{cue.topic_key}] {summary_line}")
 
-    for idx, utt in enumerate(request.utterances, start=1):
+    seen_ids: set[str] = set()
+    for utt in request.utterances:
         if COMMITMENT_PATTERNS.search(utt.text):
+            cid = _stable_commitment_id(utt.utterance_id, utt.text)
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
             confidence = 0.72 if utt.speaker == "owner" else 0.45
             commitments.append(
                 CommitmentCandidate(
-                    commitment_id=f"cm_{idx}",
+                    commitment_id=cid,
                     summary=utt.text[:90],
                     source_utterance_id=utt.utterance_id,
                     source_quote=utt.text,
@@ -183,7 +196,8 @@ def parse_review_json(
     utterances_by_id = {u.utterance_id: u for u in utterances}
     raw_commitments = data.get("commitment_candidates") or []
     candidates: list[CommitmentCandidate] = []
-    for idx, item in enumerate(raw_commitments, start=1):
+    seen_ids: set[str] = set()
+    for item in raw_commitments:
         if not isinstance(item, dict):
             continue
         source_utt_id = str(item.get("source_utterance_id") or "").strip()
@@ -192,9 +206,14 @@ def parse_review_json(
         if not summary or not verify_commitment_evidence(source_utt_id, source_quote, utterances_by_id):
             # Drop fabricated, unreferenced, or empty commitment evidence at the boundary.
             continue
+        # Enforce deterministic unique stable ID derived from verified source evidence.
+        stable_id = _stable_commitment_id(source_utt_id, source_quote)
+        if stable_id in seen_ids:
+            continue
+        seen_ids.add(stable_id)
         candidates.append(
             CommitmentCandidate(
-                commitment_id=str(item.get("commitment_id") or f"cm_{idx}"),
+                commitment_id=stable_id,
                 summary=summary,
                 source_utterance_id=source_utt_id,
                 source_quote=source_quote,

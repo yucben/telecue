@@ -18,12 +18,15 @@ import com.telecue.app.domain.SellerProfile
 import com.telecue.app.network.BoundedPcmRingBuffer
 import com.telecue.app.network.ExponentialBackoffPolicy
 import com.telecue.app.network.GatewayClient
+import com.telecue.app.network.GatewayConnectionHandle
 import com.telecue.app.network.GatewayEvent
 import com.telecue.app.network.OkHttpGatewayClient
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -45,8 +48,9 @@ private class FakeAudioStreamSource : AudioStreamSource {
 }
 
 private class FakeGatewayClient : GatewayClient {
-    private val _events = MutableSharedFlow<GatewayEvent>(extraBufferCapacity = 32)
-    override val events: Flow<GatewayEvent> = _events.asSharedFlow()
+    private var activeChannel: Channel<GatewayEvent> = Channel(Channel.UNLIMITED)
+    private var generation = 0L
+    private var currentSessionId = ""
 
     var online = true
     var connectCount = 0
@@ -54,14 +58,23 @@ private class FakeGatewayClient : GatewayClient {
     val updatedContextVersions = mutableListOf<Int>()
     val manualTriggers = mutableListOf<String>()
 
-    override suspend fun connect(sessionId: String, sellerProfile: SellerProfile, contextVersion: Int) {
+    override suspend fun connect(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+    ): GatewayConnectionHandle {
         connectCount += 1
+        generation += 1
+        currentSessionId = sessionId
+        activeChannel.close()
+        activeChannel = Channel(Channel.UNLIMITED)
         if (online) {
-            _events.emit(GatewayEvent.Connected)
-            _events.emit(GatewayEvent.SessionAck(sessionId, contextVersion))
+            activeChannel.trySend(GatewayEvent.Connected)
+            activeChannel.trySend(GatewayEvent.SessionAck(sessionId, contextVersion))
         } else {
-            _events.emit(GatewayEvent.Disconnected("offline"))
+            activeChannel.trySend(GatewayEvent.Disconnected("offline"))
         }
+        return GatewayConnectionHandle(sessionId, generation, activeChannel.receiveAsFlow())
     }
 
     override suspend fun sendAudio(pcm16: ByteArray): Boolean {
@@ -79,12 +92,15 @@ private class FakeGatewayClient : GatewayClient {
     }
 
     override suspend fun endSession() {
-        _events.emit(GatewayEvent.SessionEnded("sess_live_1"))
+        activeChannel.trySend(GatewayEvent.SessionEnded(currentSessionId))
     }
-    override fun disconnect() = Unit
+
+    override fun disconnect() {
+        activeChannel.close()
+    }
 
     suspend fun emitEvent(event: GatewayEvent) {
-        _events.emit(event)
+        activeChannel.trySend(event)
     }
 }
 

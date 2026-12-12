@@ -121,14 +121,14 @@ class SlowChannelCircuitBreaker:
         api_key: str = "",
         client: httpx.AsyncClient | None = None,
     ) -> bool:
+        """Check endpoint reachability (2xx only). Never resets synthesis failure counts."""
         url = f"{base_url.rstrip('/')}/{health_path.lstrip('/')}"
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         owns_client = client is None
         http = client or httpx.AsyncClient(timeout=3.0)
         try:
             resp = await http.get(url, headers=headers)
-            if resp.status_code < 500:
-                self.record_success()
+            if 200 <= resp.status_code < 300:
                 return True
             self.record_failure()
             return False

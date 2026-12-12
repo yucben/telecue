@@ -23,6 +23,49 @@ class ProviderRequestError(RuntimeError):
     """Raised when an external ASR or LLM boundary call fails."""
 
 
+def extract_partial_cue_lines(raw_json_prefix: str) -> str:
+    """Incrementally extract displayable cue string values from `"lines": [...]` without leaking raw JSON."""
+    marker = '"lines"'
+    idx = raw_json_prefix.find(marker)
+    if idx < 0:
+        return ""
+    bracket = raw_json_prefix.find("[", idx + len(marker))
+    if bracket < 0:
+        return ""
+    out: list[str] = []
+    i = bracket + 1
+    n = len(raw_json_prefix)
+    in_str = False
+    escaped = False
+    current: list[str] = []
+    while i < n:
+        ch = raw_json_prefix[i]
+        if not in_str:
+            if ch == '"':
+                in_str = True
+                current = []
+            elif ch == "]":
+                break
+        else:
+            if escaped:
+                if ch == "n":
+                    current.append("\n")
+                else:
+                    current.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                out.append("".join(current))
+                in_str = False
+            else:
+                current.append(ch)
+        i += 1
+    if in_str and current:
+        out.append("".join(current))
+    return "\n".join(line for line in out if line.strip())
+
+
 def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
     """Parse structured JSON returned by a merged gate-and-cue LLM call."""
     stripped = raw_text.strip()
@@ -114,6 +157,7 @@ class OpenAICompatibleLlmProvider:
         }
 
         collected: list[str] = []
+        emitted_display_chars = 0
         async with httpx.AsyncClient(
             timeout=self._timeout_sec,
             transport=self._transport,
@@ -146,8 +190,12 @@ class OpenAICompatibleLlmProvider:
                         token = delta_obj.get("content")
                         if isinstance(token, str) and token:
                             collected.append(token)
-                            # Stream incremental tokens immediately so TTFT telemetry is genuine.
-                            yield LlmCueChunk(delta=token, done=False)
+                            # Extract only human-readable cue text inside `"lines":[...]` — never stream raw JSON syntax.
+                            display_so_far = extract_partial_cue_lines("".join(collected))
+                            if len(display_so_far) > emitted_display_chars:
+                                new_text = display_so_far[emitted_display_chars:]
+                                emitted_display_chars = len(display_so_far)
+                                yield LlmCueChunk(delta=new_text, done=False)
             except httpx.HTTPError as exc:
                 raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
 

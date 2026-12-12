@@ -26,6 +26,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 sealed interface GatewayEvent {
@@ -65,9 +66,22 @@ sealed interface GatewayEvent {
     data class GatewayError(val code: String, val message: String) : GatewayEvent
 }
 
+/**
+ * Per-connection scoped event stream handle preventing any cross-session or stale-socket contamination (P0-2).
+ */
+data class GatewayConnectionHandle(
+    val sessionId: String,
+    val generation: Long,
+    val events: Flow<GatewayEvent>,
+)
+
 interface GatewayClient {
-    val events: Flow<GatewayEvent>
-    suspend fun connect(sessionId: String, sellerProfile: SellerProfile, contextVersion: Int)
+    suspend fun connect(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+    ): GatewayConnectionHandle
+
     suspend fun sendAudio(pcm16: ByteArray): Boolean
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
     suspend fun updateContextVersion(contextVersion: Int)
@@ -153,11 +167,16 @@ class OkHttpGatewayClient(
     ) : this({ baseWsUrl }, { authToken }, httpClient)
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val eventChannel = Channel<GatewayEvent>(capacity = Channel.UNLIMITED)
-    override val events: Flow<GatewayEvent> = eventChannel.receiveAsFlow()
+    private val generationSeq = AtomicLong(0L)
 
     @Volatile
     private var socket: WebSocket? = null
+
+    @Volatile
+    private var activeChannel: Channel<GatewayEvent>? = null
+
+    @Volatile
+    private var activeGeneration: Long = 0L
 
     @Volatile
     private var isConnected: Boolean = false
@@ -166,8 +185,13 @@ class OkHttpGatewayClient(
         sessionId: String,
         sellerProfile: SellerProfile,
         contextVersion: Int,
-    ) {
+    ): GatewayConnectionHandle {
         disconnect()
+        val generation = generationSeq.incrementAndGet()
+        val channel = Channel<GatewayEvent>(capacity = Channel.UNLIMITED)
+        activeGeneration = generation
+        activeChannel = channel
+
         val base = baseWsUrlProvider().trim().trimEnd('/')
         val url = "$base/ws/sessions/$sessionId"
         val reqBuilder = Request.Builder().url(url)
@@ -183,31 +207,36 @@ class OkHttpGatewayClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (socket !== webSocket) return
+                    if (socket !== webSocket || activeGeneration != generation) return
                     isConnected = true
                     webSocket.send(startPayload)
-                    eventChannel.trySend(GatewayEvent.Connected)
+                    channel.trySend(GatewayEvent.Connected)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (socket !== webSocket) return
-                    parseGatewayMessage(text)?.let { eventChannel.trySend(it) }
+                    if (socket !== webSocket || activeGeneration != generation) return
+                    parseGatewayMessage(text)?.let { channel.trySend(it) }
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (socket !== webSocket) return
+                    if (socket !== webSocket || activeGeneration != generation) return
                     isConnected = false
-                    eventChannel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
+                    channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (socket !== webSocket) return
+                    if (socket !== webSocket || activeGeneration != generation) return
                     isConnected = false
-                    eventChannel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
+                    channel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
                 }
             },
         )
         socket = createdSocket
+        return GatewayConnectionHandle(
+            sessionId = sessionId,
+            generation = generation,
+            events = channel.receiveAsFlow(),
+        )
     }
 
     override suspend fun sendAudio(pcm16: ByteArray): Boolean {
@@ -244,10 +273,13 @@ class OkHttpGatewayClient(
     }
 
     override fun disconnect() {
-        val old = socket
+        val oldSocket = socket
+        val oldChannel = activeChannel
         socket = null
+        activeChannel = null
         isConnected = false
-        old?.close(1000, "client_disconnect")
+        oldSocket?.close(1000, "client_disconnect")
+        oldChannel?.close()
     }
 
     private fun buildSessionStartJson(profile: SellerProfile, contextVersion: Int): String =

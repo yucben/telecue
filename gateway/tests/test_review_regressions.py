@@ -136,8 +136,147 @@ def test_commitment_evidence_rejects_fabricated_or_empty_quotes() -> None:
         ensure_ascii=False,
     )
     parsed = parse_review_json(raw, session_id="sess_1", utterances=utterances)
-    assert [c.commitment_id for c in parsed.commitment_candidates] == ["cm_valid"]
+    assert len(parsed.commitment_candidates) == 1
+    assert parsed.commitment_candidates[0].source_quote == "周五前我把产品手册发你"
     assert parsed.commitment_candidates[0].status == "unconfirmed"
+
+
+def test_duplicate_model_commitment_ids_get_distinct_stable_ids() -> None:
+    utterances = [
+        Utterance(utterance_id="utt_a", session_id="s", text="明天发报价", speaker="owner", start_ms=0, end_ms=1000),
+        Utterance(utterance_id="utt_b", session_id="s", text="周五安排演示", speaker="owner", start_ms=1000, end_ms=2000),
+    ]
+    raw = json.dumps(
+        {
+            "commitment_candidates": [
+                {"commitment_id": "cm_1", "summary": "发报价", "source_utterance_id": "utt_a", "source_quote": "明天发报价", "confidence": 0.8},
+                {"commitment_id": "cm_1", "summary": "安排演示", "source_utterance_id": "utt_b", "source_quote": "周五安排演示", "confidence": 0.8},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    parsed = parse_review_json(raw, session_id="s", utterances=utterances)
+    assert len(parsed.commitment_candidates) == 2
+    assert parsed.commitment_candidates[0].commitment_id != parsed.commitment_candidates[1].commitment_id
+
+
+@pytest.mark.asyncio
+async def test_slow_circuit_breaker_opens_on_synthesis_failures_despite_healthy_probes() -> None:
+    import httpx
+    from telecue_gateway.config import SlowChannelCircuitBreaker
+    from telecue_gateway.privacy import PrivacySafeLogger
+    from telecue_gateway.review import SellerReviewRequest, generate_seller_review
+
+    breaker = SlowChannelCircuitBreaker(failure_threshold=2, recovery_timeout_sec=60.0)
+
+    def ok_probe(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200)
+
+    def bad_401_probe(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_401_probe)) as client_401:
+        assert await breaker.probe_health("https://magpie.example/v1", client=client_401) is False
+    breaker.record_success()  # Reset before testing synthesis failure persistence across healthy 200 probes
+
+    class AlwaysFailSummary:
+        async def synthesize_review_json(self, messages: list[dict[str, str]]) -> str:
+            raise RuntimeError("synthesis failed")
+
+    req = SellerReviewRequest(
+        session_id="s",
+        utterances=[Utterance(utterance_id="u1", session_id="s", text="明天发你", start_ms=0, end_ms=1000)],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_probe)) as client_200:
+        assert await breaker.probe_health("https://magpie.example/v1", client=client_200) is True
+        await generate_seller_review(req, slow_provider=AlwaysFailSummary(), circuit_breaker=breaker, logger=PrivacySafeLogger())
+        assert breaker.is_open is False
+        # Healthy 200 probe MUST NOT reset previous synthesis failure!
+        assert await breaker.probe_health("https://magpie.example/v1", client=client_200) is True
+        await generate_seller_review(req, slow_provider=AlwaysFailSummary(), circuit_breaker=breaker, logger=PrivacySafeLogger())
+        assert breaker.is_open is True
+
+
+def test_privacy_sanitizer_redacts_prose_in_identifier_fields_and_rejects_query_token() -> None:
+    sanitized = sanitize_log_fields(
+        {
+            "event": "cue_complete",
+            "trace_id": "客户说周五打五折",
+            "session_id": "sess_valid-1",
+            "reason": "raw prose with spaces",
+        }
+    )
+    assert sanitized["session_id"] == "sess_valid-1"
+    assert sanitized["trace_id"] == "redacted_invalid_id"
+    assert sanitized["reason"] == "redacted_invalid_id"
+
+    app = create_app(
+        asr_provider=MockAsrProvider(),
+        llm_provider=MockLlmProvider(),
+        gateway_auth_token="tok-xyz",
+    )
+    client = TestClient(app)
+    with pytest.raises(Exception):
+        with client.websocket_connect("/ws/sessions/s1?token=tok-xyz"):
+            pass
+    with client.websocket_connect("/ws/sessions/s1", headers={"Authorization": "Bearer tok-xyz"}) as ws:
+        ws.send_json({"type": "session_start", "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+
+
+def test_empty_structured_cue_rejected_and_sse_never_streams_raw_json() -> None:
+    from telecue_gateway.providers import extract_partial_cue_lines
+
+    prefix = '{"should_cue": true, "topic_key": "price", "lines": ["先守住报价红线", "反问对方'
+    extracted = extract_partial_cue_lines(prefix)
+    assert "should_cue" not in extracted
+    assert "{" not in extracted
+    assert "先守住报价红线" in extracted
+    assert "反问对方" in extracted
+
+    class EmptyCueLlm:
+        async def stream_merged_gate_and_cue(
+            self, request: CueGenerationRequest
+        ) -> AsyncIterator[LlmCueChunk]:
+            yield LlmCueChunk(delta="", should_cue=False, topic_key="empty", done=True)
+
+    app = create_app(asr_provider=MockAsrProvider(), llm_provider=EmptyCueLlm())
+    client = TestClient(app)
+    with client.websocket_connect("/ws/sessions/s_empty_cue") as ws:
+        ws.send_json({"type": "session_start", "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+        ws.send_json({"type": "manual_cue", "trace_id": "tr_e", "context_version": 1})
+        msg = ws.receive_json()
+        assert msg["type"] == "cue_cancelled"
+        assert msg["reason"] == "empty_cue"
+
+
+def test_asr_runtime_failure_terminates_ws_session() -> None:
+    class FailingAsrStream:
+        async def send_audio(self, pcm_bytes: bytes) -> None:
+            return None
+
+        async def finish(self) -> None:
+            return None
+
+        async def events(self) -> AsyncIterator[Any]:
+            if False:
+                yield None
+            raise RuntimeError("asr disconnected")
+
+        async def close(self) -> None:
+            return None
+
+    class FailingAsrProvider:
+        async def open_stream(self, session_id: str, sample_rate_hz: int = 16000) -> Any:
+            return FailingAsrStream()
+
+    app = create_app(asr_provider=FailingAsrProvider(), llm_provider=MockLlmProvider())
+    client = TestClient(app)
+    with client.websocket_connect("/ws/sessions/s_asr_fail") as ws:
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["code"] == "asr_stream_failed"
 
 
 @pytest.mark.asyncio

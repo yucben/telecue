@@ -61,13 +61,14 @@ def run_replay_eval(
     duration_sec: float = 12.0,
     trigger_every_sec: float = 4.0,
     frame_ms: int = 100,
-    pace_ms: int = 0,
+    pace_ms: int | None = None,
     default_feedback: str = "unrated",
     seller_profile: SellerProfile | None = None,
     settings: GatewaySettings | None = None,
 ) -> ReplayEvalSummary:
     """Decode local .m4a audio slice and replay through Gateway WebSocket seam."""
     cfg = settings or GatewaySettings()
+    effective_pace_ms = frame_ms if (pace_ms is None and mode == "live") else (pace_ms or 0)
     frames, decoded = decode_audio_slice(
         audio_path,
         start_sec=start_sec,
@@ -185,8 +186,8 @@ def run_replay_eval(
         triggers_sent = 0
         for idx, pcm_frame in enumerate(frames, start=1):
             ws.send_bytes(pcm_frame)
-            if pace_ms > 0:
-                time.sleep(pace_ms / 1000.0)
+            if effective_pace_ms > 0:
+                time.sleep(effective_pace_ms / 1000.0)
             if idx % trigger_interval_frames == 0:
                 triggers_sent += 1
                 context_version += 1
@@ -257,7 +258,7 @@ def main() -> None:
     parser.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
     parser.add_argument("--duration", type=float, default=12.0, help="Duration slice in seconds")
     parser.add_argument("--trigger-every-sec", type=float, default=4.0, help="Manual cue interval")
-    parser.add_argument("--pace-ms", type=int, default=0, help="Optional inter-frame sleep in ms")
+    parser.add_argument("--pace-ms", type=int, default=None, help="Optional inter-frame sleep in ms (defaults to real-time in live mode)")
     parser.add_argument("--mode", choices=("mock", "live"), default="mock")
     parser.add_argument("--feedback", choices=("up", "down", "unrated"), default="unrated")
     parser.add_argument("--out-dir", type=Path, default=Path("../eval_runs"))

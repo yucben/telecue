@@ -2,12 +2,14 @@ package com.telecue.app
 
 import android.app.Application
 import android.content.Context
+import com.telecue.app.audio.AndroidAudioInterruptionObserver
 import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.BuiltInMicAudioStreamSource
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.TelecueDatabase
+import com.telecue.app.domain.SessionStatus
 import com.telecue.app.network.OkHttpGatewayClient
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.SellerReviewRepository
@@ -22,6 +24,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+enum class MicOwner {
+    NONE,
+    SESSION,
+    ENROLLMENT,
+}
 
 data class GatewayEndpointConfig(
     val wsUrl: String = "ws://127.0.0.1:8000",
@@ -38,7 +46,8 @@ data class EnrollmentUiState(
 
 /**
  * Process-scoped application container surviving Activity recreation (P0-1).
- * Owns Room DB, audio source, shadow mode coordinator, live SessionController, and Seller review repo.
+ * Owns Room DB, exclusive microphone coordination, process-scoped interruption observer,
+ * live SessionController, and Seller review repository.
  */
 class TelecueAppContainer(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("telecue_config", Context.MODE_PRIVATE)
@@ -87,12 +96,28 @@ class TelecueAppContainer(private val appContext: Context) {
         onUtterancePersisted = { utterance -> shadowCoordinator.processUtteranceInShadow(utterance) },
     )
 
+    // Process-scoped interruption observer survives Activity rotation/destroy while listening continues.
+    val interruptionObserver: AndroidAudioInterruptionObserver = AndroidAudioInterruptionObserver(
+        context = appContext,
+        ownAudioSessionIdProvider = { audioSource.activeAudioSessionId },
+        onSignal = { signal ->
+            appScope.launch {
+                sessionController.onInterruptionSignal(signal)
+            }
+        },
+    )
+
+    @Volatile
+    var micOwner: MicOwner = MicOwner.NONE
+        private set
+
     private val enroller = OwnerVoiceprintEnroller()
     private var enrollmentJob: Job? = null
     private val _enrollmentState = MutableStateFlow(EnrollmentUiState())
     val enrollmentState: StateFlow<EnrollmentUiState> = _enrollmentState.asStateFlow()
 
     init {
+        interruptionObserver.start()
         appScope.launch {
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
@@ -102,6 +127,28 @@ class TelecueAppContainer(private val appContext: Context) {
                     statusMessage = "已录入本地声纹（仅存设备端向量，不上传原声）",
                 )
             }
+        }
+    }
+
+    fun refreshInterruptionObserverAfterPermissions() {
+        interruptionObserver.start()
+        interruptionObserver.refreshTelephonyRegistration()
+    }
+
+    fun startExclusiveSession() {
+        if (micOwner == MicOwner.ENROLLMENT) {
+            cancelVoiceprintEnrollment()
+        }
+        micOwner = MicOwner.SESSION
+        refreshInterruptionObserverAfterPermissions()
+        appScope.launch {
+            sessionController.startSession(appScope)
+        }
+    }
+
+    fun releaseSessionMicOwnership() {
+        if (micOwner == MicOwner.SESSION) {
+            micOwner = MicOwner.NONE
         }
     }
 
@@ -119,6 +166,15 @@ class TelecueAppContainer(private val appContext: Context) {
 
     fun startVoiceprintEnrollment() {
         if (enrollmentJob?.isActive == true) return
+        // Exclusive recorder ownership: never hijack microphone from an active Session.
+        if (micOwner == MicOwner.SESSION || sessionController.uiState.value.session.status == SessionStatus.ACTIVE) {
+            _enrollmentState.value = _enrollmentState.value.copy(
+                enrolling = false,
+                statusMessage = "请先暂停或结束当前监听 Session，再录入声纹",
+            )
+            return
+        }
+        micOwner = MicOwner.ENROLLMENT
         enroller.reset()
         _enrollmentState.value = EnrollmentUiState(
             enrolling = true,
@@ -137,6 +193,7 @@ class TelecueAppContainer(private val appContext: Context) {
                     if (enroller.isReady) {
                         val embedding = enroller.finalizeEmbedding()
                         audioSource.stop()
+                        micOwner = MicOwner.NONE
                         if (embedding != null) {
                             profileRepository.saveVoiceprintEmbedding(embedding)
                             _enrollmentState.value = EnrollmentUiState(
@@ -158,6 +215,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 }
             } catch (_: Throwable) {
                 audioSource.stop()
+                if (micOwner == MicOwner.ENROLLMENT) micOwner = MicOwner.NONE
                 _enrollmentState.value = _enrollmentState.value.copy(
                     enrolling = false,
                     statusMessage = "录入已停止",
@@ -169,7 +227,10 @@ class TelecueAppContainer(private val appContext: Context) {
     fun cancelVoiceprintEnrollment() {
         enrollmentJob?.cancel()
         enrollmentJob = null
-        audioSource.stop()
+        if (micOwner == MicOwner.ENROLLMENT) {
+            audioSource.stop()
+            micOwner = MicOwner.NONE
+        }
         enroller.reset()
         _enrollmentState.value = _enrollmentState.value.copy(
             enrolling = false,

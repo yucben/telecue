@@ -88,13 +88,19 @@ class VadSegmenter(
     private var cumulativeStreamMs = 0L
     private var seq = 0
 
-    fun reset() {
+    /** Clears pending audio buffers on pause without resetting the active ASR stream timeline. */
+    fun clearPendingBuffers() {
         preBuffer.clear()
         activeBuffer.reset()
         inSpeech = false
         silenceStreak = 0
         segmentStartMs = 0L
         lastFrameEndMs = 0L
+    }
+
+    /** Full reset for a new Session or a freshly reconnected ASR stream timeline. */
+    fun reset() {
+        clearPendingBuffers()
         cumulativeStreamMs = 0L
     }
 

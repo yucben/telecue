@@ -35,7 +35,7 @@ cp gateway/.env.example gateway/.env
 
 - Fast Cue channel (`TELECUE_FAST_LLM_BASE_URL`): use a low-latency co-located OpenAI-compatible endpoint (such as DeepSeek or Qwen). Configuration validation rejects Magpie or NAT-tunneled hostnames on the fast channel.
 - Slow / post-session review channel (`TELECUE_SLOW_LLM_BASE_URL`): Magpie NAT-tunneled reverse proxies and heavier reasoning models are supported here behind health-check circuit breaking.
-- Network security: bind localhost by default (`127.0.0.1`). If you expose the gateway on your LAN (`0.0.0.0`) so your phone can connect directly, set a strong `TELECUE_GATEWAY_AUTH_TOKEN` in `gateway/.env` and enter the same token in the Android app's **Profile** tab.
+- Network security: bind localhost by default (`127.0.0.1`). For local USB phone testing, forward port 8000 over USB (`adb reverse tcp:8000 tcp:8000`) so Android talks only to loopback (`ws://127.0.0.1:8000` / `http://127.0.0.1:8000`). Android's `network_security_config.xml` blocks cleartext traffic to all non-loopback hosts; for remote/LAN deployment, place the gateway behind a TLS reverse proxy (`wss://` / `https://`) and set a strong `TELECUE_GATEWAY_AUTH_TOKEN` sent via `Authorization: Bearer`.
 
 Start the gateway locally:
 
