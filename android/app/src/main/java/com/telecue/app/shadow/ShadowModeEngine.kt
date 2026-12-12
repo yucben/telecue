@@ -91,6 +91,36 @@ class ShadowModeCoordinator(
         }
     }
 
+    /**
+     * Reconciles Gateway-reported dropped audio sequences (P1-06): removes dropped chunks and
+     * shifts subsequent streamStartMs..streamEndMs offsets back so speaker alignment stays locked
+     * to the actual ASR-received audio timeline.
+     */
+    fun reconcileAudioGap(fromSeq: Long, toSeq: Long) {
+        if (fromSeq <= 0L || toSeq < fromSeq) return
+        synchronized(segmentsLock) {
+            if (recentSegments.isEmpty()) return
+            var removedDurationMs = 0L
+            val rebuilt = ArrayDeque<SpeechSegment>(recentSegments.size)
+            for (seg in recentSegments) {
+                if (seg.audioSeq in fromSeq..toSeq) {
+                    removedDurationMs += (seg.streamEndMs - seg.streamStartMs).coerceAtLeast(0L)
+                } else if (removedDurationMs > 0L && seg.audioSeq > toSeq) {
+                    rebuilt.addLast(
+                        seg.copy(
+                            streamStartMs = (seg.streamStartMs - removedDurationMs).coerceAtLeast(0L),
+                            streamEndMs = (seg.streamEndMs - removedDurationMs).coerceAtLeast(0L),
+                        ),
+                    )
+                } else {
+                    rebuilt.addLast(seg)
+                }
+            }
+            recentSegments.clear()
+            recentSegments.addAll(rebuilt)
+        }
+    }
+
     suspend fun processUtteranceInShadow(utterance: UtteranceEntity): ShadowProcessingOutcome {
         val nowMs = clockMs()
         val profile = sellerProfileRepository.loadOrDefault()

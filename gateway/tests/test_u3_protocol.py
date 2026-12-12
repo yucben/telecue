@@ -22,7 +22,7 @@ def test_binary_audio_v2_roundtrip_and_v1_fallback() -> None:
     assert decoded.sample_count == 512
     assert decoded.pcm_bytes == pcm
 
-    raw_v1 = parse_binary_audio_frame(pcm)
+    raw_v1 = parse_binary_audio_frame(pcm, negotiated_v2=False)
     assert raw_v1.is_v2 is False
     assert raw_v1.pcm_bytes == pcm
 

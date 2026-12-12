@@ -228,6 +228,13 @@ class DailyMemoryRepository(
         return job
     }
 
+    /**
+     * Reclaims orphaned RUNNING review jobs strictly once on process startup (P1-11).
+     * Never called by concurrent live workers so active jobs are never stolen.
+     */
+    suspend fun reclaimInterruptedJobsOnStartup(nowMs: Long = System.currentTimeMillis()): Int =
+        reviewJobDao.reclaimInterruptedRunningJobs(nowMs)
+
     suspend fun processPendingReviewJobs(
         reviewRepository: SellerReviewRepository,
         gatewayApi: ReviewGatewayApi? = null,
@@ -240,11 +247,14 @@ class DailyMemoryRepository(
                 reviewJobDao.deleteForSession(job.sessionId)
                 continue
             }
-            reviewJobDao.upsert(job.copy(status = "RUNNING", updatedAtMs = nowMs))
+            // Atomic claim on exact revision prevents concurrent double-processing (P1-11).
+            val claimed = reviewJobDao.claimJob(job.jobId, job.inputRevision, nowMs)
+            if (claimed == 0) continue
+
             val result = runCatching {
                 reviewRepository.loadOfflineOrRefresh(job.sessionId, gatewayApi)
             }
-            // Re-check existence under ledgerMutex so an in-flight review NEVER resurrects a deleted session (P0-12).
+            // Re-check session existence & revision atomically under ledgerMutex (P0-12 / P1-11).
             val committed = ledgerMutex.withLock {
                 if (sessionDao.getById(job.sessionId) == null) {
                     sessionReviewDao.deleteBySessionId(job.sessionId)
@@ -252,18 +262,29 @@ class DailyMemoryRepository(
                     commitmentLedgerDao.deleteForSession(job.sessionId)
                     return@withLock false
                 }
+                val latestJob = reviewJobDao.getBySessionId(job.sessionId)
+                if (latestJob == null || latestJob.inputRevision != job.inputRevision) {
+                    // A newer revision was enqueued while this worker was running: do NOT overwrite it!
+                    return@withLock false
+                }
                 val review = result.getOrNull()
                 if (review != null) {
                     syncCommitmentsLocked(job.sessionId, review, scopeId = "default", nowMs = nowMs)
-                    reviewJobDao.upsert(job.copy(status = "SUCCEEDED", updatedAtMs = nowMs))
-                    true
+                    val updatedRows = reviewJobDao.finishClaimedJobIfRevisionMatches(
+                        jobId = job.jobId,
+                        expectedRevision = job.inputRevision,
+                        newStatus = "SUCCEEDED",
+                        retryCount = job.retryCount,
+                        nowMs = nowMs,
+                    )
+                    updatedRows > 0
                 } else {
-                    reviewJobDao.upsert(
-                        job.copy(
-                            status = "FAILED",
-                            retryCount = job.retryCount + 1,
-                            updatedAtMs = nowMs,
-                        ),
+                    reviewJobDao.finishClaimedJobIfRevisionMatches(
+                        jobId = job.jobId,
+                        expectedRevision = job.inputRevision,
+                        newStatus = "FAILED",
+                        retryCount = job.retryCount + 1,
+                        nowMs = nowMs,
                     )
                     false
                 }
@@ -318,12 +339,20 @@ class DailyMemoryRepository(
 
     /**
      * Generates or loads an offline-first cross-session Daily Review grouped by real capture
-     * calendar date (startedAtMs in [zoneId]) with 100% traceable commitment evidence (U7).
+     * calendar date (startedAtMs in [zoneId]) with 100% traceable commitment evidence (U7 / P0-12B).
      */
     suspend fun generateOrLoadDailyReview(
         localDate: LocalDate,
         zoneId: ZoneId = ZoneId.systemDefault(),
         nowMs: Long = System.currentTimeMillis(),
+    ): DailyReviewData = ledgerMutex.withLock {
+        generateOrLoadDailyReviewLocked(localDate, zoneId, nowMs)
+    }
+
+    private suspend fun generateOrLoadDailyReviewLocked(
+        localDate: LocalDate,
+        zoneId: ZoneId,
+        nowMs: Long,
     ): DailyReviewData {
         val dayStartMs = localDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
         val dayEndMs = localDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
@@ -406,8 +435,8 @@ class DailyMemoryRepository(
 
     /**
      * Cascade-deletes a Session and all derived utterances, cues, shadow logs, reviews,
-     * review jobs, commitments, and memory facts in a single Room transaction, then refreshes
-     * EVERY cached DailyReview referencing this session across any timezone (U7 / P0-12).
+     * review jobs, commitments, memory facts, AND invalidates all cached DailyReview snapshots
+     * referencing this session inside ONE atomic Room transaction (U7 / P0-12).
      */
     suspend fun deleteSessionCascade(
         sessionId: String,
@@ -426,6 +455,10 @@ class DailyMemoryRepository(
             reviewJobDao.deleteForSession(sessionId)
             commitmentLedgerDao.deleteForSession(sessionId)
             memoryFactDao.deleteForSession(sessionId)
+            // Purge stale daily_reviews rows atomically inside the SAME transaction so crash never leaks (P0-12C).
+            for (snap in affectedSnapshots) {
+                dailyReviewDao.deleteByDate(snap.localDate)
+            }
             sessionDao.deleteById(sessionId)
         }
         if (database != null) {
@@ -438,14 +471,14 @@ class DailyMemoryRepository(
         for (snap in affectedSnapshots) {
             val snapDate = runCatching { LocalDate.parse(snap.localDate) }.getOrNull() ?: continue
             val snapZone = runCatching { ZoneId.of(snap.zoneId) }.getOrDefault(zoneId)
-            generateOrLoadDailyReview(snapDate, snapZone, nowMs)
+            generateOrLoadDailyReviewLocked(snapDate, snapZone, nowMs)
             refreshedDates.add("${snap.localDate}@${snapZone.id}")
         }
         if (existingSession != null) {
             val localDate = Instant.ofEpochMilli(existingSession.startedAtMs).atZone(zoneId).toLocalDate()
             val key = "$localDate@${zoneId.id}"
             if (refreshedDates.add(key)) {
-                generateOrLoadDailyReview(localDate, zoneId, nowMs)
+                generateOrLoadDailyReviewLocked(localDate, zoneId, nowMs)
             }
         }
     }

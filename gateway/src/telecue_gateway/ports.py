@@ -16,6 +16,7 @@ class AsrEvent:
     end_ms: int
     revision: int = 1
     stability: float = 1.0
+    ack_seq: int = 0
 
 
 @dataclass(frozen=True)

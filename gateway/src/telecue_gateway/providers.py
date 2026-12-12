@@ -536,16 +536,11 @@ class OpenAITranscriptionsAsrStream:
         self._buffer = bytearray()
         self._buffer_start_ms = 0
         self._buffer_max_seq = 0
-        self._ack_callback: Any = None
         self._chunk_queue: asyncio.Queue[tuple[bytes, int, int, int] | None] = asyncio.Queue(maxsize=16)
         self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
         self._worker_failed = False
         self._closed = False
-
-    def set_ack_callback(self, callback: Any) -> None:
-        """Deferred ACK callback invoked only after an HTTP transcription request succeeds (P0-06)."""
-        self._ack_callback = callback
 
     @property
     def uses_deferred_ack(self) -> bool:
@@ -607,11 +602,27 @@ class OpenAITranscriptionsAsrStream:
                         ProviderRequestError("HTTP ASR endpoint returned invalid JSON")
                     )
                     return
-                # Only acknowledge audio sequences AFTER upstream transcription succeeded (P0-06).
-                if ack_seq > 0 and self._ack_callback is not None:
-                    await self._ack_callback(ack_seq)
-                text = str(payload.get("text") or "").strip() if isinstance(payload, dict) else ""
+                # Strictly validate OpenAI transcription schema before acknowledging audio (P0-06).
+                if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+                    self._worker_failed = True
+                    await self._event_queue.put(
+                        ProviderRequestError("HTTP ASR response missing required string 'text' field")
+                    )
+                    return
+                text = payload["text"].strip()
                 if not text:
+                    # Valid empty silence response: emit ACK-only marker so gateway ACKs in event order.
+                    if ack_seq > 0:
+                        await self._event_queue.put(
+                            AsrEvent(
+                                utterance_id="",
+                                text="",
+                                is_final=False,
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                ack_seq=ack_seq,
+                            )
+                        )
                     continue
                 self._seq += 1
                 await self._event_queue.put(
@@ -621,6 +632,7 @@ class OpenAITranscriptionsAsrStream:
                         is_final=True,
                         start_ms=start_ms,
                         end_ms=end_ms,
+                        ack_seq=ack_seq,
                     )
                 )
             await self._event_queue.put(None)

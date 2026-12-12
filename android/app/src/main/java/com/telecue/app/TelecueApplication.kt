@@ -69,6 +69,7 @@ class TelecueAppContainer(private val appContext: Context) {
         utteranceDao = database.utteranceDao(),
         cueDao = database.cueDao(),
         profileRepository = profileRepository,
+        sessionDao = database.sessionDao(),
     )
     val dailyMemoryRepository: DailyMemoryRepository = DailyMemoryRepository(
         sessionDao = database.sessionDao(),
@@ -115,6 +116,7 @@ class TelecueAppContainer(private val appContext: Context) {
         computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },
         onSpeechSegmentCaptured = { _, segment -> shadowCoordinator.recordSpeechSegment(segment) },
+        onAudioGapReported = { fromSeq, toSeq -> shadowCoordinator.reconcileAudioGap(fromSeq, toSeq) },
         onUtterancePersisted = { utterance ->
             val outcome = shadowCoordinator.processUtteranceInShadow(utterance)
             appScope.launch {
@@ -153,6 +155,7 @@ class TelecueAppContainer(private val appContext: Context) {
         interruptionObserver.start()
         appScope.launch {
             sessionRuntime.recoverAfterProcessRestart()
+            dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(

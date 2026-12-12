@@ -110,8 +110,29 @@ interface ReviewJobDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(job: ReviewJobEntity)
 
-    @Query("SELECT * FROM review_jobs WHERE status IN ('PENDING', 'FAILED', 'RUNNING') ORDER BY updatedAtMs ASC")
+    @Query("SELECT * FROM review_jobs WHERE status IN ('PENDING', 'FAILED') ORDER BY updatedAtMs ASC")
     suspend fun listPendingOrFailed(): List<ReviewJobEntity>
+
+    @Query("UPDATE review_jobs SET status = 'PENDING', updatedAtMs = :nowMs WHERE status = 'RUNNING'")
+    suspend fun reclaimInterruptedRunningJobs(nowMs: Long): Int
+
+    @Query(
+        "UPDATE review_jobs SET status = 'RUNNING', updatedAtMs = :nowMs " +
+            "WHERE jobId = :jobId AND inputRevision = :expectedRevision AND status IN ('PENDING', 'FAILED')",
+    )
+    suspend fun claimJob(jobId: String, expectedRevision: Int, nowMs: Long): Int
+
+    @Query(
+        "UPDATE review_jobs SET status = :newStatus, retryCount = :retryCount, updatedAtMs = :nowMs " +
+            "WHERE jobId = :jobId AND inputRevision = :expectedRevision AND status = 'RUNNING'",
+    )
+    suspend fun finishClaimedJobIfRevisionMatches(
+        jobId: String,
+        expectedRevision: Int,
+        newStatus: String,
+        retryCount: Int,
+        nowMs: Long,
+    ): Int
 
     @Query("SELECT * FROM review_jobs WHERE sessionId = :sessionId LIMIT 1")
     suspend fun getBySessionId(sessionId: String): ReviewJobEntity?

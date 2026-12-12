@@ -349,8 +349,10 @@ class V15R1RegressionsAndroidTest {
         db.sessionDao().upsert(SessionEntity("s_tz", "TZ Session", "ENDED", "NONE", startMs, startMs + 5000))
         db.utteranceDao().upsert(UtteranceEntity("u_tz", "s_tz", "我明天发你报价单", "OWNER", 0.9f, 0, 2000, true))
 
-        // P1-11: Stranded RUNNING job is picked up and completed on recovery
+        // P1-11: Startup reclamation recovers stranded RUNNING jobs without stealing live jobs
         db.reviewJobDao().upsert(ReviewJobEntity("rjob_s_tz", "s_tz", 1, status = "RUNNING", updatedAtMs = startMs))
+        assertEquals(0, memRepo.processPendingReviewJobs(reviewRepo, gatewayApi = null, nowMs = startMs + 5_000))
+        assertEquals(1, memRepo.reclaimInterruptedJobsOnStartup(nowMs = startMs + 8_000))
         val processed = memRepo.processPendingReviewJobs(reviewRepo, gatewayApi = null, nowMs = startMs + 10_000)
         assertEquals(1, processed)
         assertEquals("SUCCEEDED", db.reviewJobDao().getBySessionId("s_tz")?.status)

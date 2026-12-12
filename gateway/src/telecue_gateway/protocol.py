@@ -30,10 +30,17 @@ def encode_v2_audio_frame(stream_epoch: int, audio_seq: int, pcm_bytes: bytes) -
 
 
 def parse_binary_audio_frame(raw: bytes, *, negotiated_v2: bool = True) -> DecodedAudioFrame:
-    """Decode a v2 sequenced binary audio frame ONLY when protocol_version >= 2 was negotiated (P1-01)."""
-    if negotiated_v2 and len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
+    """Decode a v2 sequenced binary audio frame ONLY when protocol_version >= 2 was negotiated (P1-01).
+
+    In v2 mode, unframed or truncated payloads raise ValueError rather than falling back silently.
+    """
+    if negotiated_v2:
+        if len(raw) < V2_AUDIO_HEADER_SIZE or raw[:4] != V2_AUDIO_MAGIC:
+            raise ValueError("Negotiated v2 protocol requires a valid 20-byte TCQ2 frame header")
         _magic, stream_epoch, audio_seq, sample_count = V2_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
         pcm = raw[V2_AUDIO_HEADER_SIZE:]
+        if sample_count <= 0 or len(pcm) != sample_count * 2:
+            raise ValueError("Invalid v2 audio frame: PCM byte length does not match declared sample_count")
         return DecodedAudioFrame(
             is_v2=True,
             stream_epoch=stream_epoch,

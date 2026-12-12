@@ -600,6 +600,7 @@ class OkHttpGatewayClient(
             line1 = lines.getOrElse(0) { "" },
             line2 = lines.getOrElse(1) { "" },
             source = source,
+            profileRevision = cueObj["profile_revision"]?.jsonPrimitive?.intOrNull ?: 1,
         )
         return GatewayEvent.CueFinal(cue)
     }

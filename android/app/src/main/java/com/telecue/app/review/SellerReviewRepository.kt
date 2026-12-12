@@ -3,6 +3,7 @@ package com.telecue.app.review
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.CueDao
 import com.telecue.app.data.db.CueEntity
+import com.telecue.app.data.db.SessionDao
 import com.telecue.app.data.db.SessionReviewDao
 import com.telecue.app.data.db.SessionReviewEntity
 import com.telecue.app.data.db.UtteranceDao
@@ -217,6 +218,7 @@ class SellerReviewRepository(
     private val utteranceDao: UtteranceDao,
     private val cueDao: CueDao,
     private val profileRepository: SellerProfileRepository,
+    private val sessionDao: SessionDao? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -237,10 +239,14 @@ class SellerReviewRepository(
 
         // Re-read the latest persisted decisions atomically under mutex so clicks during network I/O are never lost (P1-5).
         return reviewMutex.withLock {
+            // Never recreate a review row for a session deleted while online fetch was in flight (P0-12A).
+            val sessionDeleted = sessionDao != null && sessionDao.getById(sessionId) == null
             val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
             if (refreshed != null) {
                 val merged = mergePreservingDecisions(latestCached, refreshed)
-                persist(merged)
+                if (!sessionDeleted) {
+                    persist(merged)
+                }
                 return@withLock merged
             }
             if (latestCached != null) return@withLock latestCached
@@ -250,7 +256,9 @@ class SellerReviewRepository(
                 utterances = utteranceDao.listForSession(sessionId),
                 cues = cueDao.listForSession(sessionId),
             )
-            persist(localFallback)
+            if (!sessionDeleted) {
+                persist(localFallback)
+            }
             localFallback
         }
     }

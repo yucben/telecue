@@ -11,6 +11,7 @@ data class SpeechSegment(
     val streamStartMs: Long = 0L,
     val streamEndMs: Long = 0L,
     val sampleRateHz: Int = 16000,
+    val audioSeq: Long = 0L,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
