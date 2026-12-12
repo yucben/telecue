@@ -94,6 +94,13 @@ enum class CommitmentStatus {
     REJECTED,
 }
 
+enum class CommitmentLifecycle {
+    OPEN,
+    DONE,
+    CANCELLED,
+    OVERDUE,
+}
+
 @Serializable
 data class CommercialFact(
     val factId: String,

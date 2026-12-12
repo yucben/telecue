@@ -8,10 +8,12 @@ import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.BuiltInMicAudioStreamSource
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
+import com.telecue.app.data.SecureTokenStore
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.domain.SessionStatus
 import com.telecue.app.network.OkHttpGatewayClient
+import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.SellerReviewRepository
 import com.telecue.app.session.SessionController
@@ -54,6 +56,7 @@ data class EnrollmentUiState(
  */
 class TelecueAppContainer(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("telecue_config", Context.MODE_PRIVATE)
+    private val tokenStore = SecureTokenStore(prefs)
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -66,6 +69,17 @@ class TelecueAppContainer(private val appContext: Context) {
         utteranceDao = database.utteranceDao(),
         cueDao = database.cueDao(),
         profileRepository = profileRepository,
+    )
+    val dailyMemoryRepository: DailyMemoryRepository = DailyMemoryRepository(
+        sessionDao = database.sessionDao(),
+        utteranceDao = database.utteranceDao(),
+        cueDao = database.cueDao(),
+        shadowLogDao = database.shadowLogDao(),
+        sessionReviewDao = database.sessionReviewDao(),
+        reviewJobDao = database.reviewJobDao(),
+        commitmentLedgerDao = database.commitmentLedgerDao(),
+        memoryFactDao = database.memoryFactDao(),
+        dailyReviewDao = database.dailyReviewDao(),
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
@@ -169,8 +183,8 @@ class TelecueAppContainer(private val appContext: Context) {
         prefs.edit()
             .putString(KEY_WS_URL, cleanWs)
             .putString(KEY_HTTP_URL, cleanHttp)
-            .putString(KEY_AUTH_TOKEN, cleanToken)
             .apply()
+        tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
     }
 
@@ -268,7 +282,7 @@ class TelecueAppContainer(private val appContext: Context) {
     private fun loadEndpointConfig(): GatewayEndpointConfig {
         val ws = prefs.getString(KEY_WS_URL, "ws://127.0.0.1:8000") ?: "ws://127.0.0.1:8000"
         val http = prefs.getString(KEY_HTTP_URL, deriveHttpUrl(ws)) ?: deriveHttpUrl(ws)
-        val token = prefs.getString(KEY_AUTH_TOKEN, "") ?: ""
+        val token = tokenStore.loadToken()
         return GatewayEndpointConfig(ws, http, token)
     }
 

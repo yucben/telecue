@@ -107,3 +107,63 @@ data class SessionReviewEntity(
     val channel: String,
     val updatedAtMs: Long,
 )
+
+@Entity(
+    tableName = "review_jobs",
+    indices = [Index(value = ["sessionId"]), Index(value = ["status"])],
+)
+data class ReviewJobEntity(
+    @PrimaryKey val jobId: String,
+    val sessionId: String,
+    val inputRevision: Int = 1,
+    val status: String = "PENDING",
+    val retryCount: Int = 0,
+    val updatedAtMs: Long = 0L,
+)
+
+@Entity(
+    tableName = "commitments_ledger",
+    indices = [Index(value = ["sessionId"]), Index(value = ["approvalStatus"]), Index(value = ["scopeId"])],
+)
+data class CommitmentLedgerEntity(
+    @PrimaryKey val commitmentId: String,
+    val sessionId: String,
+    val scopeId: String = "default",
+    val sourceUtteranceId: String,
+    val sourceQuote: String,
+    val summary: String,
+    val approvalStatus: String = "UNCONFIRMED",
+    val lifecycleStatus: String = "OPEN",
+    val dueAtMs: Long? = null,
+    val updatedAtMs: Long = 0L,
+)
+
+@Entity(
+    tableName = "memory_facts",
+    indices = [Index(value = ["sessionId"]), Index(value = ["scopeId"])],
+)
+data class MemoryFactEntity(
+    @PrimaryKey val factId: String,
+    val sessionId: String,
+    val scopeId: String = "default",
+    val summary: String,
+    val trustLevel: String = "session_memory",
+    val sourceRefsJson: String = "[]",
+    val validUntilMs: Long? = null,
+    val ownerApproved: Boolean = false,
+    val createdAtMs: Long = 0L,
+)
+
+@Entity(tableName = "daily_reviews")
+data class DailyReviewEntity(
+    @PrimaryKey val localDate: String,
+    val zoneId: String,
+    val inputHash: String,
+    val revision: Int = 1,
+    val sessionIdsJson: String = "[]",
+    val newKnowledgeJson: String = "[]",
+    val requirementGapsJson: String = "[]",
+    val commitmentsJson: String = "[]",
+    val upgradesJson: String = "[]",
+    val updatedAtMs: Long = 0L,
+)
