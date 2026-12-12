@@ -11,6 +11,7 @@ from telecue_gateway.providers import (
     MockAsrProvider,
     MockLlmProvider,
     OpenAICompatibleLlmProvider,
+    OpenAITranscriptionsAsrProvider,
 )
 
 
@@ -31,6 +32,14 @@ def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
             ws_url=cfg.asr_ws_url,
             api_key=cfg.asr_api_key,
             model=cfg.asr_model,
+        )
+    elif cfg.asr_provider == "openai_transcriptions":
+        asr_provider = OpenAITranscriptionsAsrProvider(
+            http_url=cfg.asr_http_url,
+            api_key=cfg.asr_api_key,
+            model=cfg.asr_model,
+            chunk_ms=cfg.asr_chunk_ms,
+            language=cfg.asr_language,
         )
     else:
         asr_provider = MockAsrProvider()

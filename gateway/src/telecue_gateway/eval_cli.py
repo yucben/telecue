@@ -22,6 +22,7 @@ from telecue_gateway.providers import (
     MockAsrProvider,
     MockLlmProvider,
     OpenAICompatibleLlmProvider,
+    OpenAITranscriptionsAsrProvider,
 )
 
 
@@ -83,11 +84,20 @@ def run_replay_eval(
             cfg.fast_llm_base_url,
             is_tunneled=cfg.fast_llm_is_tunneled,
         )
-        asr_provider: Any = DashScopeParaformerAsrProvider(
-            ws_url=cfg.asr_ws_url,
-            api_key=cfg.asr_api_key,
-            model=cfg.asr_model,
-        )
+        if cfg.asr_provider == "openai_transcriptions":
+            asr_provider: Any = OpenAITranscriptionsAsrProvider(
+                http_url=cfg.asr_http_url,
+                api_key=cfg.asr_api_key,
+                model=cfg.asr_model,
+                chunk_ms=cfg.asr_chunk_ms,
+                language=cfg.asr_language,
+            )
+        else:
+            asr_provider = DashScopeParaformerAsrProvider(
+                ws_url=cfg.asr_ws_url,
+                api_key=cfg.asr_api_key,
+                model=cfg.asr_model,
+            )
         llm_provider: Any = OpenAICompatibleLlmProvider(
             base_url=validated_fast_url,
             api_key=cfg.fast_llm_api_key,
@@ -189,7 +199,7 @@ def run_replay_eval(
             }
         )
         ack = ws.receive_json()
-        assert ack["type"] == "session_ack"
+        assert ack["type"] == "session_ack", f"Expected session_ack, got {ack}"
 
         # Decouple paced audio transmission from cue reception so slow cues never stall audio streaming (P1-4).
         receiver_done = threading.Event()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import time
 from typing import Literal
 from urllib.parse import urlparse
@@ -18,6 +19,19 @@ TUNNEL_HOST_MARKERS = (
     "cpolar",
     "sakurafrp",
 )
+
+
+def should_trust_env_proxy(url: str) -> bool:
+    """Bypass system HTTP/SOCKS proxies for loopback and RFC1918 private-network endpoints."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if not host or host in ("localhost", "localhost.localdomain"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return not (ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return True
 
 
 def is_tunneled_endpoint(url: str) -> bool:
@@ -53,10 +67,13 @@ class GatewaySettings(BaseSettings):
     # Optional bearer/query token required when exposing gateway beyond localhost.
     gateway_auth_token: str = ""
 
-    asr_provider: Literal["dashscope", "mock"] = "mock"
+    asr_provider: Literal["dashscope", "openai_transcriptions", "mock"] = "mock"
     asr_api_key: str = ""
     asr_ws_url: str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference/"
+    asr_http_url: str = ""
     asr_model: str = "paraformer-realtime-v2"
+    asr_chunk_ms: int = Field(default=2000, ge=400, le=10000)
+    asr_language: str = "zh"
 
     fast_llm_provider: Literal["openai_compatible", "mock"] = "mock"
     fast_llm_base_url: str = "https://api.deepseek.com/v1"
@@ -125,7 +142,10 @@ class SlowChannelCircuitBreaker:
         url = f"{base_url.rstrip('/')}/{health_path.lstrip('/')}"
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         owns_client = client is None
-        http = client or httpx.AsyncClient(timeout=3.0)
+        http = client or httpx.AsyncClient(
+            timeout=3.0,
+            trust_env=should_trust_env_proxy(base_url),
+        )
         try:
             resp = await http.get(url, headers=headers)
             if 200 <= resp.status_code < 300:
