@@ -310,14 +310,19 @@ class ReviewRegressionsTest {
         assertEquals(SessionStatus.ACTIVE, controller.uiState.value.session.status)
         assertTrue(gateway.connectCalls > connectsBeforeResume)
 
-        // P1-4: Non-destructive flush retains unsent chunks when mid-flush send fails AND schedules reconnect
-        buffer.enqueue(ByteArray(100) { 1 })
-        buffer.enqueue(ByteArray(100) { 2 })
-        buffer.enqueue(ByteArray(100) { 3 })
+        // P1-4 & P1-2: Flush is gated on SessionAck (ASR ready); mid-flush send failure retains chunks AND schedules reconnect
+        buffer.enqueue(ByteArray(100) { 1 }, captureStartMs = 1000L, captureEndMs = 1032L)
+        buffer.enqueue(ByteArray(100) { 2 }, captureStartMs = 1032L, captureEndMs = 1064L)
+        buffer.enqueue(ByteArray(100) { 3 }, captureStartMs = 1064L, captureEndMs = 1096L)
         gateway.failAfterNSends = 1
+        // Connected alone MUST NOT flush before SessionAck confirms ASR readiness!
         gateway.emit(GatewayEvent.Connected)
         runCurrent()
-        // 1st chunk sent, 2nd & 3rd chunks MUST remain intact in buffer (200 bytes) AND reconnecting=true!
+        assertEquals(300, buffer.bufferedBytes)
+
+        // SessionAck triggers flush: 1st chunk sent, 2nd & 3rd retained (200 bytes) AND reconnecting=true!
+        gateway.emit(GatewayEvent.SessionAck("sess_guards", 1))
+        runCurrent()
         assertEquals(200, buffer.bufferedBytes)
         assertFalse(controller.uiState.value.connected)
         assertTrue(controller.uiState.value.reconnecting)
@@ -328,7 +333,7 @@ class ReviewRegressionsTest {
     }
 
     @Test
-    fun p0_crossSessionQueuedEventsNeverContaminateNextSessionAndManualPauseBlocksPreemptedResume() = runTest {
+    fun p0_and_p1_1_queuedStaleEventsNeverContaminateNextSessionAndActivePreemptionSurvivesStart() = runTest {
         val audio = RegressionAudioSource()
         val gateway = RegressionGatewayClient()
         val controller = SessionController(
@@ -341,31 +346,60 @@ class ReviewRegressionsTest {
             tickIntervalMs = 0L,
         )
 
-        controller.startSession(this, sessionId = "sess_old")
-        runCurrent()
-        val oldChannel = gateway.activeChannel
-
-        // Manual pause + incoming system preemption MUST block manual resume until preemption clears
-        controller.pauseManual()
+        // Pre-existing system call preemption before startSession MUST start in PAUSED(SYSTEM_INTERRUPTED) (P1-1)
         controller.onInterruptionSignal(AudioInterruptionSignal.MicSilenced(true))
+        controller.startSession(this, sessionId = "sess_preempted")
+        runCurrent()
+        assertEquals(SessionStatus.PAUSED, controller.uiState.value.session.status)
         assertFalse(controller.resumeManual(this))
         controller.onInterruptionSignal(AudioInterruptionSignal.MicSilenced(false))
-
-        // Start a brand-new session while oldChannel receives a delayed stale transcript from sess_old
-        controller.startSession(this, sessionId = "sess_new")
+        assertTrue(controller.resumeManual(this))
         runCurrent()
-        oldChannel.trySend(
+
+        // Queue a stale utterance directly into sess_preempted's OPEN channel BEFORE switching to sess_new!
+        val staleChannel = gateway.activeChannel
+        val queuedOk = staleChannel.trySend(
             GatewayEvent.UtteranceReceived(
-                utteranceId = "utt_stale_leak",
-                text = "旧会话泄露文本",
+                utteranceId = "utt_queued_before_restart",
+                text = "旧会话已排队但未消费文本",
                 startMs = 0L,
                 endMs = 1000L,
                 isFinal = true,
             ),
+        ).isSuccess
+        assertTrue(queuedOk)
+
+        // Start sess_new immediately before stale event is consumed: sess_new MUST NOT receive it!
+        controller.startSession(this, sessionId = "sess_new")
+        runCurrent()
+        assertTrue(db.utteranceDao().listForSession("sess_new").isEmpty())
+
+        // Verify monotonic session utterance chronology across ASR reconnects (P1-4)
+        gateway.emit(
+            GatewayEvent.UtteranceReceived("utt_before_drop", "第一句", startMs = 0L, endMs = 1000L, isFinal = true),
         )
         runCurrent()
+        // Transmit 1s of audio on conn 1 (32,000 bytes = 1000ms) + 4 quiet hangover frames to emit VAD segment
+        audio.frames.emit(pcmFrame(4000, tsMs = 1000L, samples = 16000))
+        for (i in 0 until 4) {
+            audio.frames.emit(pcmFrame(10, tsMs = 2000L + i * 32L, samples = 512))
+        }
+        runCurrent()
+        gateway.emit(GatewayEvent.Disconnected("drop"))
+        runCurrent()
+        // Trigger reconnect
+        controller.pauseManual()
+        controller.resumeManual(this)
+        runCurrent()
+        // New ASR stream starts at 0ms -> Room startMs MUST be offset past connection 1's transmitted audio!
+        gateway.emit(
+            GatewayEvent.UtteranceReceived("utt_after_reconnect", "第二句", startMs = 0L, endMs = 500L, isFinal = true),
+        )
+        runCurrent()
+        val ordered = db.utteranceDao().listForSession("sess_new")
+        assertEquals(listOf("utt_before_drop", "utt_after_reconnect"), ordered.map { it.utteranceId })
+        assertTrue(ordered[1].startMs >= ordered[0].endMs)
 
-        assertTrue(db.utteranceDao().listForSession("sess_new").isEmpty())
         controller.endSession()
     }
 
@@ -497,5 +531,38 @@ class ReviewRegressionsTest {
         val afterOmittedRefresh = repo.loadOfflineOrRefresh("sess_merge", emptyApi)
         assertEquals(1, afterOmittedRefresh.commitmentCandidates.size)
         assertEquals(CommitmentStatus.CONFIRMED, afterOmittedRefresh.commitmentCandidates.single().status)
+
+        // Distinct promises sharing the exact same source quote MUST keep distinct IDs and NOT transfer status (P1-5)!
+        val secondPromiseSameQuoteApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData =
+                SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = emptyList(),
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = listOf(
+                        CommitmentCandidate(
+                            commitmentId = "cm_other",
+                            summary = "安排下周产品演示",
+                            sourceUtteranceId = "utt_99",
+                            sourceQuote = "周五前把报价发你",
+                            confidence = 0.80f,
+                            status = CommitmentStatus.UNCONFIRMED,
+                        ),
+                    ),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow_llm",
+                )
+        }
+        val afterSecondPromise = repo.loadOfflineOrRefresh("sess_merge", secondPromiseSameQuoteApi)
+        assertEquals(2, afterSecondPromise.commitmentCandidates.size)
+        val demoPromise = afterSecondPromise.commitmentCandidates.first { it.summary == "安排下周产品演示" }
+        val quotePromise = afterSecondPromise.commitmentCandidates.first { it.summary == "周五发报价" }
+        assertEquals(CommitmentStatus.UNCONFIRMED, demoPromise.status)
+        assertEquals(CommitmentStatus.CONFIRMED, quotePromise.status)
     }
 }

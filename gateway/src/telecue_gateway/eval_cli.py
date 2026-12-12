@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -63,10 +64,11 @@ def run_replay_eval(
     frame_ms: int = 100,
     pace_ms: int | None = None,
     default_feedback: str = "unrated",
+    cue_ratings: dict[int, str] | None = None,
     seller_profile: SellerProfile | None = None,
     settings: GatewaySettings | None = None,
 ) -> ReplayEvalSummary:
-    """Decode local .m4a audio slice and replay through Gateway WebSocket seam."""
+    """Decode local .m4a audio slice and replay with decoupled concurrent send/receive loops."""
     cfg = settings or GatewaySettings()
     effective_pace_ms = frame_ms if (pace_ms is None and mode == "live") else (pace_ms or 0)
     frames, decoded = decode_audio_slice(
@@ -77,7 +79,6 @@ def run_replay_eval(
     )
 
     if mode == "live":
-        # Always enforce ADR-0003 fast-channel routing boundary even if settings defaulted to mock.
         validated_fast_url = validate_fast_channel_endpoint(
             cfg.fast_llm_base_url,
             is_tunneled=cfg.fast_llm_is_tunneled,
@@ -108,7 +109,7 @@ def run_replay_eval(
     )
 
     run_id = f"eval_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    session_id = f"sess_{run_id}"
+    session_id = f"sess_{uuid.uuid4().hex[:10]}"
     profile = seller_profile or SellerProfile(
         owner_name="Owner",
         product_summary="Telecue Seller external brain",
@@ -128,6 +129,7 @@ def run_replay_eval(
     cues_received = 0
     cues_cancelled = 0
     feedback_counts = {"up": 0, "down": 0, "unrated": 0}
+    ratings_map = cue_ratings or {}
     context_version = 1
 
     def consume_message(msg: dict[str, Any]) -> str | None:
@@ -152,12 +154,14 @@ def run_replay_eval(
             records.append({"event": "telemetry", **msg})
         elif msg_type == "cue_final":
             cues_received += 1
-            fb = default_feedback if default_feedback in feedback_counts else "unrated"
+            chosen = ratings_map.get(cues_received, default_feedback)
+            fb = chosen if chosen in feedback_counts else "unrated"
             feedback_counts[fb] += 1
             cue = msg["cue"]
             records.append(
                 {
                     "event": "cue_eval",
+                    "cue_index": cues_received,
                     "trace_id": cue["trace_id"],
                     "cue_id": cue["cue_id"],
                     "topic_key": cue["topic_key"],
@@ -183,7 +187,27 @@ def run_replay_eval(
         ack = ws.receive_json()
         assert ack["type"] == "session_ack"
 
+        # Decouple paced audio transmission from cue reception so slow cues never stall audio streaming (P1-4).
+        receiver_done = threading.Event()
+        receiver_error: list[BaseException] = []
+
+        def receiver_loop() -> None:
+            try:
+                while True:
+                    mtype = consume_message(ws.receive_json())
+                    if mtype == "session_ended":
+                        break
+            except BaseException as exc:
+                receiver_error.append(exc)
+            finally:
+                receiver_done.set()
+
+        recv_thread = threading.Thread(target=receiver_loop, daemon=True)
+        recv_thread.start()
+
         triggers_sent = 0
+        # Ensure at least minimal spacing between mock triggers when unpaced so they don't overwrite in 0.1ms.
+        inter_trigger_yield_sec = 0.04 if (effective_pace_ms == 0 and mode == "mock") else 0.0
         for idx, pcm_frame in enumerate(frames, start=1):
             ws.send_bytes(pcm_frame)
             if effective_pace_ms > 0:
@@ -194,34 +218,29 @@ def run_replay_eval(
                 ws.send_json(
                     {
                         "type": "manual_cue",
-                        "trace_id": f"tr_{run_id}_{triggers_sent}",
+                        "trace_id": f"tr_{uuid.uuid4().hex[:10]}",
                         "context_version": context_version,
                     }
                 )
-                # Wait for this manual cue to reach terminal state before superseding with next slice.
-                while True:
-                    mtype = consume_message(ws.receive_json())
-                    if mtype in ("cue_final", "cue_cancelled"):
-                        break
+                if inter_trigger_yield_sec > 0:
+                    time.sleep(inter_trigger_yield_sec)
 
         if triggers_sent == 0:
             ws.send_json(
                 {
                     "type": "manual_cue",
-                    "trace_id": f"tr_{run_id}_1",
+                    "trace_id": f"tr_{uuid.uuid4().hex[:10]}",
                     "context_version": context_version,
                 }
             )
-            while True:
-                mtype = consume_message(ws.receive_json())
-                if mtype in ("cue_final", "cue_cancelled"):
-                    break
+            if inter_trigger_yield_sec > 0:
+                time.sleep(inter_trigger_yield_sec)
 
         ws.send_json({"type": "session_end"})
-        while True:
-            mtype = consume_message(ws.receive_json())
-            if mtype == "session_ended":
-                break
+        recv_thread.join(timeout=15.0)
+        if receiver_error:
+            raise receiver_error[0]
+        assert receiver_done.is_set(), "Replay receiver timed out waiting for session_ended"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / f"{run_id}.jsonl"
@@ -252,6 +271,15 @@ def run_replay_eval(
     return summary
 
 
+def load_ratings_file(path: Path | None) -> dict[int, str]:
+    if path is None:
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Ratings file must be a JSON object mapping cue index (1-based) to 'up'|'down'|'unrated'")
+    return {int(k): str(v) for k, v in raw.items()}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Telecue Slice 0 desktop replay evaluator")
     parser.add_argument("--audio", required=True, type=Path, help="Path to local .m4a/.wav file")
@@ -261,6 +289,7 @@ def main() -> None:
     parser.add_argument("--pace-ms", type=int, default=None, help="Optional inter-frame sleep in ms (defaults to real-time in live mode)")
     parser.add_argument("--mode", choices=("mock", "live"), default="mock")
     parser.add_argument("--feedback", choices=("up", "down", "unrated"), default="unrated")
+    parser.add_argument("--ratings-file", type=Path, default=None, help="Optional JSON file mapping 1-based cue index to up/down rating")
     parser.add_argument("--out-dir", type=Path, default=Path("../eval_runs"))
     args = parser.parse_args()
 
@@ -273,6 +302,7 @@ def main() -> None:
         trigger_every_sec=args.trigger_every_sec,
         pace_ms=args.pace_ms,
         default_feedback=args.feedback,
+        cue_ratings=load_ratings_file(args.ratings_file),
     )
     print(json.dumps(result.__dict__, ensure_ascii=False, indent=2))
 

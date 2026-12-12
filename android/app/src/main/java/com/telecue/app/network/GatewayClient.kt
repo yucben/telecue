@@ -89,44 +89,56 @@ interface GatewayClient {
     fun disconnect()
 }
 
+data class BufferedAudioChunk(
+    val pcm16: ByteArray,
+    val captureStartMs: Long,
+    val captureEndMs: Long,
+)
+
 /**
  * Bounded in-memory PCM buffer preventing OOM during weak mobile networks or elevators.
- * Supports non-destructive peek/remove so mid-flush disconnect never discards remaining chunks.
+ * Supports non-destructive peek/remove and preserves original capture timestamps across flushes.
  */
 class BoundedPcmRingBuffer(
     val maxBytes: Int = 512 * 1024,
 ) {
-    private val queue = ArrayDeque<ByteArray>()
+    private val queue = ArrayDeque<BufferedAudioChunk>()
     var bufferedBytes: Int = 0
         private set
     var droppedChunks: Int = 0
         private set
 
-    fun enqueue(chunk: ByteArray) {
+    fun enqueue(chunk: ByteArray, captureStartMs: Long = 0L, captureEndMs: Long = 0L) {
         if (chunk.isEmpty()) return
         if (chunk.size > maxBytes) {
             queue.clear()
             bufferedBytes = 0
             droppedChunks += 1
-            queue.addLast(chunk.copyOfRange(chunk.size - maxBytes, chunk.size))
+            queue.addLast(
+                BufferedAudioChunk(
+                    pcm16 = chunk.copyOfRange(chunk.size - maxBytes, chunk.size),
+                    captureStartMs = captureStartMs,
+                    captureEndMs = captureEndMs,
+                ),
+            )
             bufferedBytes = maxBytes
             return
         }
         while (bufferedBytes + chunk.size > maxBytes && queue.isNotEmpty()) {
             val evicted = queue.removeFirst()
-            bufferedBytes -= evicted.size
+            bufferedBytes -= evicted.pcm16.size
             droppedChunks += 1
         }
-        queue.addLast(chunk)
+        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs))
         bufferedBytes += chunk.size
     }
 
-    fun peekFirst(): ByteArray? = queue.firstOrNull()
+    fun peekFirst(): BufferedAudioChunk? = queue.firstOrNull()
 
-    fun removeFirst(): ByteArray? {
+    fun removeFirst(): BufferedAudioChunk? {
         if (queue.isEmpty()) return null
         val item = queue.removeFirst()
-        bufferedBytes = maxOf(0, bufferedBytes - item.size)
+        bufferedBytes = maxOf(0, bufferedBytes - item.pcm16.size)
         return item
     }
 

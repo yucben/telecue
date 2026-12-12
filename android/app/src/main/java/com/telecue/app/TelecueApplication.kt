@@ -20,10 +20,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class MicOwner {
     NONE,
@@ -46,8 +49,7 @@ data class EnrollmentUiState(
 
 /**
  * Process-scoped application container surviving Activity recreation (P0-1).
- * Owns Room DB, exclusive microphone coordination, process-scoped interruption observer,
- * live SessionController, and Seller review repository.
+ * Centralizes exclusive microphone acquisition under micMutex for start, resume, pause, end, and enrollment.
  */
 class TelecueAppContainer(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("telecue_config", Context.MODE_PRIVATE)
@@ -96,7 +98,6 @@ class TelecueAppContainer(private val appContext: Context) {
         onUtterancePersisted = { utterance -> shadowCoordinator.processUtteranceInShadow(utterance) },
     )
 
-    // Process-scoped interruption observer survives Activity rotation/destroy while listening continues.
     val interruptionObserver: AndroidAudioInterruptionObserver = AndroidAudioInterruptionObserver(
         context = appContext,
         ownAudioSessionIdProvider = { audioSource.activeAudioSessionId },
@@ -106,6 +107,8 @@ class TelecueAppContainer(private val appContext: Context) {
             }
         },
     )
+
+    private val micMutex = Mutex()
 
     @Volatile
     var micOwner: MicOwner = MicOwner.NONE
@@ -135,18 +138,36 @@ class TelecueAppContainer(private val appContext: Context) {
         interruptionObserver.refreshTelephonyRegistration()
     }
 
-    fun startExclusiveSession() {
-        if (micOwner == MicOwner.ENROLLMENT) {
-            cancelVoiceprintEnrollment()
-        }
+    suspend fun startExclusiveSession(): Boolean = micMutex.withLock {
+        stopEnrollmentLocked()
         micOwner = MicOwner.SESSION
         refreshInterruptionObserverAfterPermissions()
-        appScope.launch {
-            sessionController.startSession(appScope)
+        sessionController.startSession(appScope)
+        val startedActive = sessionController.uiState.value.session.status == SessionStatus.ACTIVE
+        if (!startedActive) {
+            micOwner = MicOwner.NONE
+        }
+        startedActive
+    }
+
+    suspend fun resumeExclusiveSession(): Boolean = micMutex.withLock {
+        // Stop & await enrollment cleanup BEFORE resuming a paused Session so recorders never overlap (P1-1).
+        stopEnrollmentLocked()
+        refreshInterruptionObserverAfterPermissions()
+        val resumed = sessionController.resumeManual(appScope)
+        micOwner = if (resumed) MicOwner.SESSION else MicOwner.NONE
+        resumed
+    }
+
+    suspend fun pauseExclusiveSession() = micMutex.withLock {
+        sessionController.pauseManual()
+        if (micOwner == MicOwner.SESSION) {
+            micOwner = MicOwner.NONE
         }
     }
 
-    fun releaseSessionMicOwnership() {
+    suspend fun endExclusiveSession() = micMutex.withLock {
+        sessionController.endSession()
         if (micOwner == MicOwner.SESSION) {
             micOwner = MicOwner.NONE
         }
@@ -165,78 +186,94 @@ class TelecueAppContainer(private val appContext: Context) {
     }
 
     fun startVoiceprintEnrollment() {
-        if (enrollmentJob?.isActive == true) return
-        // Exclusive recorder ownership: never hijack microphone from an active Session.
-        if (micOwner == MicOwner.SESSION || sessionController.uiState.value.session.status == SessionStatus.ACTIVE) {
-            _enrollmentState.value = _enrollmentState.value.copy(
-                enrolling = false,
-                statusMessage = "请先暂停或结束当前监听 Session，再录入声纹",
-            )
-            return
-        }
-        micOwner = MicOwner.ENROLLMENT
-        enroller.reset()
-        _enrollmentState.value = EnrollmentUiState(
-            enrolling = true,
-            progressFraction = 0f,
-            enrolled = false,
-            statusMessage = "请以正常语速朗读约 30 秒…",
-        )
-        enrollmentJob = appScope.launch {
-            try {
-                audioSource.capture(AudioCaptureConfig()).collect { frame ->
-                    enroller.appendPcm(frame.pcm16)
+        appScope.launch {
+            micMutex.withLock {
+                if (enrollmentJob?.isActive == true) return@withLock
+                if (micOwner == MicOwner.SESSION || sessionController.uiState.value.session.status == SessionStatus.ACTIVE) {
                     _enrollmentState.value = _enrollmentState.value.copy(
-                        progressFraction = enroller.progressFraction,
-                        statusMessage = "本地声纹采集中：${(enroller.progressFraction * 100).toInt()}%",
+                        enrolling = false,
+                        statusMessage = "请先暂停或结束当前监听 Session，再录入声纹",
                     )
-                    if (enroller.isReady) {
-                        val embedding = enroller.finalizeEmbedding()
-                        audioSource.stop()
-                        micOwner = MicOwner.NONE
-                        if (embedding != null) {
-                            profileRepository.saveVoiceprintEmbedding(embedding)
-                            _enrollmentState.value = EnrollmentUiState(
-                                enrolling = false,
-                                progressFraction = 1f,
-                                enrolled = true,
-                                statusMessage = "本地声纹录入成功（原声已销毁）",
+                    return@withLock
+                }
+                micOwner = MicOwner.ENROLLMENT
+                enroller.reset()
+                _enrollmentState.value = EnrollmentUiState(
+                    enrolling = true,
+                    progressFraction = 0f,
+                    enrolled = false,
+                    statusMessage = "请以正常语速朗读约 30 秒…",
+                )
+                enrollmentJob = appScope.launch {
+                    try {
+                        audioSource.capture(AudioCaptureConfig()).collect { frame ->
+                            enroller.appendPcm(frame.pcm16)
+                            _enrollmentState.value = _enrollmentState.value.copy(
+                                progressFraction = enroller.progressFraction,
+                                statusMessage = "本地声纹采集中：${(enroller.progressFraction * 100).toInt()}%",
                             )
-                        } else {
-                            _enrollmentState.value = EnrollmentUiState(
-                                enrolling = false,
-                                progressFraction = 0f,
-                                enrolled = false,
-                                statusMessage = "音量过低，请在安静环境下重新录入",
-                            )
+                            if (enroller.isReady) {
+                                val embedding = enroller.finalizeEmbedding()
+                                if (embedding != null) {
+                                    profileRepository.saveVoiceprintEmbedding(embedding)
+                                    _enrollmentState.value = EnrollmentUiState(
+                                        enrolling = false,
+                                        progressFraction = 1f,
+                                        enrolled = true,
+                                        statusMessage = "本地声纹录入成功（原声已销毁）",
+                                    )
+                                } else {
+                                    _enrollmentState.value = EnrollmentUiState(
+                                        enrolling = false,
+                                        progressFraction = 0f,
+                                        enrolled = false,
+                                        statusMessage = "音量过低，请在安静环境下重新录入",
+                                    )
+                                }
+                                enrollmentJob?.cancel()
+                            }
                         }
-                        enrollmentJob?.cancel()
+                    } catch (_: Throwable) {
+                        _enrollmentState.value = _enrollmentState.value.copy(
+                            enrolling = false,
+                            statusMessage = "录入已停止",
+                        )
+                    } finally {
+                        if (micOwner == MicOwner.ENROLLMENT) {
+                            micOwner = MicOwner.NONE
+                        }
                     }
                 }
-            } catch (_: Throwable) {
-                audioSource.stop()
-                if (micOwner == MicOwner.ENROLLMENT) micOwner = MicOwner.NONE
-                _enrollmentState.value = _enrollmentState.value.copy(
-                    enrolling = false,
-                    statusMessage = "录入已停止",
-                )
             }
         }
     }
 
     fun cancelVoiceprintEnrollment() {
-        enrollmentJob?.cancel()
+        appScope.launch {
+            micMutex.withLock {
+                stopEnrollmentLocked()
+            }
+        }
+    }
+
+    private suspend fun stopEnrollmentLocked() {
+        val job = enrollmentJob
         enrollmentJob = null
+        if (job != null) {
+            job.cancelAndJoin()
+        }
         if (micOwner == MicOwner.ENROLLMENT) {
             audioSource.stop()
             micOwner = MicOwner.NONE
         }
         enroller.reset()
-        _enrollmentState.value = _enrollmentState.value.copy(
-            enrolling = false,
-            progressFraction = 0f,
-            statusMessage = "已取消声纹录入",
-        )
+        if (_enrollmentState.value.enrolling) {
+            _enrollmentState.value = _enrollmentState.value.copy(
+                enrolling = false,
+                progressFraction = 0f,
+                statusMessage = "已停止声纹录入",
+            )
+        }
     }
 
     private fun loadEndpointConfig(): GatewayEndpointConfig {

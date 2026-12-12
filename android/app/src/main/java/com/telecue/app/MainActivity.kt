@@ -215,21 +215,23 @@ fun TelecueShellScreen(
                         canManuallyResume = liveUi.canManuallyResume,
                         onStart = {
                             onEnsurePermissions {
-                                TelecueListeningService.startFromVisibleUi(context)
-                                container.startExclusiveSession()
+                                container.appScope.launch {
+                                    if (container.startExclusiveSession()) {
+                                        TelecueListeningService.startFromVisibleUi(context)
+                                    }
+                                }
                             }
                         },
                         onPause = {
                             container.appScope.launch {
-                                container.sessionController.pauseManual()
-                                container.releaseSessionMicOwnership()
+                                container.pauseExclusiveSession()
                                 TelecueListeningService.stop(context)
                             }
                         },
                         onResume = {
                             onEnsurePermissions {
                                 container.appScope.launch {
-                                    if (container.sessionController.resumeManual(container.appScope)) {
+                                    if (container.resumeExclusiveSession()) {
                                         TelecueListeningService.startFromVisibleUi(context)
                                     }
                                 }
@@ -238,8 +240,7 @@ fun TelecueShellScreen(
                         onEnd = {
                             val endedId = liveUi.session.sessionId
                             container.appScope.launch {
-                                container.sessionController.endSession()
-                                container.releaseSessionMicOwnership()
+                                container.endExclusiveSession()
                                 TelecueListeningService.stop(context)
                                 selectedReviewSessionId = endedId
                                 activeTab = TelecueTab.REVIEW
@@ -267,6 +268,11 @@ fun TelecueShellScreen(
                         onFeedback = { fb: CueFeedback ->
                             container.appScope.launch {
                                 container.sessionController.setActiveFeedback(fb)
+                            }
+                        },
+                        onCueDisplayed = { cueId ->
+                            container.appScope.launch {
+                                container.sessionController.markCueRendered(cueId)
                             }
                         },
                     )

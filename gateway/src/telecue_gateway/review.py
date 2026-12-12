@@ -78,9 +78,13 @@ def verify_commitment_evidence(
     return norm_quote in norm_source
 
 
-def _stable_commitment_id(source_utterance_id: str, source_quote: str) -> str:
+def _stable_commitment_id(
+    source_utterance_id: str,
+    source_quote: str,
+    summary: str = "",
+) -> str:
     digest = hashlib.sha256(
-        f"{source_utterance_id}::{_normalize_quote(source_quote)}".encode("utf-8")
+        f"{source_utterance_id}::{_normalize_quote(source_quote)}::{_normalize_quote(summary)}".encode("utf-8")
     ).hexdigest()[:12]
     return f"cm_{digest}"
 
@@ -147,7 +151,8 @@ def build_deterministic_review(request: SellerReviewRequest) -> SellerReviewResp
     seen_ids: set[str] = set()
     for utt in request.utterances:
         if COMMITMENT_PATTERNS.search(utt.text):
-            cid = _stable_commitment_id(utt.utterance_id, utt.text)
+            summary = utt.text[:90]
+            cid = _stable_commitment_id(utt.utterance_id, utt.text, summary)
             if cid in seen_ids:
                 continue
             seen_ids.add(cid)
@@ -155,7 +160,7 @@ def build_deterministic_review(request: SellerReviewRequest) -> SellerReviewResp
             commitments.append(
                 CommitmentCandidate(
                     commitment_id=cid,
-                    summary=utt.text[:90],
+                    summary=summary,
                     source_utterance_id=utt.utterance_id,
                     source_quote=utt.text,
                     confidence=confidence,
@@ -206,8 +211,8 @@ def parse_review_json(
         if not summary or not verify_commitment_evidence(source_utt_id, source_quote, utterances_by_id):
             # Drop fabricated, unreferenced, or empty commitment evidence at the boundary.
             continue
-        # Enforce deterministic unique stable ID derived from verified source evidence.
-        stable_id = _stable_commitment_id(source_utt_id, source_quote)
+        # Enforce deterministic unique stable ID incorporating verified evidence AND distinct promise summary (P1-5).
+        stable_id = _stable_commitment_id(source_utt_id, source_quote, summary)
         if stable_id in seen_ids:
             continue
         seen_ids.add(stable_id)

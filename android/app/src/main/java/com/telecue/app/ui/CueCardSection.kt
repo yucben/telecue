@@ -18,6 +18,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +50,7 @@ fun GlanceableCueSection(
     onSwipeDismiss: () -> Unit,
     onToggleBookmark: () -> Unit,
     onFeedback: (CueFeedback) -> Unit,
+    onCueDisplayed: (String) -> Unit = {},
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -104,6 +106,9 @@ fun GlanceableCueSection(
                 }
             }
             is CueSlotState.Showing -> {
+                LaunchedEffect(slotState.cue.cueId) {
+                    onCueDisplayed(slotState.cue.cueId)
+                }
                 ActiveCueCard(
                     cue = slotState.cue,
                     onSwipeDismiss = onSwipeDismiss,

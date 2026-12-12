@@ -11,6 +11,8 @@ import com.telecue.app.domain.CommitmentCandidate
 import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.domain.SellerProfile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -29,8 +31,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
 import kotlin.math.roundToInt
 
-private fun stableCommitmentId(sourceUtteranceId: String, sourceQuote: String): String {
-    val norm = "${sourceUtteranceId.trim()}::${sourceQuote.trim().replace(Regex("\\s+"), " ").lowercase()}"
+private fun stableCommitmentId(
+    sourceUtteranceId: String,
+    sourceQuote: String,
+    summary: String = "",
+): String {
+    val normQuote = sourceQuote.trim().replace(Regex("\\s+"), " ").lowercase()
+    val normSummary = summary.trim().replace(Regex("\\s+"), " ").lowercase()
+    val norm = "${sourceUtteranceId.trim()}::$normQuote::$normSummary"
     val digest = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
     val hex = digest.take(6).joinToString("") { "%02x".format(it) }
     return "cm_$hex"
@@ -177,7 +185,7 @@ class OkHttpReviewGatewayApi(
             val quote = item["source_quote"]?.jsonPrimitive?.content.orEmpty().trim()
             val summary = item["summary"]?.jsonPrimitive?.content.orEmpty().trim()
             if (summary.isEmpty() || quote.isEmpty()) return@mapNotNull null
-            val uniqueId = stableCommitmentId(uttId, quote)
+            val uniqueId = stableCommitmentId(uttId, quote, summary)
             if (!seenIds.add(uniqueId)) return@mapNotNull null
             CommitmentCandidate(
                 commitmentId = uniqueId,
@@ -211,48 +219,54 @@ class SellerReviewRepository(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val reviewMutex = Mutex()
 
     suspend fun loadOfflineOrRefresh(
         sessionId: String,
         onlineApi: ReviewGatewayApi? = null,
     ): SessionReviewData {
-        val cached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
-        if (onlineApi != null) {
+        val refreshed = if (onlineApi != null) {
             val utterances = utteranceDao.listForSession(sessionId)
             val cues = cueDao.listForSession(sessionId)
             val profile = profileRepository.loadOrDefault()
-            val refreshed = onlineApi.fetchReview(sessionId, utterances, cues, profile)
-            if (refreshed != null) {
-                // Preserve prior Owner confirmation/rejection decisions matched by stable source evidence (P1-13).
-                val merged = mergePreservingDecisions(cached, refreshed)
-                persist(merged)
-                return merged
-            }
+            onlineApi.fetchReview(sessionId, utterances, cues, profile)
+        } else {
+            null
         }
-        if (cached != null) return cached
 
-        val localFallback = buildLocalFallback(
-            sessionId = sessionId,
-            utterances = utteranceDao.listForSession(sessionId),
-            cues = cueDao.listForSession(sessionId),
-        )
-        persist(localFallback)
-        return localFallback
+        // Re-read the latest persisted decisions atomically under mutex so clicks during network I/O are never lost (P1-5).
+        return reviewMutex.withLock {
+            val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
+            if (refreshed != null) {
+                val merged = mergePreservingDecisions(latestCached, refreshed)
+                persist(merged)
+                return@withLock merged
+            }
+            if (latestCached != null) return@withLock latestCached
+
+            val localFallback = buildLocalFallback(
+                sessionId = sessionId,
+                utterances = utteranceDao.listForSession(sessionId),
+                cues = cueDao.listForSession(sessionId),
+            )
+            persist(localFallback)
+            localFallback
+        }
     }
 
     suspend fun updateCommitmentStatus(
         sessionId: String,
         commitmentId: String,
         status: CommitmentStatus,
-    ): SessionReviewData? {
-        val current = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) } ?: return null
+    ): SessionReviewData? = reviewMutex.withLock {
+        val current = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) } ?: return@withLock null
         val updated = current.copy(
             commitmentCandidates = current.commitmentCandidates.map { item ->
                 if (item.commitmentId == commitmentId) item.copy(status = status) else item
             },
         )
         persist(updated)
-        return updated
+        updated
     }
 
     suspend fun listUnreviewedDismissedCues(sessionId: String): List<CueEntity> =
@@ -290,16 +304,24 @@ class SellerReviewRepository(
         cached: SessionReviewData?,
         refreshed: SessionReviewData,
     ): SessionReviewData {
-        // Normalize refreshed candidate IDs to stable evidence-based IDs so two distinct commitments never collide.
+        // Normalize refreshed candidate IDs using source evidence AND distinct promise summary (P1-5).
         val normalizedRefreshed = refreshed.commitmentCandidates.map { candidate ->
-            candidate.copy(commitmentId = stableCommitmentId(candidate.sourceUtteranceId, candidate.sourceQuote))
+            candidate.copy(
+                commitmentId = stableCommitmentId(
+                    candidate.sourceUtteranceId,
+                    candidate.sourceQuote,
+                    candidate.summary,
+                ),
+            )
         }.distinctBy { it.commitmentId }
 
         if (cached == null) return refreshed.copy(commitmentCandidates = normalizedRefreshed)
 
         val decidedCached = cached.commitmentCandidates
             .filter { it.status != CommitmentStatus.UNCONFIRMED }
-            .associateBy { stableCommitmentId(it.sourceUtteranceId, it.sourceQuote) }
+            .associateBy {
+                stableCommitmentId(it.sourceUtteranceId, it.sourceQuote, it.summary)
+            }
         if (decidedCached.isEmpty()) return refreshed.copy(commitmentCandidates = normalizedRefreshed)
 
         val matchedIds = mutableSetOf<String>()
@@ -312,7 +334,7 @@ class SellerReviewRepository(
                 candidate
             }
         }
-        // Retain prior Owner Confirmed/Rejected decisions even when omitted or re-quoted by a later refresh (P1-13).
+        // Retain prior Owner Confirmed/Rejected decisions even when omitted or re-quoted by a later refresh.
         val retainedUnmatched = decidedCached
             .filterKeys { it !in matchedIds }
             .values
@@ -363,9 +385,10 @@ class SellerReviewRepository(
         val commitmentRegex = Regex("(发你|发给您|周五|明天|下周|给你报价|安排演示|follow up|send you)", RegexOption.IGNORE_CASE)
         val candidates = utterances.mapNotNull { u ->
             if (commitmentRegex.containsMatchIn(u.text)) {
+                val summary = u.text.take(90)
                 CommitmentCandidate(
-                    commitmentId = stableCommitmentId(u.utteranceId, u.text),
-                    summary = u.text.take(90),
+                    commitmentId = stableCommitmentId(u.utteranceId, u.text, summary),
+                    summary = summary,
                     sourceUtteranceId = u.utteranceId,
                     sourceQuote = u.text,
                     confidence = if (u.speakerRole == "OWNER") 0.72f else 0.45f,

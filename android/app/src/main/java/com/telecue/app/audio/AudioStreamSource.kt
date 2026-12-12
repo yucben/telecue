@@ -118,20 +118,27 @@ class BuiltInMicAudioStreamSource(
 
         awaitClose {
             readerJob.cancel()
-            stop()
+            releaseRecord(record)
         }
     }
 
     override fun stop() {
         val record = activeRecord
-        activeRecord = null
         if (record != null) {
-            runCatching {
-                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    record.stop()
-                }
-                record.release()
+            releaseRecord(record)
+        }
+    }
+
+    @Synchronized
+    private fun releaseRecord(record: AudioRecord) {
+        if (activeRecord === record) {
+            activeRecord = null
+        }
+        runCatching {
+            if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop()
             }
+            record.release()
         }
     }
 }

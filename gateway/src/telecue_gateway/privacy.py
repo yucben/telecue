@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -27,52 +28,104 @@ FORBIDDEN_LOG_KEYS = frozenset(
     }
 )
 
-ALLOWED_LOG_KEYS = frozenset(
+ALLOWED_EVENTS = frozenset(
     {
-        "event",
-        "ts_ms",
-        "trace_id",
-        "session_id",
-        "cue_id",
-        "stage",
-        "byte_len",
-        "elapsed_ms",
-        "context_version",
-        "status",
-        "reason",
-        "error_code",
-        "provider",
-        "utterance_count",
-        "cue_count",
-        "channel",
+        "ws_session_connected",
+        "ws_session_closed",
+        "audio_chunk_received",
+        "asr_open_failed",
+        "asr_send_failed",
+        "asr_stream_failed",
+        "asr_stream_ended_unexpectedly",
+        "asr_final",
+        "llm_first_token",
+        "cue_complete",
+        "cue_cancelled",
+        "cue_gated_out",
+        "cue_empty_rejected",
+        "cue_deadline_exceeded",
+        "cue_provider_error",
+        "seller_review_generated",
+        "seller_review_exported",
     }
 )
 
-# Strict ASCII token identifier pattern preventing arbitrary transcript prose from entering logs.
-SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+ALLOWED_STAGES = frozenset(
+    {"audio_received", "asr_final", "llm_first_token", "llm_complete", "cue_aborted"}
+)
+
+ALLOWED_REASONS = frozenset(
+    {
+        "context_version_superseded",
+        "superseded_by_new_request",
+        "deadline_exceeded",
+        "gated_out",
+        "empty_cue",
+        "provider_error",
+        "slow_health_probe_failed",
+    }
+)
+
+ALLOWED_CHANNELS = frozenset({"slow_llm", "deterministic_fallback", "fast_cue"})
+ALLOWED_ERROR_CODES = frozenset(
+    {
+        "ProviderConfigError",
+        "ProviderRequestError",
+        "TimeoutError",
+        "ValueError",
+        "RuntimeError",
+        "ConnectionError",
+        "OSError",
+        "WebSocketException",
+        "unknown_error",
+    }
+)
+
+OPAQUE_ID_KEYS = frozenset({"trace_id", "session_id", "cue_id"})
+NUMERIC_KEYS = frozenset({"ts_ms", "byte_len", "elapsed_ms", "context_version", "utterance_count", "cue_count"})
+
+# Only strictly generated hex-suffix IDs pass verbatim; all other external IDs are hashed opaquely.
+GENERATED_HEX_ID_RE = re.compile(r"^(tr|sess|cue|utt)_[0-9a-f]{8,16}$")
+
+
+def opaque_identifier(raw: str) -> str:
+    stripped = raw.strip()
+    if GENERATED_HEX_ID_RE.match(stripped):
+        return stripped
+    digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:12]
+    return f"opaque_{digest}"
 
 
 def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    """Allow only strict ASCII identifier tokens and numeric telemetry; drop prose, audio, and nested objects."""
+    """Enforce strict allowlists on enumerated fields and hash non-hex external IDs opaquely."""
     clean: dict[str, Any] = {}
     for key, value in fields.items():
         lowered = key.lower()
-        if lowered in FORBIDDEN_LOG_KEYS or lowered not in ALLOWED_LOG_KEYS:
+        if lowered in FORBIDDEN_LOG_KEYS:
             continue
-        if value is None or isinstance(value, (bool, int, float)):
-            clean[key] = value
-        elif isinstance(value, str):
-            stripped = value.strip()
-            if SAFE_IDENTIFIER_RE.match(stripped):
-                clean[key] = stripped
-            else:
-                clean[key] = "redacted_invalid_id"
-        # Drop bytes, dicts, lists, and arbitrary objects.
+        if lowered in NUMERIC_KEYS:
+            if value is None or isinstance(value, (int, float)) and not isinstance(value, bool):
+                clean[lowered] = value
+            continue
+        if not isinstance(value, str):
+            continue
+        if lowered == "event":
+            clean["event"] = value if value in ALLOWED_EVENTS else "unknown_event"
+        elif lowered == "stage":
+            clean["stage"] = value if value in ALLOWED_STAGES else "unknown_stage"
+        elif lowered == "reason":
+            clean["reason"] = value if value in ALLOWED_REASONS else "other_reason"
+        elif lowered == "channel":
+            clean["channel"] = value if value in ALLOWED_CHANNELS else "other_channel"
+        elif lowered == "error_code":
+            clean["error_code"] = value if value in ALLOWED_ERROR_CODES else "unknown_error"
+        elif lowered in OPAQUE_ID_KEYS:
+            clean[lowered] = opaque_identifier(value)
     return clean
 
 
 class PrivacySafeLogger:
-    """Structured logger that guarantees raw audio and transcripts never hit logs."""
+    """Structured logger that guarantees raw audio, transcripts, and arbitrary ASCII IDs never hit logs."""
 
     def __init__(self, logger: logging.Logger | None = None) -> None:
         self._logger = logger or logging.getLogger("telecue.gateway")

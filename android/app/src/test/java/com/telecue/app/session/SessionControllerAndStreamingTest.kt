@@ -170,13 +170,13 @@ class SessionControllerAndStreamingTest {
         assertEquals(1, gateway.sentAudioChunks.size)
 
         // Gateway emits ASR final + telemetry + manual rescue cue
-        gateway.emitEvent(GatewayEvent.TelemetryReceived("tr_1", "asr_final", tsMs = 10_150L, elapsedMs = 110.0))
+        gateway.emitEvent(GatewayEvent.TelemetryReceived("utt_1", "asr_final", tsMs = 10_150L, elapsedMs = 110.0))
         gateway.emitEvent(
             GatewayEvent.UtteranceReceived(
                 utteranceId = "utt_1",
                 text = "客户问私有化报价",
-                startMs = 10_000L,
-                endMs = 10_064L,
+                startMs = 0L,
+                endMs = 64L,
                 isFinal = true,
             ),
         )
@@ -203,12 +203,15 @@ class SessionControllerAndStreamingTest {
             ),
         )
         advanceUntilIdle()
+        now = 10_540L
+        controller.markCueRendered("cue_live_1")
+        advanceUntilIdle()
 
         assertTrue(controller.uiState.value.cueSlot is CueSlotState.Showing)
         val persistedCue = db.cueDao().listForSession("sess_live_1").single()
         assertEquals(10_150L, persistedCue.asrFinalMs)
         assertEquals(10_420L, persistedCue.llmFirstTokenMs)
-        assertEquals(10_500L, persistedCue.uiRenderedMs)
+        assertEquals(10_540L, persistedCue.uiRenderedMs)
 
         // Topic shift increments context_version, clears stale Cue locally, and notifies Gateway
         controller.advanceTopicContext()

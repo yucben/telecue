@@ -24,50 +24,74 @@ class ProviderRequestError(RuntimeError):
 
 
 def extract_partial_cue_lines(raw_json_prefix: str) -> str:
-    """Incrementally extract displayable cue string values from `"lines": [...]` without leaking raw JSON."""
+    """Incrementally extract ONLY valid JSON string elements from `"lines": [...]` with full escape decoding."""
     marker = '"lines"'
     idx = raw_json_prefix.find(marker)
     if idx < 0:
         return ""
-    bracket = raw_json_prefix.find("[", idx + len(marker))
+    colon = raw_json_prefix.find(":", idx + len(marker))
+    if colon < 0:
+        return ""
+    bracket = raw_json_prefix.find("[", colon + 1)
     if bracket < 0:
         return ""
+
     out: list[str] = []
     i = bracket + 1
     n = len(raw_json_prefix)
-    in_str = False
-    escaped = False
-    current: list[str] = []
     while i < n:
-        ch = raw_json_prefix[i]
-        if not in_str:
-            if ch == '"':
-                in_str = True
-                current = []
-            elif ch == "]":
-                break
-        else:
-            if escaped:
-                if ch == "n":
-                    current.append("\n")
-                else:
-                    current.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                out.append("".join(current))
-                in_str = False
-            else:
-                current.append(ch)
+        while i < n and raw_json_prefix[i] in " \t\r\n,":
+            i += 1
+        if i >= n or raw_json_prefix[i] == "]":
+            break
+        if raw_json_prefix[i] != '"':
+            # Non-string array element (null, object, number, nested array) — abort streaming preview safely.
+            return ""
+        # Scan JSON string token with proper escape handling including \uXXXX.
+        start = i
         i += 1
-    if in_str and current:
-        out.append("".join(current))
-    return "\n".join(line for line in out if line.strip())
+        escaped = False
+        closed = False
+        while i < n:
+            ch = raw_json_prefix[i]
+            if escaped:
+                if ch == "u":
+                    if i + 4 >= n:
+                        # Incomplete \uXXXX sequence at prefix tail; stop before it.
+                        break
+                    i += 5
+                    escaped = False
+                    continue
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\":
+                escaped = True
+                i += 1
+                continue
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            i += 1
+
+        token_slice = raw_json_prefix[start:i] if closed else (raw_json_prefix[start:i] + '"')
+        # Drop any dangling backslash at incomplete prefix tail before json.loads.
+        if not closed and token_slice.endswith('\\"') and not token_slice.endswith('\\\\"'):
+            token_slice = token_slice[:-2] + '"'
+        try:
+            decoded = json.loads(token_slice)
+        except json.JSONDecodeError:
+            break
+        if isinstance(decoded, str) and decoded.strip():
+            out.append(decoded)
+        if not closed:
+            break
+    return "\n".join(out)
 
 
 def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
-    """Parse structured JSON returned by a merged gate-and-cue LLM call."""
+    """Parse and strictly schema-validate structured JSON returned by a merged gate-and-cue LLM call."""
     stripped = raw_text.strip()
     if stripped.startswith("```"):
         lines = [line for line in stripped.splitlines() if not line.strip().startswith("```")]
@@ -98,12 +122,22 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
         priority = 75
 
     raw_lines = payload.get("lines")
-    if isinstance(raw_lines, list):
-        text = "\n".join(str(item).strip() for item in raw_lines if str(item).strip())
+    if raw_lines is None:
+        raw_cue = payload.get("cue")
+        if raw_cue is None:
+            text = ""
+        elif isinstance(raw_cue, str):
+            text = raw_cue.strip()
+        else:
+            raise ProviderRequestError("LLM cue field must be a string")
+    elif isinstance(raw_lines, list):
+        if any(not isinstance(item, str) for item in raw_lines):
+            raise ProviderRequestError("LLM lines array must contain only strings")
+        text = "\n".join(item.strip() for item in raw_lines if item.strip())
     elif isinstance(raw_lines, str):
         text = raw_lines.strip()
     else:
-        text = str(payload.get("cue") or "").strip()
+        raise ProviderRequestError("LLM lines field must be a list of strings")
 
     return LlmCueChunk(
         delta=text,

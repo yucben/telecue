@@ -197,18 +197,20 @@ async def test_slow_circuit_breaker_opens_on_synthesis_failures_despite_healthy_
         assert breaker.is_open is True
 
 
-def test_privacy_sanitizer_redacts_prose_in_identifier_fields_and_rejects_query_token() -> None:
+def test_privacy_sanitizer_hashes_arbitrary_ascii_ids_and_rejects_query_token() -> None:
     sanitized = sanitize_log_fields(
         {
             "event": "cue_complete",
-            "trace_id": "客户说周五打五折",
-            "session_id": "sess_valid-1",
+            "trace_id": "Call.Maria.at.5550123",
+            "session_id": "sess_0123abcd",
             "reason": "raw prose with spaces",
         }
     )
-    assert sanitized["session_id"] == "sess_valid-1"
-    assert sanitized["trace_id"] == "redacted_invalid_id"
-    assert sanitized["reason"] == "redacted_invalid_id"
+    assert sanitized["session_id"] == "sess_0123abcd"
+    assert "Maria" not in sanitized["trace_id"]
+    assert "5550123" not in sanitized["trace_id"]
+    assert sanitized["trace_id"].startswith("opaque_")
+    assert sanitized["reason"] == "other_reason"
 
     app = create_app(
         asr_provider=MockAsrProvider(),
@@ -222,6 +224,114 @@ def test_privacy_sanitizer_redacts_prose_in_identifier_fields_and_rejects_query_
     with client.websocket_connect("/ws/sessions/s1", headers={"Authorization": "Bearer tok-xyz"}) as ws:
         ws.send_json({"type": "session_start", "context_version": 1})
         assert ws.receive_json()["type"] == "session_ack"
+
+
+def test_unicode_escapes_and_non_string_lines_validation() -> None:
+    from telecue_gateway.providers import extract_partial_cue_lines, parse_merged_cue_json
+
+    escaped_prefix = '{"should_cue": true, "lines": ["\\u8bf7\\u786e\\u8ba4\\u62a5\\u4ef7"]}'
+    assert extract_partial_cue_lines(escaped_prefix) == "请确认报价"
+    assert extract_partial_cue_lines('{"lines": [null]}') == ""
+    assert extract_partial_cue_lines('{"lines": [{"text": "hello"}]}') == ""
+
+    with pytest.raises(ProviderRequestError):
+        parse_merged_cue_json('{"should_cue": true, "lines": [null]}')
+    with pytest.raises(ProviderRequestError):
+        parse_merged_cue_json('{"should_cue": true, "lines": [{"text": "hello"}]}')
+
+
+def test_distinct_promises_sharing_same_quote_keep_distinct_stable_ids() -> None:
+    utt = Utterance(
+        utterance_id="utt_multi",
+        session_id="s",
+        text="周五前我发你报价并安排产品演示",
+        speaker="owner",
+        start_ms=0,
+        end_ms=2500,
+    )
+    raw = json.dumps(
+        {
+            "commitment_candidates": [
+                {
+                    "commitment_id": "cm_1",
+                    "summary": "周五前发报价",
+                    "source_utterance_id": "utt_multi",
+                    "source_quote": utt.text,
+                    "confidence": 0.85,
+                },
+                {
+                    "commitment_id": "cm_2",
+                    "summary": "安排产品演示",
+                    "source_utterance_id": "utt_multi",
+                    "source_quote": utt.text,
+                    "confidence": 0.85,
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+    parsed = parse_review_json(raw, session_id="s", utterances=[utt])
+    assert len(parsed.commitment_candidates) == 2
+    assert parsed.commitment_candidates[0].commitment_id != parsed.commitment_candidates[1].commitment_id
+
+
+def test_asr_send_failure_and_premature_iterator_end_close_with_1011() -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    class SendFailAsrStream:
+        async def send_audio(self, pcm_bytes: bytes) -> None:
+            raise RuntimeError("broken pipe")
+
+        async def finish(self) -> None:
+            return None
+
+        async def events(self) -> AsyncIterator[Any]:
+            await asyncio.sleep(5.0)
+            if False:
+                yield None
+
+        async def close(self) -> None:
+            return None
+
+    class PrematureEndAsrStream:
+        async def send_audio(self, pcm_bytes: bytes) -> None:
+            return None
+
+        async def finish(self) -> None:
+            return None
+
+        async def events(self) -> AsyncIterator[Any]:
+            if False:
+                yield None
+
+        async def close(self) -> None:
+            return None
+
+    class SingleStreamProvider:
+        def __init__(self, stream: Any) -> None:
+            self._stream = stream
+
+        async def open_stream(self, session_id: str, sample_rate_hz: int = 16000) -> Any:
+            return self._stream
+
+    client1 = TestClient(create_app(asr_provider=SingleStreamProvider(SendFailAsrStream()), llm_provider=MockLlmProvider()))
+    with client1.websocket_connect("/ws/sessions/sess_00001111") as ws:
+        ws.send_bytes(b"\x00\x01" * 160)
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["code"] == "asr_send_failed"
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 1011
+
+    client2 = TestClient(create_app(asr_provider=SingleStreamProvider(PrematureEndAsrStream()), llm_provider=MockLlmProvider()))
+    with client2.websocket_connect("/ws/sessions/sess_00002222") as ws:
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["code"] == "asr_stream_ended_unexpectedly"
+        with pytest.raises(WebSocketDisconnect) as exc_info2:
+            ws.receive_json()
+        assert exc_info2.value.code == 1011
 
 
 def test_empty_structured_cue_rejected_and_sse_never_streams_raw_json() -> None:
@@ -359,13 +469,13 @@ def test_live_replay_cli_rejects_magpie_even_when_settings_default_to_mock(tmp_p
 def test_privacy_logger_drops_nested_objects_and_auth_token_enforced() -> None:
     sanitized = sanitize_log_fields(
         {
-            "event": "test",
-            "session_id": "sess_1",
+            "event": "ws_session_connected",
+            "session_id": "sess_0123abcd",
             "reason": {"nested_secret": "绝密对话"},
             "provider": ["list_smuggle"],
         }
     )
-    assert sanitized == {"event": "test", "session_id": "sess_1"}
+    assert sanitized == {"event": "ws_session_connected", "session_id": "sess_0123abcd"}
 
     app = create_app(
         asr_provider=MockAsrProvider(),

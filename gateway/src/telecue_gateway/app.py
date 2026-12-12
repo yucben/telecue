@@ -141,15 +141,32 @@ def create_app(
         )
         seller_profile = SellerProfile()
         recent_utterances: list[Utterance] = []
-        last_audio_ts_ms: int | None = None
+        first_unfinalized_audio_ts_ms: int | None = None
         pending_tasks: set[asyncio.Task[None]] = set()
+        session_end_requested = False
 
         safe_logger.log("ws_session_connected", session_id=session_id)
 
         asr_failed = False
 
+        async def fail_asr_session(event_name: str, error_code: str, message: str) -> None:
+            nonlocal asr_failed
+            if asr_failed:
+                return
+            asr_failed = True
+            safe_logger.log(
+                event_name,
+                session_id=session_id,
+                error_code=error_code,
+            )
+            try:
+                await send_json({"type": "error", "code": event_name, "message": message})
+                await websocket.close(code=1011, reason=event_name)
+            except Exception:
+                pass
+
         async def pump_asr() -> None:
-            nonlocal last_audio_ts_ms, asr_failed
+            nonlocal first_unfinalized_audio_ts_ms
             try:
                 async for event in asr_stream.events():
                     now_ms = int(time.time() * 1000)
@@ -167,10 +184,11 @@ def create_app(
                         if len(recent_utterances) > 30:
                             del recent_utterances[:-30]
                         elapsed = (
-                            float(now_ms - last_audio_ts_ms)
-                            if last_audio_ts_ms is not None
+                            float(now_ms - first_unfinalized_audio_ts_ms)
+                            if first_unfinalized_audio_ts_ms is not None
                             else None
                         )
+                        first_unfinalized_audio_ts_ms = None
                         telemetry = LatencyTelemetry(
                             trace_id=event.utterance_id,
                             session_id=session_id,
@@ -186,26 +204,21 @@ def create_app(
                         )
                         await send_json({"type": "telemetry", **telemetry.model_dump()})
                     await send_json({"type": "utterance", "utterance": utt.model_dump()})
+                # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
+                if not session_end_requested:
+                    await fail_asr_session(
+                        "asr_stream_ended_unexpectedly",
+                        "RuntimeError",
+                        "ASR stream ended before session_end",
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                asr_failed = True
-                safe_logger.log(
+                await fail_asr_session(
                     "asr_stream_failed",
-                    session_id=session_id,
-                    error_code=type(exc).__name__,
+                    type(exc).__name__,
+                    "ASR stream terminated unexpectedly",
                 )
-                try:
-                    await send_json(
-                        {
-                            "type": "error",
-                            "code": "asr_stream_failed",
-                            "message": "ASR stream terminated unexpectedly",
-                        }
-                    )
-                    await websocket.close(code=1011, reason="asr_stream_failed")
-                except Exception:
-                    pass
 
         asr_task = asyncio.create_task(pump_asr())
 
@@ -217,7 +230,8 @@ def create_app(
 
                 if raw_message.get("bytes") is not None:
                     pcm_bytes: bytes = raw_message["bytes"]
-                    last_audio_ts_ms = int(time.time() * 1000)
+                    if first_unfinalized_audio_ts_ms is None:
+                        first_unfinalized_audio_ts_ms = int(time.time() * 1000)
                     safe_logger.log(
                         "audio_chunk_received",
                         session_id=session_id,
@@ -226,18 +240,12 @@ def create_app(
                     try:
                         await asr_stream.send_audio(pcm_bytes)
                     except Exception as exc:
-                        safe_logger.log(
+                        await fail_asr_session(
                             "asr_send_failed",
-                            session_id=session_id,
-                            error_code=type(exc).__name__,
+                            type(exc).__name__,
+                            "Failed to forward PCM frame to ASR",
                         )
-                        await send_json(
-                            {
-                                "type": "error",
-                                "code": "asr_send_failed",
-                                "message": "Failed to forward PCM frame to ASR",
-                            }
-                        )
+                        break
                     continue
 
                 text_payload = raw_message.get("text")
@@ -335,11 +343,13 @@ def create_app(
                     task.add_done_callback(pending_tasks.discard)
 
                 elif msg_type == "session_end":
+                    session_end_requested = True
                     await asr_stream.finish()
                     await asr_task
                     if pending_tasks:
                         await asyncio.gather(*list(pending_tasks), return_exceptions=True)
-                    await send_json({"type": "session_ended", "session_id": session_id})
+                    if not asr_failed:
+                        await send_json({"type": "session_ended", "session_id": session_id})
                     break
                 else:
                     await send_json(

@@ -52,6 +52,9 @@ interface CueDao {
 
     @Query("UPDATE cues SET dismissedReviewed = 1 WHERE cueId = :cueId")
     suspend fun markDismissedReviewed(cueId: String)
+
+    @Query("UPDATE cues SET uiRenderedMs = :renderedAtMs WHERE cueId = :cueId")
+    suspend fun markUiRendered(cueId: String, renderedAtMs: Long)
 }
 
 @Dao
