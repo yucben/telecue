@@ -66,14 +66,26 @@ enum class CommitmentStatus {
 }
 
 @Serializable
+data class CommercialFact(
+    val factId: String,
+    val kind: String = "capability",
+    val approvedValue: String,
+    val conditions: String = "",
+    val validUntilMs: Long? = null,
+    val approved: Boolean = true,
+)
+
+@Serializable
 data class SellerProfile(
     val ownerName: String = "Owner",
     val productSummary: String = "",
+    val profileRevision: Int = 1,
     val capabilities: List<String> = emptyList(),
     val pricingBoundaries: List<String> = emptyList(),
     val deliveryBoundaries: List<String> = emptyList(),
     val knownTopics: List<String> = emptyList(),
     val blindSpots: List<String> = emptyList(),
+    val commercialFacts: List<CommercialFact> = emptyList(),
 )
 
 @Serializable

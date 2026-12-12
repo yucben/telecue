@@ -125,6 +125,7 @@ interface GatewayClient {
 
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
     suspend fun updateContextVersion(contextVersion: Int)
+    suspend fun updateSellerProfile(profile: SellerProfile) {}
     suspend fun endSession()
     fun disconnect()
 }
@@ -403,6 +404,14 @@ class OkHttpGatewayClient(
         socket?.send(payload)
     }
 
+    override suspend fun updateSellerProfile(profile: SellerProfile) {
+        val payload = buildJsonObject {
+            put("type", "profile_update")
+            put("seller_profile", buildSellerProfileJsonObject(profile))
+        }.toString()
+        socket?.send(payload)
+    }
+
     override suspend fun endSession() {
         val payload = buildJsonObject { put("type", "session_end") }.toString()
         socket?.send(payload)
@@ -418,6 +427,35 @@ class OkHttpGatewayClient(
         oldChannel?.close()
     }
 
+    private fun buildSellerProfileJsonObject(profile: SellerProfile): JsonObject =
+        buildJsonObject {
+            put("owner_name", profile.ownerName)
+            put("product_summary", profile.productSummary)
+            put("profile_revision", profile.profileRevision)
+            put("capabilities", buildJsonArray { profile.capabilities.forEach { add(it) } })
+            put("pricing_boundaries", buildJsonArray { profile.pricingBoundaries.forEach { add(it) } })
+            put("delivery_boundaries", buildJsonArray { profile.deliveryBoundaries.forEach { add(it) } })
+            put("known_topics", buildJsonArray { profile.knownTopics.forEach { add(it) } })
+            put("blind_spots", buildJsonArray { profile.blindSpots.forEach { add(it) } })
+            put(
+                "commercial_facts",
+                buildJsonArray {
+                    profile.commercialFacts.forEach { fact ->
+                        add(
+                            buildJsonObject {
+                                put("fact_id", fact.factId)
+                                put("kind", fact.kind)
+                                put("approved_value", fact.approvedValue)
+                                put("conditions", fact.conditions)
+                                fact.validUntilMs?.let { put("valid_until_ms", it) }
+                                put("approved", fact.approved)
+                            },
+                        )
+                    }
+                },
+            )
+        }
+
     private fun buildSessionStartJson(
         profile: SellerProfile,
         contextVersion: Int,
@@ -430,19 +468,8 @@ class OkHttpGatewayClient(
             put("protocol_version", 2)
             put("stream_epoch", streamEpoch)
             put("context_version", contextVersion)
-            put("profile_revision", profileRevision)
-            put(
-                "seller_profile",
-                buildJsonObject {
-                    put("owner_name", profile.ownerName)
-                    put("product_summary", profile.productSummary)
-                    put("capabilities", buildJsonArray { profile.capabilities.forEach { add(it) } })
-                    put("pricing_boundaries", buildJsonArray { profile.pricingBoundaries.forEach { add(it) } })
-                    put("delivery_boundaries", buildJsonArray { profile.deliveryBoundaries.forEach { add(it) } })
-                    put("known_topics", buildJsonArray { profile.knownTopics.forEach { add(it) } })
-                    put("blind_spots", buildJsonArray { profile.blindSpots.forEach { add(it) } })
-                },
-            )
+            put("profile_revision", maxOf(profileRevision, profile.profileRevision))
+            put("seller_profile", buildSellerProfileJsonObject(profile))
             if (recentUtterances.isNotEmpty()) {
                 put(
                     "recent_utterances",

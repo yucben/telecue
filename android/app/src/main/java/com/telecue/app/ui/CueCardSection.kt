@@ -51,6 +51,7 @@ fun GlanceableCueSection(
     onToggleBookmark: () -> Unit,
     onFeedback: (CueFeedback) -> Unit,
     onCueDisplayed: (String) -> Unit = {},
+    onAdvanceTopic: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -118,21 +119,36 @@ fun GlanceableCueSection(
             }
         }
 
-        Button(
-            onClick = onManualRescue,
-            enabled = canTriggerRescue,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "帮我想 · 立即提词",
-                color = AmoledBlack,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Button(
+                onClick = onManualRescue,
+                enabled = canTriggerRescue,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(58.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan),
+            ) {
+                Text(
+                    text = "帮我想 · 立即提词",
+                    color = AmoledBlack,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            if (onAdvanceTopic != null) {
+                OutlinedButton(
+                    onClick = onAdvanceTopic,
+                    enabled = canTriggerRescue,
+                    modifier = Modifier.height(58.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(text = "换话题", fontSize = 14.sp)
+                }
+            }
         }
     }
 }
@@ -188,20 +204,20 @@ private fun ActiveCueCard(
         Text(
             text = cue.line1,
             color = TextPrimary,
-            fontSize = 20.sp,
+            fontSize = 19.sp,
             fontWeight = FontWeight.Bold,
-            lineHeight = 28.sp,
-            maxLines = 2,
+            lineHeight = 26.sp,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
         if (cue.line2.isNotBlank()) {
             Text(
                 text = cue.line2,
                 color = AccentCyan,
-                fontSize = 17.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Medium,
-                lineHeight = 24.sp,
-                maxLines = 2,
+                lineHeight = 22.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }

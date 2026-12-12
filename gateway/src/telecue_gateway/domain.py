@@ -16,14 +16,28 @@ LatencyStageName = Literal[
 ]
 
 
+CommercialFactKind = Literal["pricing", "delivery", "capability", "sla"]
+
+
+class CommercialFact(BaseModel):
+    fact_id: str
+    kind: CommercialFactKind = "capability"
+    approved_value: str
+    conditions: str = ""
+    valid_until_ms: int | None = None
+    approved: bool = True
+
+
 class SellerProfile(BaseModel):
     owner_name: str = "Owner"
     product_summary: str = ""
+    profile_revision: int = Field(default=1, ge=1)
     capabilities: list[str] = Field(default_factory=list)
     pricing_boundaries: list[str] = Field(default_factory=list)
     delivery_boundaries: list[str] = Field(default_factory=list)
     known_topics: list[str] = Field(default_factory=list)
     blind_spots: list[str] = Field(default_factory=list)
+    commercial_facts: list[CommercialFact] = Field(default_factory=list)
 
 
 class Utterance(BaseModel):
@@ -49,6 +63,8 @@ class CueEnvelope(BaseModel):
     expires_at_ms: int = Field(ge=0)
     lines: list[str] = Field(min_length=1, max_length=2)
     source: CueSource = "manual"
+    profile_revision: int = Field(default=1, ge=1)
+    policy_downgraded: bool = False
 
 
 class LatencyTelemetry(BaseModel):

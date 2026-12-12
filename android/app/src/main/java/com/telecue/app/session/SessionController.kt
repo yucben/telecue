@@ -281,6 +281,18 @@ class SessionController(
         }
     }
 
+    /**
+     * Mid-session SellerProfile revision update (U4): updates active profile snapshot, invalidates
+     * stale cues locally, and notifies Gateway so in-flight old-revision calls cancel immediately.
+     */
+    suspend fun onSellerProfileUpdated(updatedProfile: SellerProfile) {
+        activeSellerProfile = updatedProfile
+        if (_uiState.value.session.status == SessionStatus.ACTIVE) {
+            gatewayClient.updateSellerProfile(updatedProfile)
+            advanceTopicContext()
+        }
+    }
+
     suspend fun pauseManual() {
         val updated = SessionLifecycleReducer.pauseManual(_uiState.value.session)
         interruptionSnapshot = interruptionSnapshot.copy(sessionState = updated)
@@ -509,6 +521,7 @@ class SessionController(
             contextVersion = contextVersion,
             streamEpoch = streamEpoch,
             recentUtterances = recentFinals,
+            profileRevision = activeSellerProfile.profileRevision,
         )
         activeConnectionGeneration = handle.generation
         eventsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {

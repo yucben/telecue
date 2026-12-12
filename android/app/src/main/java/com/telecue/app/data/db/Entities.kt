@@ -69,11 +69,13 @@ data class SellerProfileEntity(
     @PrimaryKey val profileId: String = "default",
     val ownerName: String,
     val productSummary: String,
+    val profileRevision: Int = 1,
     val capabilitiesJson: String,
     val pricingBoundariesJson: String,
     val deliveryBoundariesJson: String,
     val knownTopicsJson: String,
     val blindSpotsJson: String,
+    val commercialFactsJson: String = "[]",
     val voiceprintEmbeddingJson: String? = null,
     val updatedAtMs: Long,
 )

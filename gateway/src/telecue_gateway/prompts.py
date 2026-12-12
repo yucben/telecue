@@ -69,8 +69,8 @@ def build_fast_cue_messages(request: CueGenerationRequest) -> list[dict[str, str
 
 
 def clamp_cue_lines(raw_text: str) -> list[str]:
-    """Normalize streamed cue text into 1-2 short glanceable lines."""
+    """Normalize streamed cue text into 1-2 glanceable single-line items (<=48 chars each, U4)."""
     cleaned = [line.strip(" -*\t") for line in raw_text.splitlines() if line.strip()]
     if not cleaned:
         return ["先确认对方核心约束，再约定会后核实细节。"]
-    return [line[:120] for line in cleaned[:2]]
+    return [line[:48] for line in cleaned[:2]]

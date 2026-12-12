@@ -401,6 +401,32 @@ def create_app(
                         send_json=send_json,
                     )
 
+                elif msg_type == "profile_update":
+                    try:
+                        updated_profile = SellerProfile.model_validate(msg["seller_profile"])
+                    except (KeyError, ValidationError, ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_profile_update",
+                                "message": "Valid seller_profile object required",
+                            }
+                        )
+                        continue
+                    seller_profile = updated_profile
+                    await coordinator.update_profile_revision(
+                        updated_profile.profile_revision,
+                        session_id=session_id,
+                        send_json=send_json,
+                    )
+                    await send_json(
+                        {
+                            "type": "profile_ack",
+                            "session_id": session_id,
+                            "profile_revision": seller_profile.profile_revision,
+                        }
+                    )
+
                 elif msg_type in ("manual_cue", "auto_cue"):
                     try:
                         ctx_ver = int(msg.get("context_version", coordinator.current_context_version))

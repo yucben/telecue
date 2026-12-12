@@ -269,6 +269,11 @@ fun TelecueShellScreen(
                                 container.sessionController.markCueRendered(cueId)
                             }
                         },
+                        onAdvanceTopic = {
+                            container.appScope.launch {
+                                container.sessionController.advanceTopicContext()
+                            }
+                        },
                     )
                     Text(
                         text = "商业事实护栏：${sellerProfile.pricingBoundaries.firstOrNull() ?: "未配置"}",
@@ -349,8 +354,9 @@ fun TelecueShellScreen(
                         enrollmentState = enrollment,
                         onSaveProfile = { updated ->
                             uiScope.launch {
-                                container.profileRepository.save(updated)
-                                sellerProfile = updated
+                                val versioned = container.profileRepository.save(updated)
+                                sellerProfile = versioned
+                                container.sessionController.onSellerProfileUpdated(versioned)
                                 activeTab = TelecueTab.LIVE
                             }
                         },
