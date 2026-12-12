@@ -198,6 +198,8 @@ async def test_slow_circuit_breaker_opens_on_synthesis_failures_despite_healthy_
 
 
 def test_privacy_sanitizer_hashes_arbitrary_ascii_ids_and_rejects_query_token() -> None:
+    from telecue_gateway.privacy import redact_transport_message
+
     sanitized = sanitize_log_fields(
         {
             "event": "cue_complete",
@@ -206,11 +208,14 @@ def test_privacy_sanitizer_hashes_arbitrary_ascii_ids_and_rejects_query_token() 
             "reason": "raw prose with spaces",
         }
     )
-    assert sanitized["session_id"] == "sess_0123abcd"
+    assert sanitized["session_id"].startswith("opaque_")
     assert "Maria" not in sanitized["trace_id"]
     assert "5550123" not in sanitized["trace_id"]
     assert sanitized["trace_id"].startswith("opaque_")
     assert sanitized["reason"] == "other_reason"
+    assert redact_transport_message('WebSocket /ws/sessions/Call.Maria.at.5550123 [accepted]') == (
+        "WebSocket /ws/sessions/<redacted> [accepted]"
+    )
 
     app = create_app(
         asr_provider=MockAsrProvider(),
@@ -233,18 +238,24 @@ def test_unicode_escapes_and_non_string_lines_validation() -> None:
     assert extract_partial_cue_lines(escaped_prefix) == "请确认报价"
     assert extract_partial_cue_lines('{"lines": [null]}') == ""
     assert extract_partial_cue_lines('{"lines": [{"text": "hello"}]}') == ""
+    assert extract_partial_cue_lines('{"lines": null, "notes": ["unrelated"]}') == ""
+    # Split high surrogate at prefix tail MUST NOT emit an unpaired surrogate character!
+    split_surrogate = extract_partial_cue_lines('{"lines": ["ok \\ud83d')
+    assert not any(0xD800 <= ord(c) <= 0xDFFF for c in split_surrogate)
 
     with pytest.raises(ProviderRequestError):
         parse_merged_cue_json('{"should_cue": true, "lines": [null]}')
     with pytest.raises(ProviderRequestError):
         parse_merged_cue_json('{"should_cue": true, "lines": [{"text": "hello"}]}')
+    with pytest.raises(ProviderRequestError):
+        parse_merged_cue_json('{"should_cue": true, "lines": "plain"}')
 
 
-def test_distinct_promises_sharing_same_quote_keep_distinct_stable_ids() -> None:
+def test_distinct_promises_sharing_same_quote_and_case_sensitive_units_keep_distinct_ids() -> None:
     utt = Utterance(
         utterance_id="utt_multi",
         session_id="s",
-        text="周五前我发你报价并安排产品演示",
+        text="Provide 100 Mb/s or 100 MB/s and demo",
         speaker="owner",
         start_ms=0,
         end_ms=2500,
@@ -254,14 +265,14 @@ def test_distinct_promises_sharing_same_quote_keep_distinct_stable_ids() -> None
             "commitment_candidates": [
                 {
                     "commitment_id": "cm_1",
-                    "summary": "周五前发报价",
+                    "summary": "Provide 100 Mb/s",
                     "source_utterance_id": "utt_multi",
                     "source_quote": utt.text,
                     "confidence": 0.85,
                 },
                 {
                     "commitment_id": "cm_2",
-                    "summary": "安排产品演示",
+                    "summary": "Provide 100 MB/s",
                     "source_utterance_id": "utt_multi",
                     "source_quote": utt.text,
                     "confidence": 0.85,
@@ -475,7 +486,9 @@ def test_privacy_logger_drops_nested_objects_and_auth_token_enforced() -> None:
             "provider": ["list_smuggle"],
         }
     )
-    assert sanitized == {"event": "ws_session_connected", "session_id": "sess_0123abcd"}
+    assert sanitized["event"] == "ws_session_connected"
+    assert sanitized["session_id"].startswith("opaque_")
+    assert set(sanitized.keys()) == {"event", "session_id"}
 
     app = create_app(
         asr_provider=MockAsrProvider(),

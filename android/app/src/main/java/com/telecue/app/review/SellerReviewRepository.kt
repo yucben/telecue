@@ -36,8 +36,9 @@ private fun stableCommitmentId(
     sourceQuote: String,
     summary: String = "",
 ): String {
-    val normQuote = sourceQuote.trim().replace(Regex("\\s+"), " ").lowercase()
-    val normSummary = summary.trim().replace(Regex("\\s+"), " ").lowercase()
+    // Preserve case-sensitive commercial units (e.g., 100 Mb/s vs 100 MB/s) in commitment identity (P1-5).
+    val normQuote = sourceQuote.trim().replace(Regex("\\s+"), " ")
+    val normSummary = summary.trim().replace(Regex("\\s+"), " ")
     val norm = "${sourceUtteranceId.trim()}::$normQuote::$normSummary"
     val digest = MessageDigest.getInstance("SHA-256").digest(norm.toByteArray(Charsets.UTF_8))
     val hex = digest.take(6).joinToString("") { "%02x".format(it) }

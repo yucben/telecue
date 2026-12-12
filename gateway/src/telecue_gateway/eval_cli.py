@@ -64,7 +64,7 @@ def run_replay_eval(
     frame_ms: int = 100,
     pace_ms: int | None = None,
     default_feedback: str = "unrated",
-    cue_ratings: dict[int, str] | None = None,
+    cue_ratings: dict[str, str] | None = None,
     seller_profile: SellerProfile | None = None,
     settings: GatewaySettings | None = None,
 ) -> ReplayEvalSummary:
@@ -130,6 +130,7 @@ def run_replay_eval(
     cues_cancelled = 0
     feedback_counts = {"up": 0, "down": 0, "unrated": 0}
     ratings_map = cue_ratings or {}
+    trigger_index_by_trace: dict[str, int] = {}
     context_version = 1
 
     def consume_message(msg: dict[str, Any]) -> str | None:
@@ -154,15 +155,18 @@ def run_replay_eval(
             records.append({"event": "telemetry", **msg})
         elif msg_type == "cue_final":
             cues_received += 1
-            chosen = ratings_map.get(cues_received, default_feedback)
+            cue = msg["cue"]
+            trace_id = str(cue["trace_id"])
+            trigger_idx = trigger_index_by_trace.get(trace_id, cues_received)
+            # Bind ratings by stable trace_id or trigger index (never shifting when an earlier trigger is cancelled).
+            chosen = ratings_map.get(trace_id) or ratings_map.get(str(trigger_idx), default_feedback)
             fb = chosen if chosen in feedback_counts else "unrated"
             feedback_counts[fb] += 1
-            cue = msg["cue"]
             records.append(
                 {
                     "event": "cue_eval",
-                    "cue_index": cues_received,
-                    "trace_id": cue["trace_id"],
+                    "trigger_index": trigger_idx,
+                    "trace_id": trace_id,
                     "cue_id": cue["cue_id"],
                     "topic_key": cue["topic_key"],
                     "category": cue["category"],
@@ -215,10 +219,12 @@ def run_replay_eval(
             if idx % trigger_interval_frames == 0:
                 triggers_sent += 1
                 context_version += 1
+                tid = f"tr_{uuid.uuid4().hex[:10]}"
+                trigger_index_by_trace[tid] = triggers_sent
                 ws.send_json(
                     {
                         "type": "manual_cue",
-                        "trace_id": f"tr_{uuid.uuid4().hex[:10]}",
+                        "trace_id": tid,
                         "context_version": context_version,
                     }
                 )
@@ -226,10 +232,12 @@ def run_replay_eval(
                     time.sleep(inter_trigger_yield_sec)
 
         if triggers_sent == 0:
+            tid = f"tr_{uuid.uuid4().hex[:10]}"
+            trigger_index_by_trace[tid] = 1
             ws.send_json(
                 {
                     "type": "manual_cue",
-                    "trace_id": f"tr_{uuid.uuid4().hex[:10]}",
+                    "trace_id": tid,
                     "context_version": context_version,
                 }
             )
@@ -271,13 +279,13 @@ def run_replay_eval(
     return summary
 
 
-def load_ratings_file(path: Path | None) -> dict[int, str]:
+def load_ratings_file(path: Path | None) -> dict[str, str]:
     if path is None:
         return {}
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ValueError("Ratings file must be a JSON object mapping cue index (1-based) to 'up'|'down'|'unrated'")
-    return {int(k): str(v) for k, v in raw.items()}
+        raise ValueError("Ratings file must be a JSON object mapping trace_id or 1-based trigger index to 'up'|'down'|'unrated'")
+    return {str(k): str(v) for k, v in raw.items()}
 
 
 def main() -> None:

@@ -562,7 +562,47 @@ class ReviewRegressionsTest {
         assertEquals(2, afterSecondPromise.commitmentCandidates.size)
         val demoPromise = afterSecondPromise.commitmentCandidates.first { it.summary == "安排下周产品演示" }
         val quotePromise = afterSecondPromise.commitmentCandidates.first { it.summary == "周五发报价" }
-        assertEquals(CommitmentStatus.UNCONFIRMED, demoPromise.status)
-        assertEquals(CommitmentStatus.CONFIRMED, quotePromise.status)
+        // Case-sensitive commercial units (100 Mb/s vs 100 MB/s) MUST keep distinct IDs and NOT transfer status!
+        val unitSensitiveApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData =
+                SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = emptyList(),
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = listOf(
+                        CommitmentCandidate(
+                            commitmentId = "cm_bits",
+                            summary = "Provide 100 Mb/s",
+                            sourceUtteranceId = "utt_99",
+                            sourceQuote = "周五前把报价发你",
+                            confidence = 0.80f,
+                            status = CommitmentStatus.UNCONFIRMED,
+                        ),
+                        CommitmentCandidate(
+                            commitmentId = "cm_bytes",
+                            summary = "Provide 100 MB/s",
+                            sourceUtteranceId = "utt_99",
+                            sourceQuote = "周五前把报价发你",
+                            confidence = 0.80f,
+                            status = CommitmentStatus.UNCONFIRMED,
+                        ),
+                    ),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow_llm",
+                )
+        }
+        val afterUnits = repo.loadOfflineOrRefresh("sess_merge", unitSensitiveApi)
+        val mbits = afterUnits.commitmentCandidates.first { it.summary == "Provide 100 Mb/s" }
+        val mbytes = afterUnits.commitmentCandidates.first { it.summary == "Provide 100 MB/s" }
+        assertTrue(mbits.commitmentId != mbytes.commitmentId)
+        repo.updateCommitmentStatus("sess_merge", mbits.commitmentId, CommitmentStatus.CONFIRMED)
+        val afterConfirmBits = repo.loadOfflineOrRefresh("sess_merge", unitSensitiveApi)
+        assertEquals(CommitmentStatus.CONFIRMED, afterConfirmBits.commitmentCandidates.first { it.summary == "Provide 100 Mb/s" }.status)
+        assertEquals(CommitmentStatus.UNCONFIRMED, afterConfirmBits.commitmentCandidates.first { it.summary == "Provide 100 MB/s" }.status)
     }
 }

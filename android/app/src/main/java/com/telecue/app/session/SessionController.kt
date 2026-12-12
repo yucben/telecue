@@ -48,6 +48,12 @@ data class TelemetryScratch(
     var uiRenderedMs: Long? = null,
 )
 
+data class TransmittedInterval(
+    val streamStartMs: Long,
+    val streamEndMs: Long,
+    val captureEndMs: Long,
+)
+
 data class UtteranceTelemetry(
     val captureEndMs: Long?,
     val asrFinalMs: Long?,
@@ -93,8 +99,10 @@ class SessionController(
     private var activeSellerProfile: SellerProfile = SellerProfile()
     private val telemetryByTrace = mutableMapOf<String, TelemetryScratch>()
     private val utteranceTelemetryById = mutableMapOf<String, UtteranceTelemetry>()
-    private var pendingAsrFinalByUtterance = mutableMapOf<String, Long>()
+    private val pendingAsrFinalByUtterance = mutableMapOf<String, Long>()
+    private val transmittedIntervals = ArrayDeque<TransmittedInterval>()
     private var lastCaptureEndMs: Long? = null
+    private var sessionDroppedChunksStart: Int = 0
     private var needsReconnectOnResume: Boolean = false
     private var asrReady: Boolean = false
     private var sessionEndedSignal: CompletableDeferred<Unit>? = null
@@ -246,9 +254,13 @@ class SessionController(
     suspend fun endSession() {
         reconnectJob?.cancel()
         reconnectJob = null
+        val ownedAudioPump = audioJob != null
         audioJob?.cancel()
         audioJob = null
-        audioSource.stop()
+        // Only stop audioSource when SessionController owns an active capture (never stop enrollment recorder, P1-1).
+        if (ownedAudioPump) {
+            audioSource.stop()
+        }
 
         val sid = _uiState.value.session.sessionId
         var finalizationError: String? = null
@@ -262,9 +274,9 @@ class SessionController(
         }
         vadSegmenter.reset()
 
-        // Any unsent buffered audio remaining at session end is surfaced explicitly (P1-2).
-        if (pcmBuffer.isNotEmpty() && finalizationError == null) {
-            finalizationError = "incomplete_finalization: unsent buffered audio remained at session end"
+        // Any unsent buffered audio OR previously evicted ring-buffer audio is surfaced explicitly (P1-2).
+        if ((pcmBuffer.isNotEmpty() || pcmBuffer.droppedChunks > sessionDroppedChunksStart) && finalizationError == null) {
+            finalizationError = "incomplete_finalization: audio was dropped or unsent during session"
         }
 
         val doneSignal = CompletableDeferred<Unit>()
@@ -365,6 +377,7 @@ class SessionController(
     private fun resetTransientSessionState() {
         reconnectJob?.cancel()
         reconnectJob = null
+        val ownedAudioPump = audioJob != null
         audioJob?.cancel()
         audioJob = null
         eventsJob?.cancel()
@@ -375,15 +388,19 @@ class SessionController(
         connectionTransmittedStreamMs = 0L
         sessionTimelineBaseMs = 0L
         asrReady = false
-        audioSource.stop()
+        if (ownedAudioPump) {
+            audioSource.stop()
+        }
         gatewayClient.disconnect()
         vadSegmenter.reset()
         cueArbiter.resetForNewSession()
         pcmBuffer.clear()
+        sessionDroppedChunksStart = pcmBuffer.droppedChunks
         backoffPolicy.reset()
         telemetryByTrace.clear()
         utteranceTelemetryById.clear()
         pendingAsrFinalByUtterance.clear()
+        transmittedIntervals.clear()
         lastCaptureEndMs = null
         needsReconnectOnResume = false
         sessionEndedSignal = null
@@ -429,11 +446,24 @@ class SessionController(
         val streamEnd = streamStart + durationMs
         connectionTransmittedStreamMs = streamEnd
         lastCaptureEndMs = segment.endMs
+        transmittedIntervals.addLast(TransmittedInterval(streamStart, streamEnd, segment.endMs))
+        while (transmittedIntervals.size > 64) {
+            transmittedIntervals.removeFirst()
+        }
         onSpeechSegmentCaptured?.invoke(
             sessionId,
             segment.copy(streamStartMs = streamStart, streamEndMs = streamEnd),
         )
         return true
+    }
+
+    private fun lookupCaptureEndMs(streamStartMs: Long, streamEndMs: Long): Long? {
+        for (interval in transmittedIntervals) {
+            if (interval.streamEndMs >= streamStartMs && interval.streamStartMs <= streamEndMs) {
+                return interval.captureEndMs
+            }
+        }
+        return lastCaptureEndMs
     }
 
     private suspend fun flushBufferedAudio(scope: CoroutineScope, sessionId: String) {
@@ -467,11 +497,17 @@ class SessionController(
                 scheduleReconnect(scope, sessionId, current.contextVersion)
             }
         } else {
+            val retainedLossWarning =
+                if (pcmBuffer.droppedChunks > sessionDroppedChunksStart) {
+                    "incomplete_delivery: buffered audio evicted during weak network"
+                } else {
+                    null
+                }
             _uiState.value = _uiState.value.copy(
                 connected = true,
                 reconnecting = false,
                 bufferedAudioBytes = pcmBuffer.bufferedBytes,
-                lastError = null,
+                lastError = retainedLossWarning ?: _uiState.value.lastError,
             )
         }
     }
@@ -531,7 +567,7 @@ class SessionController(
                 if (event.isFinal) {
                     val asrFinalTs = pendingAsrFinalByUtterance.remove(event.utteranceId) ?: clockMs()
                     utteranceTelemetryById[event.utteranceId] = UtteranceTelemetry(
-                        captureEndMs = lastCaptureEndMs,
+                        captureEndMs = lookupCaptureEndMs(event.startMs, event.endMs),
                         asrFinalMs = asrFinalTs,
                     )
                     utteranceDao.upsert(persistedEntity)

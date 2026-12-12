@@ -32,22 +32,23 @@ def extract_partial_cue_lines(raw_json_prefix: str) -> str:
     colon = raw_json_prefix.find(":", idx + len(marker))
     if colon < 0:
         return ""
-    bracket = raw_json_prefix.find("[", colon + 1)
-    if bracket < 0:
+    pos = colon + 1
+    n = len(raw_json_prefix)
+    while pos < n and raw_json_prefix[pos] in " \t\r\n":
+        pos += 1
+    if pos >= n or raw_json_prefix[pos] != "[":
+        # Value of "lines" is not a JSON array (e.g., null or string) — never scan into other fields.
         return ""
 
     out: list[str] = []
-    i = bracket + 1
-    n = len(raw_json_prefix)
+    i = pos + 1
     while i < n:
         while i < n and raw_json_prefix[i] in " \t\r\n,":
             i += 1
         if i >= n or raw_json_prefix[i] == "]":
             break
         if raw_json_prefix[i] != '"':
-            # Non-string array element (null, object, number, nested array) — abort streaming preview safely.
             return ""
-        # Scan JSON string token with proper escape handling including \uXXXX.
         start = i
         i += 1
         escaped = False
@@ -57,8 +58,21 @@ def extract_partial_cue_lines(raw_json_prefix: str) -> str:
             if escaped:
                 if ch == "u":
                     if i + 4 >= n:
-                        # Incomplete \uXXXX sequence at prefix tail; stop before it.
                         break
+                    # Check if high surrogate (\uD800-\uDBFF) awaits a low surrogate pair (\uXXXX).
+                    hex_code = raw_json_prefix[i + 1 : i + 5]
+                    try:
+                        code_val = int(hex_code, 16)
+                    except ValueError:
+                        return ""
+                    if 0xD800 <= code_val <= 0xDBFF:
+                        if i + 10 >= n or raw_json_prefix[i + 5 : i + 7] != "\\u":
+                            # Incomplete surrogate pair at prefix tail; stop cleanly before emitting unpaired surrogate.
+                            i -= 1
+                            break
+                        i += 11
+                        escaped = False
+                        continue
                     i += 5
                     escaped = False
                     continue
@@ -76,7 +90,6 @@ def extract_partial_cue_lines(raw_json_prefix: str) -> str:
             i += 1
 
         token_slice = raw_json_prefix[start:i] if closed else (raw_json_prefix[start:i] + '"')
-        # Drop any dangling backslash at incomplete prefix tail before json.loads.
         if not closed and token_slice.endswith('\\"') and not token_slice.endswith('\\\\"'):
             token_slice = token_slice[:-2] + '"'
         try:
@@ -84,6 +97,9 @@ def extract_partial_cue_lines(raw_json_prefix: str) -> str:
         except json.JSONDecodeError:
             break
         if isinstance(decoded, str) and decoded.strip():
+            # Final safeguard against unpaired UTF-16 surrogates.
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in decoded):
+                break
             out.append(decoded)
         if not closed:
             break
@@ -134,10 +150,8 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
         if any(not isinstance(item, str) for item in raw_lines):
             raise ProviderRequestError("LLM lines array must contain only strings")
         text = "\n".join(item.strip() for item in raw_lines if item.strip())
-    elif isinstance(raw_lines, str):
-        text = raw_lines.strip()
     else:
-        raise ProviderRequestError("LLM lines field must be a list of strings")
+        raise ProviderRequestError("LLM lines field must be a JSON array of strings")
 
     return LlmCueChunk(
         delta=text,
@@ -376,6 +390,7 @@ class DashScopeParaformerAsrStream:
     async def events(self) -> AsyncIterator[AsrEvent]:
         if self._ws is None:
             return
+        saw_task_finished = False
         async for raw in self._ws:
             if not isinstance(raw, str):
                 continue
@@ -385,6 +400,7 @@ class DashScopeParaformerAsrStream:
                 continue
             event_name = (frame.get("header") or {}).get("event")
             if event_name == "task-finished":
+                saw_task_finished = True
                 break
             if event_name == "task-failed":
                 raise ProviderRequestError("DashScope ASR task failed")
@@ -402,6 +418,8 @@ class DashScopeParaformerAsrStream:
                 start_ms=int(sentence.get("begin_time") or 0),
                 end_ms=int(sentence.get("end_time") or 0),
             )
+        if not saw_task_finished:
+            raise ProviderRequestError("DashScope ASR closed without task-finished acknowledgment")
 
     async def close(self) -> None:
         self._task_started = False

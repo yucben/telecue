@@ -206,6 +206,10 @@ class SessionControllerAndStreamingTest {
         now = 10_540L
         controller.markCueRendered("cue_live_1")
         advanceUntilIdle()
+        // Returning to the Live tab later MUST NOT overwrite the original first-presentation timestamp!
+        now = 12_999L
+        controller.markCueRendered("cue_live_1")
+        advanceUntilIdle()
 
         assertTrue(controller.uiState.value.cueSlot is CueSlotState.Showing)
         val persistedCue = db.cueDao().listForSession("sess_live_1").single()

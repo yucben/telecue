@@ -26,6 +26,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
@@ -214,6 +215,7 @@ class OkHttpGatewayClient(
         val request = reqBuilder.build()
         val startPayload = buildSessionStartJson(sellerProfile, contextVersion)
 
+        val disconnectEmitted = AtomicBoolean(false)
         lateinit var createdSocket: WebSocket
         createdSocket = httpClient.newWebSocket(
             request,
@@ -230,16 +232,29 @@ class OkHttpGatewayClient(
                     parseGatewayMessage(text)?.let { channel.trySend(it) }
                 }
 
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    if (socket !== webSocket || activeGeneration != generation) return
+                    isConnected = false
+                    webSocket.close(code, reason)
+                    if (disconnectEmitted.compareAndSet(false, true)) {
+                        channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closing_$code" }))
+                    }
+                }
+
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (socket !== webSocket || activeGeneration != generation) return
                     isConnected = false
-                    channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
+                    if (disconnectEmitted.compareAndSet(false, true)) {
+                        channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
+                    }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (socket !== webSocket || activeGeneration != generation) return
                     isConnected = false
-                    channel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
+                    if (disconnectEmitted.compareAndSet(false, true)) {
+                        channel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
+                    }
                 }
             },
         )

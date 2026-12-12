@@ -84,16 +84,45 @@ ALLOWED_ERROR_CODES = frozenset(
 OPAQUE_ID_KEYS = frozenset({"trace_id", "session_id", "cue_id"})
 NUMERIC_KEYS = frozenset({"ts_ms", "byte_len", "elapsed_ms", "context_version", "utterance_count", "cue_count"})
 
-# Only strictly generated hex-suffix IDs pass verbatim; all other external IDs are hashed opaquely.
-GENERATED_HEX_ID_RE = re.compile(r"^(tr|sess|cue|utt)_[0-9a-f]{8,16}$")
+SESSION_PATH_RE = re.compile(r"(/(?:ws|api/v1)/sessions/)[^/\s\"'?]+")
 
 
 def opaque_identifier(raw: str) -> str:
-    stripped = raw.strip()
-    if GENERATED_HEX_ID_RE.match(stripped):
-        return stripped
-    digest = hashlib.sha256(stripped.encode("utf-8")).hexdigest()[:12]
+    """Always hash identifiers opaquely so crafted external values never expose private content."""
+    digest = hashlib.sha256(raw.strip().encode("utf-8")).hexdigest()[:12]
     return f"opaque_{digest}"
+
+
+def redact_transport_message(message: str) -> str:
+    """Redact raw session identifiers from Uvicorn transport log lines."""
+    return SESSION_PATH_RE.sub(r"\1<redacted>", message)
+
+
+class TransportLogRedactionFilter(logging.Filter):
+    """Logging filter preventing Uvicorn error/access logs from emitting raw session IDs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_transport_message(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_transport_message(a) if isinstance(a, str) else a
+                for a in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                k: redact_transport_message(v) if isinstance(v, str) else v
+                for k, v in record.args.items()
+            }
+        return True
+
+
+def install_transport_log_redaction() -> None:
+    """Attach path redaction filter to Uvicorn's transport loggers."""
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        target = logging.getLogger(logger_name)
+        if not any(isinstance(f, TransportLogRedactionFilter) for f in target.filters):
+            target.addFilter(TransportLogRedactionFilter())
 
 
 def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:

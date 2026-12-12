@@ -78,13 +78,20 @@ def verify_commitment_evidence(
     return norm_quote in norm_source
 
 
+def _normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _stable_commitment_id(
     source_utterance_id: str,
     source_quote: str,
     summary: str = "",
 ) -> str:
+    # Preserve case-sensitive commercial units (e.g., 100 Mb/s vs 100 MB/s) in commitment identity (P1-5).
     digest = hashlib.sha256(
-        f"{source_utterance_id}::{_normalize_quote(source_quote)}::{_normalize_quote(summary)}".encode("utf-8")
+        f"{source_utterance_id.strip()}::{_normalize_whitespace(source_quote)}::{_normalize_whitespace(summary)}".encode(
+            "utf-8"
+        )
     ).hexdigest()[:12]
     return f"cm_{digest}"
 

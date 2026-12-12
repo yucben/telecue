@@ -41,7 +41,7 @@ Start the gateway locally:
 
 ```bash
 cd gateway
-uv run uvicorn telecue_gateway.server:app --host 127.0.0.1 --port 8000
+uv run uvicorn telecue_gateway.server:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 ### 4. Run Slice 0 replay against local recordings (`素材/`)

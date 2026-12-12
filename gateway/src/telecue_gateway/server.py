@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from telecue_gateway.app import create_app
 from telecue_gateway.config import GatewaySettings, SlowChannelCircuitBreaker
 from telecue_gateway.fast_cue import FastCueConfig
+from telecue_gateway.privacy import install_transport_log_redaction
 from telecue_gateway.providers import (
     DashScopeParaformerAsrProvider,
     MockAsrProvider,
@@ -22,6 +23,7 @@ class _OpenAISlowSummaryAdapter:
 
 
 def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
+    install_transport_log_redaction()
     cfg = settings or GatewaySettings()
 
     if cfg.asr_provider == "dashscope":

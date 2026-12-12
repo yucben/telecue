@@ -103,7 +103,14 @@ class TelecueAppContainer(private val appContext: Context) {
         ownAudioSessionIdProvider = { audioSource.activeAudioSessionId },
         onSignal = { signal ->
             appScope.launch {
-                sessionController.onInterruptionSignal(signal)
+                micMutex.withLock {
+                    sessionController.onInterruptionSignal(signal)
+                    if (sessionController.uiState.value.session.status != SessionStatus.ACTIVE &&
+                        micOwner == MicOwner.SESSION
+                    ) {
+                        micOwner = MicOwner.NONE
+                    }
+                }
             }
         },
     )
