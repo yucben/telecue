@@ -1,0 +1,49 @@
+# Private local recording corpus & eval outputs (NEVER commit to public repo)
+素材/
+*:Zone.Identifier
+*.m4a
+*.mp3
+*.wav
+*.pcm
+*.aac
+*.ogg
+*.flac
+eval_runs/
+local_eval/
+decisions.tsv
+.audit/
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+local.properties
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Android / Gradle / JDK user-space cache
+.gradle/
+**/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+.idea/
+*.iml
+.cxx/
+captures/
+.navigation/
+.externalNativeBuild/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
