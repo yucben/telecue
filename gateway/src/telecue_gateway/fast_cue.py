@@ -66,6 +66,11 @@ class FastCueCoordinator:
     def current_profile_revision(self) -> int:
         return self._current_profile_revision
 
+    def initialize_profile_revision(self, revision: int) -> None:
+        """Initialize profile revision on session_start before any cue or research runs (P0-02/P1-08)."""
+        if revision > self._current_profile_revision:
+            self._current_profile_revision = revision
+
     async def update_profile_revision(
         self,
         new_revision: int,
@@ -101,6 +106,25 @@ class FastCueCoordinator:
         request: CueGenerationRequest,
         send_json: SendJsonFn,
     ) -> asyncio.Task[None]:
+        incoming_source = request.resolved_source()
+        # Strict source priority BEFORE mutating context/profile versions (P1-07):
+        # An automatic request MUST NEVER cancel or mutate state for an in-flight manual rescue.
+        if (
+            self._active_task is not None
+            and not self._active_task.done()
+            and self._active_source is not None
+            and _SOURCE_PRIORITY[incoming_source] < _SOURCE_PRIORITY[self._active_source]
+        ):
+            await send_json(
+                {
+                    "type": "cue_cancelled",
+                    "trace_id": request.trace_id,
+                    "reason": "preempted_by_higher_priority_request",
+                    "context_version": self._current_context_version,
+                }
+            )
+            return asyncio.create_task(asyncio.sleep(0))
+
         if request.seller_profile.profile_revision > self._current_profile_revision:
             self._current_profile_revision = request.seller_profile.profile_revision
         elif request.seller_profile.profile_revision < self._current_profile_revision:
@@ -127,25 +151,6 @@ class FastCueCoordinator:
             )
             return asyncio.create_task(asyncio.sleep(0))
 
-        incoming_source = request.resolved_source()
-        # Strict source priority (U5): Manual Rescue > Auto Live > Shadow.
-        # An automatic request MUST NEVER cancel an in-flight manual rescue request.
-        if (
-            self._active_task is not None
-            and not self._active_task.done()
-            and self._active_source is not None
-            and _SOURCE_PRIORITY[incoming_source] < _SOURCE_PRIORITY[self._active_source]
-        ):
-            await send_json(
-                {
-                    "type": "cue_cancelled",
-                    "trace_id": request.trace_id,
-                    "reason": "preempted_by_higher_priority_request",
-                    "context_version": self._current_context_version,
-                }
-            )
-            return asyncio.create_task(asyncio.sleep(0))
-
         await self._cancel_active(
             session_id=request.session_id,
             reason="superseded_by_new_request",
@@ -156,6 +161,17 @@ class FastCueCoordinator:
         task = asyncio.create_task(self._run_fast_cue(request, send_json))
         self._active_task = task
         return task
+
+    async def cancel_for_session_end(
+        self,
+        session_id: str,
+        send_json: SendJsonFn,
+    ) -> None:
+        await self._cancel_active(
+            session_id=session_id,
+            reason="session_ended",
+            send_json=send_json,
+        )
 
     async def shutdown(self) -> None:
         if self._active_task and not self._active_task.done():

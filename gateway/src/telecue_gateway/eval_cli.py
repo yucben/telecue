@@ -287,16 +287,26 @@ def run_replay_eval(
         # Decouple paced audio transmission from cue reception so slow cues never stall audio streaming (P1-4).
         receiver_done = threading.Event()
         receiver_error: list[BaseException] = []
+        last_trigger_settled = threading.Event()
+        last_trigger_trace_id: list[str] = []
 
         def receiver_loop() -> None:
             try:
                 while True:
-                    mtype = consume_message(ws.receive_json())
+                    msg = ws.receive_json()
+                    mtype = consume_message(msg)
+                    if last_trigger_trace_id:
+                        target_trace = last_trigger_trace_id[0]
+                        if mtype == "cue_final" and (msg.get("cue") or {}).get("trace_id") == target_trace:
+                            last_trigger_settled.set()
+                        elif mtype == "cue_cancelled" and msg.get("trace_id") == target_trace:
+                            last_trigger_settled.set()
                     if mtype == "session_ended":
                         break
             except BaseException as exc:
                 receiver_error.append(exc)
             finally:
+                last_trigger_settled.set()
                 receiver_done.set()
 
         recv_thread = threading.Thread(target=receiver_loop, daemon=True)
@@ -305,6 +315,7 @@ def run_replay_eval(
         triggers_sent = 0
         # Ensure at least minimal spacing between mock triggers when unpaced so they don't overwrite in 0.1ms.
         inter_trigger_yield_sec = 0.04 if (effective_pace_ms == 0 and mode == "mock") else 0.0
+        last_tid: str | None = None
         for idx, pcm_frame in enumerate(tx_frames, start=1):
             ws.send_bytes(pcm_frame)
             if effective_pace_ms > 0:
@@ -313,6 +324,7 @@ def run_replay_eval(
                 triggers_sent += 1
                 context_version += 1
                 tid = f"tr_{uuid.uuid4().hex[:10]}"
+                last_tid = tid
                 trigger_index_by_trace[tid] = triggers_sent
                 ws.send_json(
                     {
@@ -326,6 +338,7 @@ def run_replay_eval(
 
         if triggers_sent == 0:
             tid = f"tr_{uuid.uuid4().hex[:10]}"
+            last_tid = tid
             trigger_index_by_trace[tid] = 1
             ws.send_json(
                 {
@@ -336,6 +349,16 @@ def run_replay_eval(
             )
             if inter_trigger_yield_sec > 0:
                 time.sleep(inter_trigger_yield_sec)
+
+        # Wait for the final triggered cue to settle before sending session_end (P1-12).
+        if last_tid is not None:
+            last_trigger_trace_id.append(last_tid)
+            if any(
+                (r.get("event") in ("cue_eval", "cue_cancelled") and r.get("trace_id") == last_tid)
+                for r in records
+            ):
+                last_trigger_settled.set()
+            last_trigger_settled.wait(timeout=(cfg.fast_cue_deadline_ms / 1000.0) + 1.0)
 
         ws.send_json({"type": "session_end"})
         recv_thread.join(timeout=15.0)

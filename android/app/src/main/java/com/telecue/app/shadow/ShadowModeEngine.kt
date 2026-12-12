@@ -72,16 +72,22 @@ class ShadowModeCoordinator(
     private val voiceprintConfig: VoiceprintConfig = VoiceprintConfig(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val segmentsLock = Any()
     private val recentSegments = ArrayDeque<SpeechSegment>()
 
     fun resetForNewSession() {
-        recentSegments.clear()
+        synchronized(segmentsLock) {
+            recentSegments.clear()
+        }
     }
 
     fun recordSpeechSegment(segment: SpeechSegment) {
-        recentSegments.addLast(segment)
-        while (recentSegments.size > 40) {
-            recentSegments.removeFirst()
+        synchronized(segmentsLock) {
+            // Retain up to 200 incremental chunks (~12-20s of active speech) for live attribution (P0-11/P1-06).
+            recentSegments.addLast(segment)
+            while (recentSegments.size > 200) {
+                recentSegments.removeFirst()
+            }
         }
     }
 
@@ -165,9 +171,11 @@ class ShadowModeCoordinator(
     }
 
     internal fun extractExactUtterancePcm(asrStartMs: Long, asrEndMs: Long): ByteArray? {
-        if (asrEndMs <= asrStartMs || recentSegments.isEmpty()) return null
+        if (asrEndMs <= asrStartMs) return null
+        val snapshot = synchronized(segmentsLock) { recentSegments.toList() }
+        if (snapshot.isEmpty()) return null
         val stitched = ByteArrayOutputStream()
-        for (seg in recentSegments) {
+        for (seg in snapshot) {
             val useStream = seg.streamEndMs > seg.streamStartMs &&
                 min(seg.streamEndMs, asrEndMs) > max(seg.streamStartMs, asrStartMs)
             val segStart = if (useStream) seg.streamStartMs else seg.startMs
@@ -188,13 +196,17 @@ class ShadowModeCoordinator(
         if (stitched.size() > 0) {
             return stitched.toByteArray()
         }
-        return findBestOverlappingSegment(asrStartMs, asrEndMs)?.pcm16
+        return findBestOverlappingSegment(snapshot, asrStartMs, asrEndMs)?.pcm16
     }
 
-    private fun findBestOverlappingSegment(asrStartMs: Long, asrEndMs: Long): SpeechSegment? {
+    private fun findBestOverlappingSegment(
+        snapshot: List<SpeechSegment>,
+        asrStartMs: Long,
+        asrEndMs: Long,
+    ): SpeechSegment? {
         var best: SpeechSegment? = null
         var bestOverlap = 0L
-        for (seg in recentSegments) {
+        for (seg in snapshot) {
             // Prefer stream-relative overlap (compatible with DashScope & Mock ASR begin_time/end_time).
             val streamOverlap = min(seg.streamEndMs, asrEndMs) - max(seg.streamStartMs, asrStartMs)
             val wallOverlap = min(seg.endMs, asrEndMs) - max(seg.startMs, asrStartMs)

@@ -110,7 +110,7 @@ interface ReviewJobDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(job: ReviewJobEntity)
 
-    @Query("SELECT * FROM review_jobs WHERE status IN ('PENDING', 'FAILED') ORDER BY updatedAtMs ASC")
+    @Query("SELECT * FROM review_jobs WHERE status IN ('PENDING', 'FAILED', 'RUNNING') ORDER BY updatedAtMs ASC")
     suspend fun listPendingOrFailed(): List<ReviewJobEntity>
 
     @Query("SELECT * FROM review_jobs WHERE sessionId = :sessionId LIMIT 1")

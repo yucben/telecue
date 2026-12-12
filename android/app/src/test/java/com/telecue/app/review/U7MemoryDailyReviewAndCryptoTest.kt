@@ -151,7 +151,7 @@ class U7MemoryDailyReviewAndCryptoTest {
         // Seed legacy plaintext token
         prefs.edit().putString(SecureTokenStore.LEGACY_PLAINTEXT_KEY, "secret-bearer-token-999").commit()
 
-        val store = SecureTokenStore(prefs, fallbackSecretKey = testKey)
+        val store = SecureTokenStore(prefs, injectedSecretKeyForTests = testKey)
         // First load migrates legacy plaintext -> encrypted and wipes plaintext key
         assertEquals("secret-bearer-token-999", store.loadToken())
         assertNull(prefs.getString(SecureTokenStore.LEGACY_PLAINTEXT_KEY, null))

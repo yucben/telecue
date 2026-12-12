@@ -29,9 +29,9 @@ def encode_v2_audio_frame(stream_epoch: int, audio_seq: int, pcm_bytes: bytes) -
     return header + pcm_bytes
 
 
-def parse_binary_audio_frame(raw: bytes) -> DecodedAudioFrame:
-    """Decode a v2 sequenced binary audio frame, falling back seamlessly to raw v1 PCM."""
-    if len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
+def parse_binary_audio_frame(raw: bytes, *, negotiated_v2: bool = True) -> DecodedAudioFrame:
+    """Decode a v2 sequenced binary audio frame ONLY when protocol_version >= 2 was negotiated (P1-01)."""
+    if negotiated_v2 and len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
         _magic, stream_epoch, audio_seq, sample_count = V2_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
         pcm = raw[V2_AUDIO_HEADER_SIZE:]
         return DecodedAudioFrame(

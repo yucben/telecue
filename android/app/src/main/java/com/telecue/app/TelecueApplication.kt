@@ -80,6 +80,7 @@ class TelecueAppContainer(private val appContext: Context) {
         commitmentLedgerDao = database.commitmentLedgerDao(),
         memoryFactDao = database.memoryFactDao(),
         dailyReviewDao = database.dailyReviewDao(),
+        database = database,
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())

@@ -109,6 +109,9 @@ class AsyncDeepPipeline:
         logger: PrivacySafeLogger | None = None,
         max_concurrency: int = 2,
         evidence_ttl_ms: int = 90_000,
+        retrieve_timeout_sec: float = 3.0,
+        search_timeout_sec: float = 4.0,
+        reason_timeout_sec: float = 8.0,
         clock_ms: Callable[[], int] | None = None,
     ) -> None:
         self._retriever = retriever or ProfileKeywordRetriever()
@@ -118,6 +121,9 @@ class AsyncDeepPipeline:
         self._logger = logger or PrivacySafeLogger()
         self._sem = asyncio.Semaphore(max(1, max_concurrency))
         self._ttl_ms = evidence_ttl_ms
+        self._retrieve_timeout_sec = retrieve_timeout_sec
+        self._search_timeout_sec = search_timeout_sec
+        self._reason_timeout_sec = reason_timeout_sec
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._context_cache: list[Evidence] = []
         self._review_candidates: list[Evidence] = []
@@ -200,14 +206,19 @@ class AsyncDeepPipeline:
         async with self._sem:
             snippets: list[RetrievedSnippet] = []
             try:
-                snippets.extend(await self._retriever.retrieve(query, profile, limit=3))
+                async with asyncio.timeout(self._retrieve_timeout_sec):
+                    snippets.extend(await self._retriever.retrieve(query, profile, limit=3))
             except Exception as exc:
                 self._logger.log("deep_retrieve_error", session_id=session_id, error_code=type(exc).__name__)
 
-            # Bounded single read-only search tool call (at most 1 per research task, U6).
-            if allow_external_search and self._search_tool is not None and not self._breaker.is_open:
+            # Bounded single read-only search tool call with hard enforced timeout (U6 / P1-09).
+            if allow_external_search is True and self._search_tool is not None and not self._breaker.is_open:
                 try:
-                    ext = await self._search_tool.search(query.strip()[:160], timeout_sec=4.0)
+                    async with asyncio.timeout(self._search_timeout_sec):
+                        ext = await self._search_tool.search(
+                            query.strip()[:160],
+                            timeout_sec=self._search_timeout_sec,
+                        )
                     for item in ext[:2]:
                         # External search results are NEVER promoted to approved_profile facts.
                         snippets.append(
@@ -226,7 +237,8 @@ class AsyncDeepPipeline:
             if snippets:
                 if self._reasoner is not None and not self._breaker.is_open:
                     try:
-                        summary = (await self._reasoner.analyze(query, snippets)).strip()[:240]
+                        async with asyncio.timeout(self._reason_timeout_sec):
+                            summary = (await self._reasoner.analyze(query, snippets)).strip()[:240]
                         self._breaker.record_success()
                     except Exception as exc:
                         self._breaker.record_failure()

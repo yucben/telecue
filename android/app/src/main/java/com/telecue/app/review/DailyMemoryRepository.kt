@@ -1,5 +1,6 @@
 package com.telecue.app.review
 
+import androidx.room.withTransaction
 import com.telecue.app.data.db.CommitmentLedgerDao
 import com.telecue.app.data.db.CommitmentLedgerEntity
 import com.telecue.app.data.db.CueDao
@@ -11,6 +12,7 @@ import com.telecue.app.data.db.ReviewJobEntity
 import com.telecue.app.data.db.SessionDao
 import com.telecue.app.data.db.SessionReviewDao
 import com.telecue.app.data.db.ShadowLogDao
+import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.domain.CommitmentLifecycle
 import com.telecue.app.domain.CommitmentStatus
@@ -66,6 +68,7 @@ class DailyMemoryRepository(
     private val commitmentLedgerDao: CommitmentLedgerDao,
     private val memoryFactDao: MemoryFactDao,
     private val dailyReviewDao: DailyReviewDao,
+    private val database: TelecueDatabase? = null,
 ) {
     private val ledgerMutex = Mutex()
 
@@ -233,25 +236,84 @@ class DailyMemoryRepository(
         val pending = reviewJobDao.listPendingOrFailed()
         var succeeded = 0
         for (job in pending) {
+            if (sessionDao.getById(job.sessionId) == null) {
+                reviewJobDao.deleteForSession(job.sessionId)
+                continue
+            }
             reviewJobDao.upsert(job.copy(status = "RUNNING", updatedAtMs = nowMs))
             val result = runCatching {
-                val review = reviewRepository.loadOfflineOrRefresh(job.sessionId, gatewayApi)
-                syncCommitmentsFromReview(job.sessionId, review, nowMs = nowMs)
+                reviewRepository.loadOfflineOrRefresh(job.sessionId, gatewayApi)
             }
-            if (result.isSuccess) {
-                reviewJobDao.upsert(job.copy(status = "SUCCEEDED", updatedAtMs = nowMs))
+            // Re-check existence under ledgerMutex so an in-flight review NEVER resurrects a deleted session (P0-12).
+            val committed = ledgerMutex.withLock {
+                if (sessionDao.getById(job.sessionId) == null) {
+                    sessionReviewDao.deleteBySessionId(job.sessionId)
+                    reviewJobDao.deleteForSession(job.sessionId)
+                    commitmentLedgerDao.deleteForSession(job.sessionId)
+                    return@withLock false
+                }
+                val review = result.getOrNull()
+                if (review != null) {
+                    syncCommitmentsLocked(job.sessionId, review, scopeId = "default", nowMs = nowMs)
+                    reviewJobDao.upsert(job.copy(status = "SUCCEEDED", updatedAtMs = nowMs))
+                    true
+                } else {
+                    reviewJobDao.upsert(
+                        job.copy(
+                            status = "FAILED",
+                            retryCount = job.retryCount + 1,
+                            updatedAtMs = nowMs,
+                        ),
+                    )
+                    false
+                }
+            }
+            if (committed) {
                 succeeded += 1
+            }
+        }
+        return succeeded
+    }
+
+    private suspend fun syncCommitmentsLocked(
+        sessionId: String,
+        review: SessionReviewData,
+        scopeId: String,
+        nowMs: Long,
+    ): List<CommitmentLedgerEntity> {
+        for (candidate in review.commitmentCandidates) {
+            if (candidate.sourceUtteranceId.isBlank() || candidate.sourceQuote.isBlank()) continue
+            val existing = commitmentLedgerDao.getById(candidate.commitmentId)
+            if (existing == null) {
+                commitmentLedgerDao.upsert(
+                    CommitmentLedgerEntity(
+                        commitmentId = candidate.commitmentId,
+                        sessionId = sessionId,
+                        scopeId = scopeId,
+                        sourceUtteranceId = candidate.sourceUtteranceId,
+                        sourceQuote = candidate.sourceQuote,
+                        summary = candidate.summary,
+                        approvalStatus = candidate.status.name,
+                        lifecycleStatus = CommitmentLifecycle.OPEN.name,
+                        dueAtMs = null,
+                        updatedAtMs = nowMs,
+                    ),
+                )
             } else {
-                reviewJobDao.upsert(
-                    job.copy(
-                        status = "FAILED",
-                        retryCount = job.retryCount + 1,
+                val preservedApproval = if (existing.approvalStatus != CommitmentStatus.UNCONFIRMED.name) {
+                    existing.approvalStatus
+                } else {
+                    candidate.status.name
+                }
+                commitmentLedgerDao.upsert(
+                    existing.copy(
+                        approvalStatus = preservedApproval,
                         updatedAtMs = nowMs,
                     ),
                 )
             }
         }
-        return succeeded
+        return commitmentLedgerDao.listForSession(sessionId)
     }
 
     /**
@@ -344,7 +406,8 @@ class DailyMemoryRepository(
 
     /**
      * Cascade-deletes a Session and all derived utterances, cues, shadow logs, reviews,
-     * review jobs, commitments, and memory facts, then refreshes its calendar Daily Review (U7).
+     * review jobs, commitments, and memory facts in a single Room transaction, then refreshes
+     * EVERY cached DailyReview referencing this session across any timezone (U7 / P0-12).
      */
     suspend fun deleteSessionCascade(
         sessionId: String,
@@ -352,18 +415,38 @@ class DailyMemoryRepository(
         nowMs: Long = System.currentTimeMillis(),
     ) = ledgerMutex.withLock {
         val existingSession = sessionDao.getById(sessionId)
-        utteranceDao.deleteForSession(sessionId)
-        cueDao.deleteForSession(sessionId)
-        shadowLogDao.deleteForSession(sessionId)
-        sessionReviewDao.deleteBySessionId(sessionId)
-        reviewJobDao.deleteForSession(sessionId)
-        commitmentLedgerDao.deleteForSession(sessionId)
-        memoryFactDao.deleteForSession(sessionId)
-        sessionDao.deleteById(sessionId)
+        val affectedSnapshots = dailyReviewDao.listAll().filter { snap ->
+            decodeList(snap.sessionIdsJson).contains(sessionId)
+        }
+        val runDeletes: suspend () -> Unit = {
+            utteranceDao.deleteForSession(sessionId)
+            cueDao.deleteForSession(sessionId)
+            shadowLogDao.deleteForSession(sessionId)
+            sessionReviewDao.deleteBySessionId(sessionId)
+            reviewJobDao.deleteForSession(sessionId)
+            commitmentLedgerDao.deleteForSession(sessionId)
+            memoryFactDao.deleteForSession(sessionId)
+            sessionDao.deleteById(sessionId)
+        }
+        if (database != null) {
+            database.withTransaction { runDeletes() }
+        } else {
+            runDeletes()
+        }
 
+        val refreshedDates = mutableSetOf<String>()
+        for (snap in affectedSnapshots) {
+            val snapDate = runCatching { LocalDate.parse(snap.localDate) }.getOrNull() ?: continue
+            val snapZone = runCatching { ZoneId.of(snap.zoneId) }.getOrDefault(zoneId)
+            generateOrLoadDailyReview(snapDate, snapZone, nowMs)
+            refreshedDates.add("${snap.localDate}@${snapZone.id}")
+        }
         if (existingSession != null) {
             val localDate = Instant.ofEpochMilli(existingSession.startedAtMs).atZone(zoneId).toLocalDate()
-            generateOrLoadDailyReview(localDate, zoneId, nowMs)
+            val key = "$localDate@${zoneId.id}"
+            if (refreshedDates.add(key)) {
+                generateOrLoadDailyReview(localDate, zoneId, nowMs)
+            }
         }
     }
 

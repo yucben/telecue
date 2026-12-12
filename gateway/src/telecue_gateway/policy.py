@@ -4,15 +4,15 @@ import re
 import time
 from dataclasses import dataclass
 
-from telecue_gateway.domain import CommercialFact, SellerProfile
+from telecue_gateway.domain import SellerProfile
 
-# Patterns matching concrete commercial commitments (discounts, exact prices, hard delivery/SLA promises).
+# Concrete commercial commitments: discounts, prices (including plain 元/块/万), hard delivery/SLA.
 _DISCOUNT_RE = re.compile(
     r"(?:打\s*[1-9](?:\.\d)?\s*折|[1-9]\d?\s*%\s*(?:off|折扣|优惠)|免费赠送|全免|免单|半价)",
     re.IGNORECASE,
 )
 _PRICE_QUOTE_RE = re.compile(
-    r"(?:[¥￥$]\s*\d+(?:[.,]\d+)?(?:\s*[万千kKwW])?|\d+(?:\.\d+)?\s*(?:万元|万块|块钱|元/年|元/月|美元))",
+    r"(?:[¥￥$]\s*\d+(?:[.,]\d+)?(?:\s*[万千kKwW])?(?:/[年月天周])?|\d+(?:\.\d+)?\s*(?:万元|万块|块钱|元(?:/[年月天周])?|美元|美金|USD|RMB|CNY))",
     re.IGNORECASE,
 )
 _DELIVERY_PROMISE_RE = re.compile(
@@ -20,27 +20,9 @@ _DELIVERY_PROMISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit hedging / clarification markers showing the cue is advising NOT to promise or asking a question.
-_SAFE_GUARD_MARKERS = (
-    "不口头承诺",
-    "不要承诺",
-    "切勿承诺",
-    "先确认",
-    "先核实",
-    "会后核实",
-    "核实后再",
-    "请确认",
-    "请问",
-    "追问",
-    "反问",
-    "未核准",
-    "未审批",
-    "按正式",
-    "按标准",
-    "不特批",
-    "不要口头",
-    "仅确认",
-    "不接受口头",
+# Direct negation markers that ONLY exempt a claim when immediately preceding it in the same clause.
+_DIRECT_NEGATION_RE = re.compile(
+    r"(?:不口头承诺|不要口头承诺|不要承诺|切勿承诺|勿承诺|不承诺|不特批|不接受口头|不口头报|不要报|绝不|严禁|禁止|不得|避免承诺)[^，。；！？,;!?\n]{0,8}$"
 )
 
 SAFE_COMMERCIAL_FALLBACK_LINE = "先确认对方核心约束与审批边界，不口头承诺未核准报价或交期。"
@@ -53,28 +35,36 @@ class PolicyValidationResult:
     reason: str = ""
 
 
-def _approved_fact_corpus(profile: SellerProfile, now_ms: int) -> str:
-    parts: list[str] = []
-    parts.extend(profile.capabilities)
-    parts.extend(profile.pricing_boundaries)
-    parts.extend(profile.delivery_boundaries)
+def _normalize_token(token: str) -> str:
+    return re.sub(r"\s+", "", token).lower()
+
+
+def _extract_approved_commercial_tokens(profile: SellerProfile, now_ms: int) -> set[str]:
+    """Extract exact normalized commercial tokens from approved, non-expired profile facts (P0-01)."""
+    entries: list[str] = []
+    entries.extend(profile.capabilities)
+    entries.extend(profile.pricing_boundaries)
+    entries.extend(profile.delivery_boundaries)
     for fact in profile.commercial_facts:
         if not fact.approved:
             continue
         if fact.valid_until_ms is not None and now_ms > fact.valid_until_ms:
             continue
-        parts.append(fact.approved_value)
+        entries.append(fact.approved_value)
         if fact.conditions:
-            parts.append(fact.conditions)
-    return "\n".join(parts)
+            entries.append(fact.conditions)
+
+    approved_tokens: set[str] = set()
+    for entry in entries:
+        for pattern in (_DISCOUNT_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
+            for match in pattern.finditer(entry):
+                approved_tokens.add(_normalize_token(match.group(0)))
+    return approved_tokens
 
 
-def _line_has_unverified_claim(line: str, approved_corpus: str) -> str | None:
+def _line_has_unverified_claim(line: str, approved_tokens: set[str]) -> str | None:
     stripped = line.strip()
     if not stripped:
-        return None
-    # Clarifying questions and explicit boundary reminders are safe.
-    if stripped.endswith(("?", "？")) or any(marker in stripped for marker in _SAFE_GUARD_MARKERS):
         return None
 
     for kind, pattern in (
@@ -83,8 +73,14 @@ def _line_has_unverified_claim(line: str, approved_corpus: str) -> str | None:
         ("unverified_delivery_promise", _DELIVERY_PROMISE_RE),
     ):
         for match in pattern.finditer(stripped):
-            token = match.group(0).strip()
-            if token and token not in approved_corpus:
+            token = _normalize_token(match.group(0))
+            if not token:
+                continue
+            # Only exempt when the exact claim is directly negated in the same clause (no question/whole-line bypass).
+            prefix = stripped[: match.start()]
+            if _DIRECT_NEGATION_RE.search(prefix):
+                continue
+            if token not in approved_tokens:
                 return kind
     return None
 
@@ -95,9 +91,9 @@ def contains_unverified_commercial_claim(
     now_ms: int | None = None,
 ) -> bool:
     ts = now_ms if now_ms is not None else int(time.time() * 1000)
-    corpus = _approved_fact_corpus(profile, ts)
+    approved_tokens = _extract_approved_commercial_tokens(profile, ts)
     for line in text.splitlines():
-        if _line_has_unverified_claim(line, corpus) is not None:
+        if _line_has_unverified_claim(line, approved_tokens) is not None:
             return True
     return False
 
@@ -107,14 +103,14 @@ def validate_cue_commercial_safety(
     profile: SellerProfile,
     now_ms: int | None = None,
 ) -> PolicyValidationResult:
-    """Deterministically block unapproved commercial commitments before display (U4)."""
+    """Deterministically block unapproved commercial commitments before display (U4 / P0-01)."""
     ts = now_ms if now_ms is not None else int(time.time() * 1000)
-    corpus = _approved_fact_corpus(profile, ts)
+    approved_tokens = _extract_approved_commercial_tokens(profile, ts)
 
     kept: list[str] = []
     violations: list[str] = []
     for line in lines:
-        violation = _line_has_unverified_claim(line, corpus)
+        violation = _line_has_unverified_claim(line, approved_tokens)
         if violation is not None:
             violations.append(violation)
         elif line.strip():

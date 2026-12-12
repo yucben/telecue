@@ -178,6 +178,7 @@ def create_app(
         session_end_requested = False
         protocol_version = 1
         stream_epoch = 0
+        last_forwarded_seq = 0
         last_acked_seq = 0
         audio_gap_count = 0
         audio_write_queue: asyncio.Queue[DecodedAudioFrame | None] = asyncio.Queue(maxsize=32)
@@ -185,6 +186,24 @@ def create_app(
         safe_logger.log("ws_session_connected", session_id=session_id)
 
         asr_failed = False
+
+        async def emit_audio_ack(acked_seq: int) -> None:
+            nonlocal last_acked_seq
+            if protocol_version < 2 or acked_seq <= last_acked_seq or asr_failed:
+                return
+            last_acked_seq = acked_seq
+            await send_json(
+                {
+                    "type": "audio_ack",
+                    "stream_epoch": stream_epoch,
+                    "acked_seq": last_acked_seq,
+                }
+            )
+
+        uses_deferred_ack = bool(getattr(asr_stream, "uses_deferred_ack", False))
+        set_ack_cb = getattr(asr_stream, "set_ack_callback", None)
+        if uses_deferred_ack and callable(set_ack_cb):
+            set_ack_cb(emit_audio_ack)
 
         async def fail_asr_session(event_name: str, error_code: str, message: str) -> None:
             nonlocal asr_failed
@@ -203,23 +222,56 @@ def create_app(
                 pass
 
         async def pump_audio_writes() -> None:
-            nonlocal last_acked_seq
+            nonlocal last_forwarded_seq, audio_gap_count
             try:
                 while True:
                     frame = await audio_write_queue.get()
                     if frame is None:
                         break
+                    if frame.is_v2:
+                        # Enforce negotiated epoch & monotonic sequence integrity (P1-01).
+                        if frame.stream_epoch != stream_epoch:
+                            audio_gap_count += 1
+                            await send_json(
+                                {
+                                    "type": "audio_gap",
+                                    "stream_epoch": stream_epoch,
+                                    "from_seq": frame.audio_seq,
+                                    "to_seq": frame.audio_seq,
+                                    "reason": "epoch_mismatch",
+                                }
+                            )
+                            continue
+                        if frame.audio_seq <= last_forwarded_seq:
+                            if not uses_deferred_ack and last_acked_seq > 0:
+                                await send_json(
+                                    {
+                                        "type": "audio_ack",
+                                        "stream_epoch": stream_epoch,
+                                        "acked_seq": last_acked_seq,
+                                    }
+                                )
+                            continue
+                        if last_forwarded_seq > 0 and frame.audio_seq > last_forwarded_seq + 1:
+                            audio_gap_count += 1
+                            await send_json(
+                                {
+                                    "type": "audio_gap",
+                                    "stream_epoch": stream_epoch,
+                                    "from_seq": last_forwarded_seq + 1,
+                                    "to_seq": frame.audio_seq - 1,
+                                    "reason": "sequence_gap",
+                                }
+                            )
+                        last_forwarded_seq = frame.audio_seq
+
                     if frame.pcm_bytes:
-                        await asr_stream.send_audio(frame.pcm_bytes)
-                    if frame.is_v2 and frame.audio_seq > last_acked_seq:
-                        last_acked_seq = frame.audio_seq
-                        await send_json(
-                            {
-                                "type": "audio_ack",
-                                "stream_epoch": frame.stream_epoch,
-                                "acked_seq": last_acked_seq,
-                            }
-                        )
+                        if uses_deferred_ack:
+                            await asr_stream.send_audio(frame.pcm_bytes, audio_seq=frame.audio_seq)  # type: ignore[call-arg]
+                        else:
+                            await asr_stream.send_audio(frame.pcm_bytes)
+                    if frame.is_v2 and not uses_deferred_ack:
+                        await emit_audio_ack(frame.audio_seq)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -228,6 +280,17 @@ def create_app(
                     type(exc).__name__,
                     "Failed to forward PCM frame to ASR",
                 )
+
+        async def enqueue_audio_or_sentinel(item: DecodedAudioFrame | None) -> bool:
+            """Wait for queue capacity without deadlocking if audio_writer_task exits (P0-08/P0-09)."""
+            while True:
+                if asr_failed or audio_writer_task.done():
+                    return False
+                try:
+                    audio_write_queue.put_nowait(item)
+                    return True
+                except asyncio.QueueFull:
+                    await asyncio.sleep(0.01)
 
         async def pump_asr() -> None:
             nonlocal first_unfinalized_audio_ts_ms, active_partial
@@ -308,7 +371,10 @@ def create_app(
                     break
 
                 if raw_message.get("bytes") is not None:
-                    decoded_frame = parse_binary_audio_frame(raw_message["bytes"])
+                    decoded_frame = parse_binary_audio_frame(
+                        raw_message["bytes"],
+                        negotiated_v2=(protocol_version >= 2),
+                    )
                     if first_unfinalized_audio_ts_ms is None:
                         first_unfinalized_audio_ts_ms = int(time.time() * 1000)
                     safe_logger.log(
@@ -316,22 +382,27 @@ def create_app(
                         session_id=session_id,
                         byte_len=len(decoded_frame.pcm_bytes),
                     )
-                    if audio_writer_task.done():
+                    if audio_writer_task.done() or asr_failed:
                         break
-                    if audio_write_queue.full():
-                        audio_gap_count += 1
-                        if decoded_frame.is_v2:
+                    if protocol_version >= 2:
+                        if audio_write_queue.full():
+                            audio_gap_count += 1
                             await send_json(
                                 {
                                     "type": "audio_gap",
-                                    "stream_epoch": decoded_frame.stream_epoch,
+                                    "stream_epoch": decoded_frame.stream_epoch if decoded_frame.is_v2 else stream_epoch,
                                     "from_seq": decoded_frame.audio_seq,
                                     "to_seq": decoded_frame.audio_seq,
                                     "reason": "gateway_backpressure",
                                 }
                             )
-                        continue
-                    audio_write_queue.put_nowait(decoded_frame)
+                            continue
+                        audio_write_queue.put_nowait(decoded_frame)
+                    else:
+                        # Legacy v1 clients have no audio_gap protocol: apply backpressure instead of silent loss (P0-08).
+                        ok = await enqueue_audio_or_sentinel(decoded_frame)
+                        if not ok:
+                            break
                     continue
 
                 text_payload = raw_message.get("text")
@@ -361,6 +432,8 @@ def create_app(
                             stream_epoch = max(0, int(msg["stream_epoch"]))
                         if "seller_profile" in msg and msg["seller_profile"] is not None:
                             seller_profile = SellerProfile.model_validate(msg["seller_profile"])
+                            # Initialize coordinator revision immediately on session_start (P0-02 / P1-08).
+                            coordinator.initialize_profile_revision(seller_profile.profile_revision)
                         if "recent_utterances" in msg and msg["recent_utterances"] is not None:
                             restored = [
                                 Utterance.model_validate(item)
@@ -426,6 +499,18 @@ def create_app(
                                 "type": "error",
                                 "code": "invalid_profile_update",
                                 "message": "Valid seller_profile object required",
+                            }
+                        )
+                        continue
+                    # Reject stale profile rollback so revoked commercial facts can never be restored (P0-02).
+                    if updated_profile.profile_revision < max(
+                        seller_profile.profile_revision, coordinator.current_profile_revision
+                    ):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "stale_profile_revision",
+                                "message": "Profile revision cannot roll back below current revision",
                             }
                         )
                         continue
@@ -507,7 +592,22 @@ def create_app(
                     if not query_text:
                         continue
                     topic_key = str(msg.get("topic_key") or "research")[:64]
-                    req_ctx = int(msg.get("context_version", coordinator.current_context_version))
+                    try:
+                        raw_ctx = msg.get("context_version", coordinator.current_context_version)
+                        if isinstance(raw_ctx, bool) or raw_ctx is None:
+                            raise TypeError("context_version must be an integer")
+                        req_ctx = int(raw_ctx)
+                    except (ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_deep_research",
+                                "message": "context_version must be an integer",
+                            }
+                        )
+                        continue
+                    # Strict boolean opt-in: never coerce string "false" to True (P0-05).
+                    allow_ext = msg.get("allow_external_search") is True
                     trigger_utt_id = str(
                         msg.get("trigger_utterance_id")
                         or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
@@ -521,7 +621,7 @@ def create_app(
                         context_version=req_ctx,
                         current_context_version_fn=lambda: coordinator.current_context_version,
                         current_profile_revision_fn=lambda: coordinator.current_profile_revision,
-                        allow_external_search=bool(msg.get("allow_external_search", False)),
+                        allow_external_search=allow_ext,
                     )
                     await send_json(
                         {
@@ -534,11 +634,11 @@ def create_app(
 
                 elif msg_type == "session_end":
                     session_end_requested = True
-                    # Cancel in-flight live cue first so a 3.5s LLM call never stalls session finalization (U3).
-                    await coordinator.shutdown()
-                    if not audio_writer_task.done():
-                        await audio_write_queue.put(None)
-                        await audio_writer_task
+                    # Explicitly emit cue_cancelled for any in-flight cue on session_end (P1-12).
+                    await coordinator.cancel_for_session_end(session_id=session_id, send_json=send_json)
+                    if not audio_writer_task.done() and not asr_failed:
+                        if await enqueue_audio_or_sentinel(None):
+                            await audio_writer_task
                     if not asr_failed:
                         await asr_stream.finish()
                         await asr_task

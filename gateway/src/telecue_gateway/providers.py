@@ -525,7 +525,6 @@ class OpenAITranscriptionsAsrStream:
         self._sample_rate_hz = sample_rate_hz
         self._bytes_per_ms = (sample_rate_hz * 2) / 1000.0
         self._chunk_bytes = max(int(self._bytes_per_ms * 400), int(self._bytes_per_ms * chunk_ms))
-        self._min_flush_bytes = int(self._bytes_per_ms * 160)
         self._language = language.strip()
         self._timeout_sec = timeout_sec
         self._external_client = http_client
@@ -536,10 +535,21 @@ class OpenAITranscriptionsAsrStream:
         self._total_bytes = 0
         self._buffer = bytearray()
         self._buffer_start_ms = 0
-        self._chunk_queue: asyncio.Queue[tuple[bytes, int, int] | None] = asyncio.Queue(maxsize=16)
+        self._buffer_max_seq = 0
+        self._ack_callback: Any = None
+        self._chunk_queue: asyncio.Queue[tuple[bytes, int, int, int] | None] = asyncio.Queue(maxsize=16)
         self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
+        self._worker_failed = False
         self._closed = False
+
+    def set_ack_callback(self, callback: Any) -> None:
+        """Deferred ACK callback invoked only after an HTTP transcription request succeeds (P0-06)."""
+        self._ack_callback = callback
+
+    @property
+    def uses_deferred_ack(self) -> bool:
+        return True
 
     async def start(self) -> None:
         if not self._api_key:
@@ -565,7 +575,7 @@ class OpenAITranscriptionsAsrStream:
                 item = await self._chunk_queue.get()
                 if item is None:
                     break
-                pcm_chunk, start_ms, end_ms = item
+                pcm_chunk, start_ms, end_ms, ack_seq = item
                 wav_bytes = pcm16_to_wav_bytes(pcm_chunk, sample_rate_hz=self._sample_rate_hz)
                 data: dict[str, str] = {"model": self._model}
                 if self._language:
@@ -578,22 +588,28 @@ class OpenAITranscriptionsAsrStream:
                         files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
                     )
                 except httpx.HTTPError as exc:
+                    self._worker_failed = True
                     await self._event_queue.put(
                         ProviderRequestError(f"HTTP ASR transport failure: {type(exc).__name__}")
                     )
                     return
                 if resp.status_code >= 400:
+                    self._worker_failed = True
                     await self._event_queue.put(
                         ProviderRequestError(f"HTTP ASR endpoint returned HTTP {resp.status_code}")
                     )
                     return
                 try:
                     payload = resp.json()
-                except ValueError as exc:
+                except ValueError:
+                    self._worker_failed = True
                     await self._event_queue.put(
                         ProviderRequestError("HTTP ASR endpoint returned invalid JSON")
                     )
                     return
+                # Only acknowledge audio sequences AFTER upstream transcription succeeded (P0-06).
+                if ack_seq > 0 and self._ack_callback is not None:
+                    await self._ack_callback(ack_seq)
                 text = str(payload.get("text") or "").strip() if isinstance(payload, dict) else ""
                 if not text:
                     continue
@@ -611,15 +627,33 @@ class OpenAITranscriptionsAsrStream:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._worker_failed = True
             await self._event_queue.put(ProviderRequestError(f"HTTP ASR worker failed: {type(exc).__name__}"))
 
-    async def send_audio(self, pcm_bytes: bytes) -> None:
+    async def _enqueue_chunk_safe(self, item: tuple[bytes, int, int, int] | None) -> None:
+        """Enqueue without deadlocking if the worker task has already terminated (P0-09)."""
+        while True:
+            if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
+                if item is None:
+                    return
+                raise ProviderRequestError("HTTP ASR worker terminated before accepting chunk")
+            try:
+                self._chunk_queue.put_nowait(item)
+                return
+            except asyncio.QueueFull:
+                await asyncio.sleep(0.01)
+
+    async def send_audio(self, pcm_bytes: bytes, *, audio_seq: int = 0) -> None:
         if self._closed or not pcm_bytes:
             return
+        if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
+            raise ProviderRequestError("HTTP ASR worker already failed")
         if not self._buffer:
             self._buffer_start_ms = int(self._total_bytes / self._bytes_per_ms)
         self._buffer.extend(pcm_bytes)
         self._total_bytes += len(pcm_bytes)
+        if audio_seq > self._buffer_max_seq:
+            self._buffer_max_seq = audio_seq
         while len(self._buffer) >= self._chunk_bytes:
             chunk = bytes(self._buffer[: self._chunk_bytes])
             del self._buffer[: self._chunk_bytes]
@@ -627,19 +661,22 @@ class OpenAITranscriptionsAsrStream:
             start_ms = self._buffer_start_ms
             end_ms = start_ms + chunk_dur_ms
             self._buffer_start_ms = end_ms
-            await self._chunk_queue.put((chunk, start_ms, end_ms))
+            # Only attribute the highest sequence to the chunk that finishes draining the buffer.
+            seq_for_chunk = self._buffer_max_seq if len(self._buffer) == 0 else max(0, self._buffer_max_seq - 1)
+            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, seq_for_chunk))
 
     async def finish(self) -> None:
         if self._closed:
             return
-        if len(self._buffer) >= self._min_flush_bytes:
+        # Never silently discard short trailing audio (P0-06): transcribe any non-empty tail.
+        if len(self._buffer) > 0:
             chunk = bytes(self._buffer)
             self._buffer.clear()
             end_ms = int(self._total_bytes / self._bytes_per_ms)
-            await self._chunk_queue.put((chunk, self._buffer_start_ms, max(self._buffer_start_ms, end_ms)))
-        else:
-            self._buffer.clear()
-        await self._chunk_queue.put(None)
+            await self._enqueue_chunk_safe(
+                (chunk, self._buffer_start_ms, max(self._buffer_start_ms, end_ms), self._buffer_max_seq)
+            )
+        await self._enqueue_chunk_safe(None)
 
     async def events(self) -> AsyncIterator[AsrEvent]:
         while True:
