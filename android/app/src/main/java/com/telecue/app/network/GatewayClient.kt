@@ -1,9 +1,12 @@
 package com.telecue.app.network
 
 import com.telecue.app.cue.LiveCue
+import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
 import com.telecue.app.domain.SellerProfile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -33,8 +36,30 @@ import kotlin.math.min
 sealed interface GatewayEvent {
     data object Connected : GatewayEvent
     data class Disconnected(val reason: String) : GatewayEvent
-    data class SessionAck(val sessionId: String, val contextVersion: Int) : GatewayEvent
-    data class SessionEnded(val sessionId: String) : GatewayEvent
+    data class SessionAck(
+        val sessionId: String,
+        val contextVersion: Int,
+        val protocolVersion: Int = 1,
+        val streamEpoch: Int = 0,
+    ) : GatewayEvent
+
+    data class SessionEnded(
+        val sessionId: String,
+        val lastAckedSeq: Long = 0L,
+        val audioGapCount: Int = 0,
+    ) : GatewayEvent
+
+    data class AudioAck(
+        val streamEpoch: Int,
+        val ackedSeq: Long,
+    ) : GatewayEvent
+
+    data class AudioGap(
+        val streamEpoch: Int,
+        val fromSeq: Long,
+        val toSeq: Long,
+        val reason: String,
+    ) : GatewayEvent
     data class UtteranceReceived(
         val utteranceId: String,
         val text: String,
@@ -85,22 +110,50 @@ interface GatewayClient {
         contextVersion: Int,
     ): GatewayConnectionHandle
 
+    suspend fun connectV2(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int = 1,
+        recentUtterances: List<UtteranceEntity> = emptyList(),
+        profileRevision: Int = 1,
+    ): GatewayConnectionHandle = connect(sessionId, sellerProfile, contextVersion)
+
     suspend fun sendAudio(pcm16: ByteArray): Boolean
+    suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean =
+        sendAudio(pcm16)
+
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
     suspend fun updateContextVersion(contextVersion: Int)
     suspend fun endSession()
     fun disconnect()
 }
 
+fun encodeV2AudioFrame(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): ByteArray {
+    val sampleCount = pcm16.size / 2
+    val out = ByteArray(20 + pcm16.size)
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
+    buf.put('T'.code.toByte())
+    buf.put('C'.code.toByte())
+    buf.put('Q'.code.toByte())
+    buf.put('2'.code.toByte())
+    buf.putInt(streamEpoch.coerceAtLeast(0))
+    buf.putLong(audioSeq.coerceAtLeast(0L))
+    buf.putInt(sampleCount.coerceAtLeast(0))
+    buf.put(pcm16)
+    return out
+}
+
 data class BufferedAudioChunk(
     val pcm16: ByteArray,
     val captureStartMs: Long,
     val captureEndMs: Long,
+    val audioSeq: Long = 0L,
 )
 
 /**
  * Bounded in-memory PCM buffer preventing OOM during weak mobile networks or elevators.
- * Supports non-destructive peek/remove and preserves original capture timestamps across flushes.
+ * Supports non-destructive peek/remove, audioSeq tracking, and evicted duration accounting (U3).
  */
 class BoundedPcmRingBuffer(
     val maxBytes: Int = 512 * 1024,
@@ -110,10 +163,18 @@ class BoundedPcmRingBuffer(
         private set
     var droppedChunks: Int = 0
         private set
+    var evictedAudioMs: Long = 0L
+        private set
 
-    fun enqueue(chunk: ByteArray, captureStartMs: Long = 0L, captureEndMs: Long = 0L) {
+    fun enqueue(
+        chunk: ByteArray,
+        captureStartMs: Long = 0L,
+        captureEndMs: Long = 0L,
+        audioSeq: Long = 0L,
+    ) {
         if (chunk.isEmpty()) return
         if (chunk.size > maxBytes) {
+            evictedAudioMs += (bufferedBytes + (chunk.size - maxBytes)) / 32L
             queue.clear()
             bufferedBytes = 0
             droppedChunks += 1
@@ -122,6 +183,7 @@ class BoundedPcmRingBuffer(
                     pcm16 = chunk.copyOfRange(chunk.size - maxBytes, chunk.size),
                     captureStartMs = captureStartMs,
                     captureEndMs = captureEndMs,
+                    audioSeq = audioSeq,
                 ),
             )
             bufferedBytes = maxBytes
@@ -131,9 +193,21 @@ class BoundedPcmRingBuffer(
             val evicted = queue.removeFirst()
             bufferedBytes -= evicted.pcm16.size
             droppedChunks += 1
+            evictedAudioMs += evicted.pcm16.size / 32L
         }
-        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs))
+        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs, audioSeq))
         bufferedBytes += chunk.size
+    }
+
+    fun prepend(chunk: BufferedAudioChunk) {
+        if (chunk.pcm16.isEmpty()) return
+        if (bufferedBytes + chunk.pcm16.size > maxBytes) {
+            droppedChunks += 1
+            evictedAudioMs += chunk.pcm16.size / 32L
+            return
+        }
+        queue.addFirst(chunk)
+        bufferedBytes += chunk.pcm16.size
     }
 
     fun peekFirst(): BufferedAudioChunk? = queue.firstOrNull()
@@ -200,6 +274,22 @@ class OkHttpGatewayClient(
         sessionId: String,
         sellerProfile: SellerProfile,
         contextVersion: Int,
+    ): GatewayConnectionHandle = connectV2(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = 1,
+        recentUtterances = emptyList(),
+        profileRevision = 1,
+    )
+
+    override suspend fun connectV2(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
@@ -215,7 +305,13 @@ class OkHttpGatewayClient(
             reqBuilder.addHeader("Authorization", "Bearer $token")
         }
         val request = reqBuilder.build()
-        val startPayload = buildSessionStartJson(sellerProfile, contextVersion)
+        val startPayload = buildSessionStartJson(
+            profile = sellerProfile,
+            contextVersion = contextVersion,
+            streamEpoch = streamEpoch,
+            recentUtterances = recentUtterances,
+            profileRevision = profileRevision,
+        )
 
         val disconnectEmitted = AtomicBoolean(false)
         lateinit var createdSocket: WebSocket
@@ -274,6 +370,17 @@ class OkHttpGatewayClient(
         return ws.send(pcm16.toByteString())
     }
 
+    override suspend fun sendSequencedAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+    ): Boolean {
+        val ws = socket
+        if (!isConnected || ws == null) return false
+        val framed = encodeV2AudioFrame(streamEpoch, audioSeq, pcm16)
+        return ws.send(framed.toByteString())
+    }
+
     override suspend fun triggerManualCue(
         traceId: String,
         triggerUtteranceId: String?,
@@ -311,10 +418,19 @@ class OkHttpGatewayClient(
         oldChannel?.close()
     }
 
-    private fun buildSessionStartJson(profile: SellerProfile, contextVersion: Int): String =
+    private fun buildSessionStartJson(
+        profile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int = 1,
+        recentUtterances: List<UtteranceEntity> = emptyList(),
+        profileRevision: Int = 1,
+    ): String =
         buildJsonObject {
             put("type", "session_start")
+            put("protocol_version", 2)
+            put("stream_epoch", streamEpoch)
             put("context_version", contextVersion)
+            put("profile_revision", profileRevision)
             put(
                 "seller_profile",
                 buildJsonObject {
@@ -327,6 +443,26 @@ class OkHttpGatewayClient(
                     put("blind_spots", buildJsonArray { profile.blindSpots.forEach { add(it) } })
                 },
             )
+            if (recentUtterances.isNotEmpty()) {
+                put(
+                    "recent_utterances",
+                    buildJsonArray {
+                        recentUtterances.takeLast(8).forEach { u ->
+                            add(
+                                buildJsonObject {
+                                    put("utterance_id", u.utteranceId)
+                                    put("session_id", u.sessionId)
+                                    put("text", u.text)
+                                    put("speaker", u.speakerRole.lowercase())
+                                    put("start_ms", u.startMs)
+                                    put("end_ms", u.endMs)
+                                    put("is_final", u.isFinal)
+                                },
+                            )
+                        }
+                    },
+                )
+            }
         }.toString()
 
     internal fun parseGatewayMessage(raw: String): GatewayEvent? {
@@ -335,9 +471,23 @@ class OkHttpGatewayClient(
             "session_ack" -> GatewayEvent.SessionAck(
                 sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
                 contextVersion = obj["context_version"]?.jsonPrimitive?.intOrNull ?: 0,
+                protocolVersion = obj["protocol_version"]?.jsonPrimitive?.intOrNull ?: 1,
+                streamEpoch = obj["stream_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
             )
             "session_ended" -> GatewayEvent.SessionEnded(
                 sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
+                lastAckedSeq = obj["last_acked_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                audioGapCount = obj["audio_gap_count"]?.jsonPrimitive?.intOrNull ?: 0,
+            )
+            "audio_ack" -> GatewayEvent.AudioAck(
+                streamEpoch = obj["stream_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
+                ackedSeq = obj["acked_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+            )
+            "audio_gap" -> GatewayEvent.AudioGap(
+                streamEpoch = obj["stream_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
+                fromSeq = obj["from_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                toSeq = obj["to_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                reason = obj["reason"]?.jsonPrimitive?.content.orEmpty(),
             )
             "utterance" -> {
                 val u = obj["utterance"]?.jsonObject ?: return null

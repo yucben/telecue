@@ -28,6 +28,7 @@ import com.telecue.app.domain.SessionState
 import com.telecue.app.domain.SessionStatus
 import com.telecue.app.domain.TransportLinkState
 import com.telecue.app.network.BoundedPcmRingBuffer
+import com.telecue.app.network.BufferedAudioChunk
 import com.telecue.app.network.ExponentialBackoffPolicy
 import com.telecue.app.network.GatewayClient
 import com.telecue.app.network.GatewayConnectionHandle
@@ -118,6 +119,7 @@ class SessionController(
     private val transmittedIntervals = ArrayDeque<TransmittedInterval>()
     private var lastCaptureEndMs: Long? = null
     private var sessionDroppedChunksStart: Int = 0
+    private var sessionEvictedMsStart: Long = 0L
     private var needsReconnectOnResume: Boolean = false
     private var asrReady: Boolean = false
     private var sessionEndedSignal: CompletableDeferred<Unit>? = null
@@ -127,6 +129,12 @@ class SessionController(
     private var activeSpanStreamStartMs: Long? = null
     private var activeSpanDeliveredFully: Boolean = true
     private var lastSpeechActivityMs: Long = 0L
+    private var streamEpoch: Int = 0
+    private var negotiatedProtocolVersion: Int = 1
+    private var nextAudioSeq: Long = 0L
+    private var lastAckedSeq: Long = 0L
+    private var gatewayAudioGapCount: Int = 0
+    private val unackedAudio = ArrayDeque<BufferedAudioChunk>()
 
     private var eventsJob: Job? = null
     private var audioJob: Job? = null
@@ -350,7 +358,12 @@ class SessionController(
             for (ev in trailingEvents) {
                 when (ev) {
                     is SpeechEvent.Audio -> {
-                        val sent = if (asrReady) transmitAudioChunk(ev.pcm16, ev.startMs, ev.endMs, ev.sampleRateHz) else false
+                        val seq = ++nextAudioSeq
+                        val sent = if (asrReady) {
+                            transmitAudioChunk(ev.pcm16, ev.startMs, ev.endMs, ev.sampleRateHz, audioSeq = seq)
+                        } else {
+                            false
+                        }
                         if (!sent) {
                             activeSpanDeliveredFully = false
                             finalizationError = "incomplete_finalization: trailing audio could not be transmitted"
@@ -375,7 +388,16 @@ class SessionController(
         vadSegmenter.reset()
 
         // Any unsent buffered audio OR previously evicted ring-buffer audio is surfaced explicitly (P1-2).
-        if ((pcmBuffer.isNotEmpty() || pcmBuffer.droppedChunks > sessionDroppedChunksStart) && finalizationError == null) {
+        val evictedMsThisSession = (pcmBuffer.evictedAudioMs - sessionEvictedMsStart).coerceAtLeast(0L)
+        val unsentMs = pcmBuffer.bufferedBytes / 32L
+        val unackedMs = if (negotiatedProtocolVersion >= 2) {
+            unackedAudio.sumOf { it.pcm16.size.toLong() } / 32L
+        } else {
+            0L
+        }
+        if ((pcmBuffer.isNotEmpty() || pcmBuffer.droppedChunks > sessionDroppedChunksStart || gatewayAudioGapCount > 0) &&
+            finalizationError == null
+        ) {
             finalizationError = "incomplete_finalization: audio was dropped or unsent during session"
         }
 
@@ -392,6 +414,17 @@ class SessionController(
         }
         sessionEndedSignal = null
 
+        val missingMs = evictedMsThisSession + unsentMs + if (negotiatedProtocolVersion >= 2 && lastAckedSeq < nextAudioSeq) {
+            unackedAudio.filter { it.audioSeq > lastAckedSeq }.sumOf { it.pcm16.size.toLong() } / 32L
+        } else {
+            0L
+        }
+        val deliveryStatus = if (finalizationError != null || missingMs > 0L || gatewayAudioGapCount > 0) {
+            "INCOMPLETE"
+        } else {
+            "COMPLETE"
+        }
+
         activeConnectionGeneration = 0L
         asrReady = false
         gatewayClient.disconnect()
@@ -400,11 +433,20 @@ class SessionController(
         tickJob?.cancel()
         tickJob = null
         pcmBuffer.clear()
+        unackedAudio.clear()
         cueArbiter.resetForNewSession()
 
         val ended = SessionLifecycleReducer.end(_uiState.value.session)
         interruptionSnapshot = interruptionSnapshot.copy(sessionState = ended)
-        persistSessionState(ended, endedAtMs = clockMs())
+        persistSessionState(
+            state = ended,
+            endedAtMs = clockMs(),
+            deliveryStatus = deliveryStatus,
+            lastCapturedSeq = nextAudioSeq,
+            lastAckedSeq = lastAckedSeq,
+            missingAudioMs = missingMs,
+            finalizationReason = finalizationError ?: "ok",
+        )
         _uiState.value = _uiState.value.copy(
             cueSlot = CueSlotState.Idle,
             captureState = CapturePipelineState.STOPPED,
@@ -455,13 +497,18 @@ class SessionController(
         // Advance monotonic session timeline base before resetting connection-relative ASR offset (P1-4).
         sessionTimelineBaseMs += connectionTransmittedStreamMs
         connectionTransmittedStreamMs = 0L
+        streamEpoch += 1
         asrReady = false
         onSessionReset?.invoke()
 
-        val handle: GatewayConnectionHandle = gatewayClient.connect(
+        // On reconnect, pass recent finalized utterances from Room so Gateway preserves turn context (U3).
+        val recentFinals = utteranceDao.listForSession(sessionId).filter { it.isFinal }.takeLast(8)
+        val handle: GatewayConnectionHandle = gatewayClient.connectV2(
             sessionId = sessionId,
             sellerProfile = activeSellerProfile,
             contextVersion = contextVersion,
+            streamEpoch = streamEpoch,
+            recentUtterances = recentFinals,
         )
         activeConnectionGeneration = handle.generation
         eventsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -500,7 +547,14 @@ class SessionController(
         vadSegmenter.reset()
         cueArbiter.resetForNewSession()
         pcmBuffer.clear()
+        unackedAudio.clear()
         sessionDroppedChunksStart = pcmBuffer.droppedChunks
+        sessionEvictedMsStart = pcmBuffer.evictedAudioMs
+        streamEpoch = 0
+        negotiatedProtocolVersion = 1
+        nextAudioSeq = 0L
+        lastAckedSeq = 0L
+        gatewayAudioGapCount = 0
         backoffPolicy.reset()
         telemetryByTrace.clear()
         utteranceTelemetryById.clear()
@@ -576,14 +630,15 @@ class SessionController(
                             activeSpanDeliveredFully = true
                         }
                         is SpeechEvent.Audio -> {
+                            val seq = ++nextAudioSeq
                             val sent = if (asrReady) {
-                                transmitAudioChunk(ev.pcm16, ev.startMs, ev.endMs, ev.sampleRateHz)
+                                transmitAudioChunk(ev.pcm16, ev.startMs, ev.endMs, ev.sampleRateHz, audioSeq = seq)
                             } else {
                                 false
                             }
                             if (!sent) {
                                 activeSpanDeliveredFully = false
-                                pcmBuffer.enqueue(ev.pcm16, ev.startMs, ev.endMs)
+                                pcmBuffer.enqueue(ev.pcm16, ev.startMs, ev.endMs, audioSeq = seq)
                                 _uiState.value = _uiState.value.copy(bufferedAudioBytes = pcmBuffer.bufferedBytes)
                             }
                         }
@@ -616,9 +671,20 @@ class SessionController(
         captureStartMs: Long,
         captureEndMs: Long,
         sampleRateHz: Int = 16000,
+        audioSeq: Long = 0L,
     ): Boolean {
-        val sent = gatewayClient.sendAudio(pcm16)
+        val sent = if (negotiatedProtocolVersion >= 2 && audioSeq > 0L) {
+            gatewayClient.sendSequencedAudio(streamEpoch, audioSeq, pcm16)
+        } else {
+            gatewayClient.sendAudio(pcm16)
+        }
         if (!sent) return false
+        if (negotiatedProtocolVersion >= 2 && audioSeq > 0L) {
+            unackedAudio.addLast(BufferedAudioChunk(pcm16, captureStartMs, captureEndMs, audioSeq))
+            while (unackedAudio.size > 128) {
+                unackedAudio.removeFirst()
+            }
+        }
         val bytesPerMs = maxOf((sampleRateHz * 2L) / 1000L, 1L)
         val durationMs = pcm16.size.toLong() / bytesPerMs
         val streamStart = connectionTransmittedStreamMs
@@ -632,13 +698,18 @@ class SessionController(
         return true
     }
 
-    private suspend fun transmitSegment(sessionId: String, segment: SpeechSegment): Boolean {
+    private suspend fun transmitSegment(
+        sessionId: String,
+        segment: SpeechSegment,
+        audioSeq: Long = 0L,
+    ): Boolean {
         val streamStart = connectionTransmittedStreamMs
         val sent = transmitAudioChunk(
             pcm16 = segment.pcm16,
             captureStartMs = segment.startMs,
             captureEndMs = segment.endMs,
             sampleRateHz = segment.sampleRateHz,
+            audioSeq = audioSeq,
         )
         if (!sent) return false
         onSpeechSegmentCaptured?.invoke(
@@ -669,6 +740,7 @@ class SessionController(
                     startMs = nextChunk.captureStartMs,
                     endMs = nextChunk.captureEndMs,
                 ),
+                audioSeq = nextChunk.audioSeq,
             )
             if (sent) {
                 pcmBuffer.removeFirst()
@@ -722,14 +794,38 @@ class SessionController(
                 )
             }
             is GatewayEvent.SessionAck -> {
+                negotiatedProtocolVersion = maxOf(1, event.protocolVersion)
                 asrReady = true
                 _uiState.value = _uiState.value.copy(transportState = TransportLinkState.ASR_READY)
                 flushBufferedAudio(scope, sessionId)
             }
+            is GatewayEvent.AudioAck -> {
+                if (event.ackedSeq > lastAckedSeq) {
+                    lastAckedSeq = event.ackedSeq
+                    while (unackedAudio.isNotEmpty() && unackedAudio.first().audioSeq <= lastAckedSeq) {
+                        unackedAudio.removeFirst()
+                    }
+                }
+            }
+            is GatewayEvent.AudioGap -> {
+                gatewayAudioGapCount += 1
+                _uiState.value = _uiState.value.copy(
+                    lastError = "audio_gap(${event.fromSeq}..${event.toSeq}): ${event.reason}",
+                )
+            }
             is GatewayEvent.Disconnected -> {
                 asrReady = false
+                // Re-queue v2 audio that passed local send() before Gateway sent audio_ack (U3).
+                if (negotiatedProtocolVersion >= 2 && unackedAudio.isNotEmpty()) {
+                    val toReplay = unackedAudio.toList().asReversed()
+                    unackedAudio.clear()
+                    for (chunk in toReplay) {
+                        pcmBuffer.prepend(chunk)
+                    }
+                }
                 _uiState.value = _uiState.value.copy(
                     connected = false,
+                    bufferedAudioBytes = pcmBuffer.bufferedBytes,
                     transportState = if (_uiState.value.session.status == SessionStatus.ACTIVE) {
                         TransportLinkState.DEGRADED
                     } else {
@@ -744,6 +840,12 @@ class SessionController(
                 }
             }
             is GatewayEvent.SessionEnded -> {
+                if (event.lastAckedSeq > lastAckedSeq) {
+                    lastAckedSeq = event.lastAckedSeq
+                }
+                if (event.audioGapCount > gatewayAudioGapCount) {
+                    gatewayAudioGapCount = event.audioGapCount
+                }
                 if (event.sessionId.isEmpty() || event.sessionId == sessionId) {
                     sessionEndedSignal?.complete(Unit)
                 }
@@ -859,7 +961,15 @@ class SessionController(
         }
     }
 
-    private suspend fun persistSessionState(state: SessionState, endedAtMs: Long? = null) {
+    private suspend fun persistSessionState(
+        state: SessionState,
+        endedAtMs: Long? = null,
+        deliveryStatus: String? = null,
+        lastCapturedSeq: Long? = null,
+        lastAckedSeq: Long? = null,
+        missingAudioMs: Long? = null,
+        finalizationReason: String? = null,
+    ) {
         _uiState.value = _uiState.value.copy(
             session = state,
             canManuallyResume = interruptionSnapshot.canManuallyResume,
@@ -872,6 +982,11 @@ class SessionController(
                 pauseReason = state.pauseReason.name,
                 endedAtMs = endedAtMs ?: existing.endedAtMs,
                 contextVersion = state.contextVersion,
+                deliveryStatus = deliveryStatus ?: existing.deliveryStatus,
+                lastCapturedSeq = lastCapturedSeq ?: existing.lastCapturedSeq,
+                lastAckedSeq = lastAckedSeq ?: existing.lastAckedSeq,
+                missingAudioMs = missingAudioMs ?: existing.missingAudioMs,
+                finalizationReason = finalizationReason ?: existing.finalizationReason,
             ),
         )
     }

@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+V2_AUDIO_MAGIC = b"TCQ2"
+V2_AUDIO_HEADER_STRUCT = struct.Struct(">4sIQI")
+V2_AUDIO_HEADER_SIZE = V2_AUDIO_HEADER_STRUCT.size  # 20 bytes
+
+
+@dataclass(frozen=True)
+class DecodedAudioFrame:
+    is_v2: bool
+    stream_epoch: int
+    audio_seq: int
+    sample_count: int
+    pcm_bytes: bytes
+
+
+def encode_v2_audio_frame(stream_epoch: int, audio_seq: int, pcm_bytes: bytes) -> bytes:
+    """Encode a 20-byte big-endian TCQ2 header followed by raw 16-bit mono PCM."""
+    sample_count = len(pcm_bytes) // 2
+    header = V2_AUDIO_HEADER_STRUCT.pack(
+        V2_AUDIO_MAGIC,
+        max(0, stream_epoch),
+        max(0, audio_seq),
+        sample_count,
+    )
+    return header + pcm_bytes
+
+
+def parse_binary_audio_frame(raw: bytes) -> DecodedAudioFrame:
+    """Decode a v2 sequenced binary audio frame, falling back seamlessly to raw v1 PCM."""
+    if len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
+        _magic, stream_epoch, audio_seq, sample_count = V2_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
+        pcm = raw[V2_AUDIO_HEADER_SIZE:]
+        return DecodedAudioFrame(
+            is_v2=True,
+            stream_epoch=stream_epoch,
+            audio_seq=audio_seq,
+            sample_count=sample_count,
+            pcm_bytes=pcm,
+        )
+    return DecodedAudioFrame(
+        is_v2=False,
+        stream_epoch=0,
+        audio_seq=0,
+        sample_count=len(raw) // 2,
+        pcm_bytes=raw,
+    )

@@ -13,6 +13,11 @@ data class SessionEntity(
     val startedAtMs: Long,
     val endedAtMs: Long? = null,
     val contextVersion: Int = 1,
+    val deliveryStatus: String = "COMPLETE",
+    val lastCapturedSeq: Long = 0L,
+    val lastAckedSeq: Long = 0L,
+    val missingAudioMs: Long = 0L,
+    val finalizationReason: String = "",
 )
 
 @Entity(

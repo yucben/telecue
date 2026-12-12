@@ -22,6 +22,7 @@ from telecue_gateway.domain import (
 from telecue_gateway.fast_cue import FastCueConfig, FastCueCoordinator
 from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
 from telecue_gateway.privacy import PrivacySafeLogger
+from telecue_gateway.protocol import DecodedAudioFrame, parse_binary_audio_frame
 from telecue_gateway.review import (
     MarkdownExportRequest,
     SellerReviewRequest,
@@ -159,6 +160,11 @@ def create_app(
         first_unfinalized_audio_ts_ms: int | None = None
         pending_tasks: set[asyncio.Task[None]] = set()
         session_end_requested = False
+        protocol_version = 1
+        stream_epoch = 0
+        last_acked_seq = 0
+        audio_gap_count = 0
+        audio_write_queue: asyncio.Queue[DecodedAudioFrame | None] = asyncio.Queue(maxsize=32)
 
         safe_logger.log("ws_session_connected", session_id=session_id)
 
@@ -179,6 +185,33 @@ def create_app(
                 await websocket.close(code=1011, reason=event_name)
             except Exception:
                 pass
+
+        async def pump_audio_writes() -> None:
+            nonlocal last_acked_seq
+            try:
+                while True:
+                    frame = await audio_write_queue.get()
+                    if frame is None:
+                        break
+                    if frame.pcm_bytes:
+                        await asr_stream.send_audio(frame.pcm_bytes)
+                    if frame.is_v2 and frame.audio_seq > last_acked_seq:
+                        last_acked_seq = frame.audio_seq
+                        await send_json(
+                            {
+                                "type": "audio_ack",
+                                "stream_epoch": frame.stream_epoch,
+                                "acked_seq": last_acked_seq,
+                            }
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await fail_asr_session(
+                    "asr_send_failed",
+                    type(exc).__name__,
+                    "Failed to forward PCM frame to ASR",
+                )
 
         async def pump_asr() -> None:
             nonlocal first_unfinalized_audio_ts_ms, active_partial
@@ -250,6 +283,7 @@ def create_app(
                 )
 
         asr_task = asyncio.create_task(pump_asr())
+        audio_writer_task = asyncio.create_task(pump_audio_writes())
 
         try:
             while not asr_failed:
@@ -258,23 +292,30 @@ def create_app(
                     break
 
                 if raw_message.get("bytes") is not None:
-                    pcm_bytes: bytes = raw_message["bytes"]
+                    decoded_frame = parse_binary_audio_frame(raw_message["bytes"])
                     if first_unfinalized_audio_ts_ms is None:
                         first_unfinalized_audio_ts_ms = int(time.time() * 1000)
                     safe_logger.log(
                         "audio_chunk_received",
                         session_id=session_id,
-                        byte_len=len(pcm_bytes),
+                        byte_len=len(decoded_frame.pcm_bytes),
                     )
-                    try:
-                        await asr_stream.send_audio(pcm_bytes)
-                    except Exception as exc:
-                        await fail_asr_session(
-                            "asr_send_failed",
-                            type(exc).__name__,
-                            "Failed to forward PCM frame to ASR",
-                        )
+                    if audio_writer_task.done():
                         break
+                    if audio_write_queue.full():
+                        audio_gap_count += 1
+                        if decoded_frame.is_v2:
+                            await send_json(
+                                {
+                                    "type": "audio_gap",
+                                    "stream_epoch": decoded_frame.stream_epoch,
+                                    "from_seq": decoded_frame.audio_seq,
+                                    "to_seq": decoded_frame.audio_seq,
+                                    "reason": "gateway_backpressure",
+                                }
+                            )
+                        continue
+                    audio_write_queue.put_nowait(decoded_frame)
                     continue
 
                 text_payload = raw_message.get("text")
@@ -298,8 +339,19 @@ def create_app(
                 msg_type = msg.get("type")
                 if msg_type == "session_start":
                     try:
+                        if "protocol_version" in msg:
+                            protocol_version = max(1, min(2, int(msg["protocol_version"])))
+                        if "stream_epoch" in msg:
+                            stream_epoch = max(0, int(msg["stream_epoch"]))
                         if "seller_profile" in msg and msg["seller_profile"] is not None:
                             seller_profile = SellerProfile.model_validate(msg["seller_profile"])
+                        if "recent_utterances" in msg and msg["recent_utterances"] is not None:
+                            restored = [
+                                Utterance.model_validate(item)
+                                for item in list(msg["recent_utterances"])[-12:]
+                            ]
+                            if restored and not recent_utterances:
+                                recent_utterances.extend(restored)
                         if "context_version" in msg:
                             await coordinator.update_context_version(
                                 int(msg["context_version"]),
@@ -311,17 +363,25 @@ def create_app(
                             {
                                 "type": "error",
                                 "code": "invalid_session_start",
-                                "message": "Invalid seller_profile or context_version",
+                                "message": "Invalid session_start payload",
                             }
                         )
                         continue
-                    await send_json(
-                        {
-                            "type": "session_ack",
-                            "session_id": session_id,
-                            "context_version": coordinator.current_context_version,
-                        }
-                    )
+                    ack_payload: dict[str, Any] = {
+                        "type": "session_ack",
+                        "session_id": session_id,
+                        "context_version": coordinator.current_context_version,
+                    }
+                    if protocol_version >= 2:
+                        ack_payload["protocol_version"] = protocol_version
+                        ack_payload["stream_epoch"] = stream_epoch
+                        ack_payload["capabilities"] = [
+                            "audio_sequence",
+                            "cumulative_ack",
+                            "asr_revision",
+                            "reconnect_context",
+                        ]
+                    await send_json(ack_payload)
 
                 elif msg_type == "context_update":
                     try:
@@ -383,12 +443,25 @@ def create_app(
 
                 elif msg_type == "session_end":
                     session_end_requested = True
-                    await asr_stream.finish()
-                    await asr_task
+                    # Cancel in-flight live cue first so a 3.5s LLM call never stalls session finalization (U3).
+                    await coordinator.shutdown()
+                    if not audio_writer_task.done():
+                        await audio_write_queue.put(None)
+                        await audio_writer_task
+                    if not asr_failed:
+                        await asr_stream.finish()
+                        await asr_task
                     if pending_tasks:
                         await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                     if not asr_failed:
-                        await send_json({"type": "session_ended", "session_id": session_id})
+                        ended_payload: dict[str, Any] = {
+                            "type": "session_ended",
+                            "session_id": session_id,
+                        }
+                        if protocol_version >= 2:
+                            ended_payload["last_acked_seq"] = last_acked_seq
+                            ended_payload["audio_gap_count"] = audio_gap_count
+                        await send_json(ended_payload)
                     break
                 else:
                     await send_json(
@@ -402,6 +475,12 @@ def create_app(
             pass
         finally:
             await coordinator.shutdown()
+            if not audio_writer_task.done():
+                audio_writer_task.cancel()
+                try:
+                    await audio_writer_task
+                except asyncio.CancelledError:
+                    pass
             if not asr_task.done():
                 asr_task.cancel()
                 try:

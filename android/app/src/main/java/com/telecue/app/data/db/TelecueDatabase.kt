@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -14,7 +16,7 @@ import androidx.room.RoomDatabase
         ShadowLogEntity::class,
         SessionReviewEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class TelecueDatabase : RoomDatabase() {
@@ -26,11 +28,23 @@ abstract class TelecueDatabase : RoomDatabase() {
     abstract fun sessionReviewDao(): SessionReviewDao
 
     companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN deliveryStatus TEXT NOT NULL DEFAULT 'COMPLETE'")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN lastCapturedSeq INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN lastAckedSeq INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN missingAudioMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sessions ADD COLUMN finalizationReason TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun build(context: Context): TelecueDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 TelecueDatabase::class.java,
                 "telecue.db",
-            ).build()
+            )
+                .addMigrations(MIGRATION_1_2)
+                .build()
     }
 }
