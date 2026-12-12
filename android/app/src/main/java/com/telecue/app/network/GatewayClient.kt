@@ -124,6 +124,12 @@ interface GatewayClient {
         sendAudio(pcm16)
 
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
+    suspend fun triggerAutoCue(
+        traceId: String,
+        triggerUtteranceId: String?,
+        contextVersion: Int,
+        mode: String = "auto_shadow",
+    ) {}
     suspend fun updateContextVersion(contextVersion: Int)
     suspend fun updateSellerProfile(profile: SellerProfile) {}
     suspend fun endSession()
@@ -392,6 +398,22 @@ class OkHttpGatewayClient(
             put("trace_id", traceId)
             if (triggerUtteranceId != null) put("trigger_utterance_id", triggerUtteranceId)
             put("context_version", contextVersion)
+        }.toString()
+        socket?.send(payload)
+    }
+
+    override suspend fun triggerAutoCue(
+        traceId: String,
+        triggerUtteranceId: String?,
+        contextVersion: Int,
+        mode: String,
+    ) {
+        val payload = buildJsonObject {
+            put("type", "auto_cue")
+            put("trace_id", traceId)
+            if (triggerUtteranceId != null) put("trigger_utterance_id", triggerUtteranceId)
+            put("context_version", contextVersion)
+            put("mode", mode)
         }.toString()
         socket?.send(payload)
     }

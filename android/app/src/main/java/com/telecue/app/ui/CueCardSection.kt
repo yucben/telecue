@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.telecue.app.cue.CueSlotState
 import com.telecue.app.cue.LiveCue
+import com.telecue.app.domain.AssistedSuggestion
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueFeedback
 import com.telecue.app.ui.theme.AccentAmber
@@ -52,6 +53,8 @@ fun GlanceableCueSection(
     onFeedback: (CueFeedback) -> Unit,
     onCueDisplayed: (String) -> Unit = {},
     onAdvanceTopic: (() -> Unit)? = null,
+    assistedSuggestion: AssistedSuggestion? = null,
+    onExpandAssisted: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -115,6 +118,20 @@ fun GlanceableCueSection(
                     onSwipeDismiss = onSwipeDismiss,
                     onToggleBookmark = onToggleBookmark,
                     onFeedback = onFeedback,
+                )
+            }
+        }
+
+        if (assistedSuggestion != null && slotState == CueSlotState.Idle && onExpandAssisted != null) {
+            OutlinedButton(
+                onClick = onExpandAssisted,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(
+                    text = "检测到潜在盲区（${assistedSuggestion.topicKey}）· 点击展开提词",
+                    color = AccentAmber,
+                    fontSize = 13.sp,
                 )
             }
         }

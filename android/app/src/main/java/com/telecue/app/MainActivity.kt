@@ -274,6 +274,12 @@ fun TelecueShellScreen(
                                 container.sessionController.advanceTopicContext()
                             }
                         },
+                        assistedSuggestion = liveUi.assistedSuggestion,
+                        onExpandAssisted = {
+                            container.appScope.launch {
+                                container.sessionController.expandAssistedSuggestion()
+                            }
+                        },
                     )
                     Text(
                         text = "商业事实护栏：${sellerProfile.pricingBoundaries.firstOrNull() ?: "未配置"}",

@@ -53,6 +53,35 @@ enum class CueSource {
     AUTO_LIVE,
 }
 
+enum class AutoGateMode {
+    SHADOW,
+    ASSISTED,
+    AUTO_LIVE,
+}
+
+data class SpeakerObservation(
+    val utteranceId: String,
+    val predictedRole: SpeakerRole,
+    val similarity: Float,
+    val voicedDurationMs: Long,
+    val modelVersion: String = "spectral-v1",
+    val reason: String,
+)
+
+data class SpeakerDecision(
+    val utteranceId: String,
+    val effectiveRole: SpeakerRole,
+    val decisionSource: String = "acoustic_auto",
+    val confirmedByOwner: Boolean = false,
+)
+
+data class AssistedSuggestion(
+    val utteranceId: String,
+    val topicKey: String,
+    val reason: String,
+    val detectedAtMs: Long,
+)
+
 enum class CueFeedback {
     NONE,
     UP,

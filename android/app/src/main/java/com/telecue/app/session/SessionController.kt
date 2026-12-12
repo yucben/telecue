@@ -18,6 +18,8 @@ import com.telecue.app.data.db.SessionDao
 import com.telecue.app.data.db.SessionEntity
 import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.data.db.UtteranceEntity
+import com.telecue.app.domain.AssistedSuggestion
+import com.telecue.app.domain.AutoGateMode
 import com.telecue.app.domain.CapturePipelineState
 import com.telecue.app.domain.CueFeedback
 import com.telecue.app.domain.PauseReason
@@ -26,7 +28,9 @@ import com.telecue.app.domain.SellerProfile
 import com.telecue.app.domain.SessionLifecycleReducer
 import com.telecue.app.domain.SessionState
 import com.telecue.app.domain.SessionStatus
+import com.telecue.app.domain.SpeakerRole
 import com.telecue.app.domain.TransportLinkState
+import com.telecue.app.shadow.ShadowProcessingOutcome
 import com.telecue.app.network.BoundedPcmRingBuffer
 import com.telecue.app.network.BufferedAudioChunk
 import com.telecue.app.network.ExponentialBackoffPolicy
@@ -80,6 +84,8 @@ data class LiveSessionUiState(
     val lastUtteranceId: String? = null,
     val canManuallyResume: Boolean = true,
     val recoveredPausedSessionId: String? = null,
+    val autoGateMode: AutoGateMode = AutoGateMode.SHADOW,
+    val assistedSuggestion: AssistedSuggestion? = null,
     val lastError: String? = null,
 )
 
@@ -249,12 +255,70 @@ class SessionController(
         if (scratch.utteranceEndMs == null) scratch.utteranceEndMs = uttMeta?.captureEndMs ?: lastCaptureEndMs
         if (scratch.asrFinalMs == null) scratch.asrFinalMs = uttMeta?.asrFinalMs
         cueArbiter.startLoading(traceId, current.contextVersion, nowMs)
-        _uiState.value = _uiState.value.copy(cueSlot = cueArbiter.slotState)
+        _uiState.value = _uiState.value.copy(
+            cueSlot = cueArbiter.slotState,
+            assistedSuggestion = null,
+        )
         gatewayClient.triggerManualCue(
             traceId = traceId,
             triggerUtteranceId = triggerUttId,
             contextVersion = current.contextVersion,
         )
+    }
+
+    fun setAutoGateMode(mode: AutoGateMode) {
+        _uiState.value = _uiState.value.copy(
+            autoGateMode = mode,
+            assistedSuggestion = if (mode == AutoGateMode.SHADOW) null else _uiState.value.assistedSuggestion,
+        )
+    }
+
+    /**
+     * Tiered auto-gating handler (U5):
+     * - SHADOW: log only, zero UI or Gateway auto-live side effect.
+     * - ASSISTED: show lightweight non-intrusive expandable chip without hijacking active Cue.
+     * - AUTO_LIVE: trigger auto_live Cue only when non-Owner speech signals a blind spot/objection
+     *   and no manual rescue is currently loading.
+     */
+    suspend fun handleShadowOutcome(outcome: ShadowProcessingOutcome) {
+        val ui = _uiState.value
+        if (ui.session.status != SessionStatus.ACTIVE) return
+        if (!outcome.gate.wouldTrigger) return
+        // Suppress automatic triggers when acoustic decision identifies Owner speaking.
+        if (outcome.decision.effectiveRole == SpeakerRole.OWNER) return
+
+        when (ui.autoGateMode) {
+            AutoGateMode.SHADOW -> Unit
+            AutoGateMode.ASSISTED -> {
+                _uiState.value = ui.copy(
+                    assistedSuggestion = AssistedSuggestion(
+                        utteranceId = outcome.utteranceId,
+                        topicKey = outcome.gate.topicKey,
+                        reason = outcome.gate.reason,
+                        detectedAtMs = clockMs(),
+                    ),
+                )
+            }
+            AutoGateMode.AUTO_LIVE -> {
+                if (ui.cueSlot is CueSlotState.Loading) return
+                val traceId = "tr_auto_${UUID.randomUUID().toString().take(8)}"
+                gatewayClient.triggerAutoCue(
+                    traceId = traceId,
+                    triggerUtteranceId = outcome.utteranceId,
+                    contextVersion = ui.session.contextVersion,
+                    mode = "auto_live",
+                )
+            }
+        }
+    }
+
+    suspend fun expandAssistedSuggestion() {
+        val suggestion = _uiState.value.assistedSuggestion ?: return
+        _uiState.value = _uiState.value.copy(
+            assistedSuggestion = null,
+            lastUtteranceId = suggestion.utteranceId,
+        )
+        triggerManualRescue()
     }
 
     /**

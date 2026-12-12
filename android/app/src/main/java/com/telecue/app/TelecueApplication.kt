@@ -100,7 +100,12 @@ class TelecueAppContainer(private val appContext: Context) {
         computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },
         onSpeechSegmentCaptured = { _, segment -> shadowCoordinator.recordSpeechSegment(segment) },
-        onUtterancePersisted = { utterance -> shadowCoordinator.processUtteranceInShadow(utterance) },
+        onUtterancePersisted = { utterance ->
+            val outcome = shadowCoordinator.processUtteranceInShadow(utterance)
+            appScope.launch {
+                sessionController.handleShadowOutcome(outcome)
+            }
+        },
     )
 
     val sessionRuntime: SessionRuntime = SessionRuntime(

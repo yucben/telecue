@@ -31,8 +31,15 @@ class FastCueConfig:
     cue_ttl_ms: int = 15000
 
 
+_SOURCE_PRIORITY: dict[CueSource, int] = {
+    "auto_shadow": 1,
+    "auto_live": 2,
+    "manual": 3,
+}
+
+
 class FastCueCoordinator:
-    """Single-flight fast-cue coordinator with hard deadlines and context-version cancellation."""
+    """Single-flight fast-cue coordinator with hard deadlines, priority guard, and context cancellation."""
 
     def __init__(
         self,
@@ -49,6 +56,7 @@ class FastCueCoordinator:
         self._current_profile_revision: int = 1
         self._active_task: asyncio.Task[None] | None = None
         self._active_trace_id: str | None = None
+        self._active_source: CueSource | None = None
 
     @property
     def current_context_version(self) -> int:
@@ -119,12 +127,32 @@ class FastCueCoordinator:
             )
             return asyncio.create_task(asyncio.sleep(0))
 
+        incoming_source = request.resolved_source()
+        # Strict source priority (U5): Manual Rescue > Auto Live > Shadow.
+        # An automatic request MUST NEVER cancel an in-flight manual rescue request.
+        if (
+            self._active_task is not None
+            and not self._active_task.done()
+            and self._active_source is not None
+            and _SOURCE_PRIORITY[incoming_source] < _SOURCE_PRIORITY[self._active_source]
+        ):
+            await send_json(
+                {
+                    "type": "cue_cancelled",
+                    "trace_id": request.trace_id,
+                    "reason": "preempted_by_higher_priority_request",
+                    "context_version": self._current_context_version,
+                }
+            )
+            return asyncio.create_task(asyncio.sleep(0))
+
         await self._cancel_active(
             session_id=request.session_id,
             reason="superseded_by_new_request",
             send_json=send_json,
         )
         self._active_trace_id = request.trace_id
+        self._active_source = incoming_source
         task = asyncio.create_task(self._run_fast_cue(request, send_json))
         self._active_task = task
         return task
@@ -138,6 +166,7 @@ class FastCueCoordinator:
                 pass
         self._active_task = None
         self._active_trace_id = None
+        self._active_source = None
 
     async def _cancel_active(
         self,
@@ -154,6 +183,7 @@ class FastCueCoordinator:
                 pass
             self._active_task = None
             self._active_trace_id = None
+            self._active_source = None
             now_ms = self._clock_ms()
             telemetry = LatencyTelemetry(
                 trace_id=stale_trace,
@@ -193,7 +223,7 @@ class FastCueCoordinator:
         topic_key = "general"
         category: CueCategory = "blind_spot_rescue"
         priority = 80 if request.manual_trigger else 50
-        source: CueSource = "manual" if request.manual_trigger else "auto_shadow"
+        source: CueSource = request.resolved_source()
 
         try:
             async with asyncio.timeout(self._config.deadline_ms / 1000.0):

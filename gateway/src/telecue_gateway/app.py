@@ -440,6 +440,12 @@ def create_app(
                         )
                         continue
                     is_manual = msg_type == "manual_cue"
+                    raw_mode = str(msg.get("mode") or "").strip().lower()
+                    cue_source = (
+                        "manual"
+                        if is_manual
+                        else ("auto_live" if raw_mode == "auto_live" else "auto_shadow")
+                    )
                     context_utterances = list(recent_utterances)
                     # Allow manual rescue to inspect the latest stable in-flight partial without polluting finals (U1).
                     if (
@@ -462,6 +468,7 @@ def create_app(
                         seller_profile=seller_profile,
                         context_version=ctx_ver,
                         manual_trigger=is_manual,
+                        cue_source=cue_source,
                     )
                     task = await coordinator.trigger_cue(req, send_json=send_json)
                     pending_tasks.add(task)

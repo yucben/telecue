@@ -83,3 +83,9 @@ class CueGenerationRequest(BaseModel):
     seller_profile: SellerProfile = Field(default_factory=SellerProfile)
     context_version: int = Field(ge=0)
     manual_trigger: bool = True
+    cue_source: CueSource | None = None
+
+    def resolved_source(self) -> CueSource:
+        if self.cue_source is not None:
+            return self.cue_source
+        return "manual" if self.manual_trigger else "auto_shadow"
