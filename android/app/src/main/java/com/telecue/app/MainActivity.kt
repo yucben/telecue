@@ -216,24 +216,19 @@ fun TelecueShellScreen(
                         onStart = {
                             onEnsurePermissions {
                                 container.appScope.launch {
-                                    if (container.startExclusiveSession()) {
-                                        TelecueListeningService.startFromVisibleUi(context)
-                                    }
+                                    container.startExclusiveSession()
                                 }
                             }
                         },
                         onPause = {
                             container.appScope.launch {
                                 container.pauseExclusiveSession()
-                                TelecueListeningService.stop(context)
                             }
                         },
                         onResume = {
                             onEnsurePermissions {
                                 container.appScope.launch {
-                                    if (container.resumeExclusiveSession()) {
-                                        TelecueListeningService.startFromVisibleUi(context)
-                                    }
+                                    container.resumeExclusiveSession()
                                 }
                             }
                         },
@@ -241,7 +236,6 @@ fun TelecueShellScreen(
                             val endedId = liveUi.session.sessionId
                             container.appScope.launch {
                                 container.endExclusiveSession()
-                                TelecueListeningService.stop(context)
                                 selectedReviewSessionId = endedId
                                 activeTab = TelecueTab.REVIEW
                             }

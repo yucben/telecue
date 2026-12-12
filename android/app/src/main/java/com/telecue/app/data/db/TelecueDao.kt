@@ -16,6 +16,9 @@ interface SessionDao {
 
     @Query("SELECT * FROM sessions ORDER BY startedAtMs DESC")
     fun observeAll(): Flow<List<SessionEntity>>
+
+    @Query("SELECT * FROM sessions WHERE status = :status ORDER BY startedAtMs DESC")
+    suspend fun listByStatus(status: String): List<SessionEntity>
 }
 
 @Dao

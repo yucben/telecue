@@ -8,11 +8,14 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 data class AudioFrame(
     val pcm16: ByteArray,
@@ -52,6 +55,8 @@ interface AudioStreamSource {
     val sourceName: String
     val activeAudioSessionId: Int?
         get() = null
+    val droppedFrameCount: Long
+        get() = 0L
 
     fun capture(config: AudioCaptureConfig = AudioCaptureConfig()): Flow<AudioFrame>
     fun stop()
@@ -69,8 +74,13 @@ class BuiltInMicAudioStreamSource(
     @Volatile
     private var activeRecord: AudioRecord? = null
 
+    private val droppedFrames = AtomicLong(0L)
+
     override val activeAudioSessionId: Int?
         get() = activeRecord?.audioSessionId
+
+    override val droppedFrameCount: Long
+        get() = droppedFrames.get()
 
     @SuppressLint("MissingPermission")
     override fun capture(config: AudioCaptureConfig): Flow<AudioFrame> = callbackFlow {
@@ -105,13 +115,16 @@ class BuiltInMicAudioStreamSource(
                 val read = record.read(readBuf, 0, readBuf.size)
                 if (read > 0) {
                     val copy = readBuf.copyOf(read)
-                    trySend(
+                    val result = trySend(
                         AudioFrame(
                             pcm16 = copy,
                             timestampMs = System.currentTimeMillis(),
                             sampleRateHz = config.sampleRateHz,
                         ),
                     )
+                    if (result.isFailure) {
+                        droppedFrames.incrementAndGet()
+                    }
                 }
             }
         }

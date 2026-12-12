@@ -15,6 +15,26 @@ enum class PauseReason {
     SYSTEM_INTERRUPTED,
 }
 
+enum class CapturePipelineState {
+    STOPPED,
+    STARTING,
+    CAPTURING,
+    SILENCED,
+}
+
+enum class TransportLinkState {
+    OFFLINE,
+    CONNECTING,
+    ASR_READY,
+    DEGRADED,
+}
+
+enum class PowerMode {
+    ACTIVE_SPEECH,
+    QUIET,
+    LONG_IDLE,
+}
+
 enum class SpeakerRole {
     OWNER,
     INTERLOCUTOR,

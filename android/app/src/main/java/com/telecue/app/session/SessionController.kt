@@ -18,20 +18,25 @@ import com.telecue.app.data.db.SessionDao
 import com.telecue.app.data.db.SessionEntity
 import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.data.db.UtteranceEntity
+import com.telecue.app.domain.CapturePipelineState
 import com.telecue.app.domain.CueFeedback
 import com.telecue.app.domain.PauseReason
+import com.telecue.app.domain.PowerMode
 import com.telecue.app.domain.SellerProfile
 import com.telecue.app.domain.SessionLifecycleReducer
 import com.telecue.app.domain.SessionState
 import com.telecue.app.domain.SessionStatus
+import com.telecue.app.domain.TransportLinkState
 import com.telecue.app.network.BoundedPcmRingBuffer
 import com.telecue.app.network.ExponentialBackoffPolicy
 import com.telecue.app.network.GatewayClient
 import com.telecue.app.network.GatewayConnectionHandle
 import com.telecue.app.network.GatewayEvent
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +44,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -63,11 +69,16 @@ data class UtteranceTelemetry(
 data class LiveSessionUiState(
     val session: SessionState = SessionState(),
     val cueSlot: CueSlotState = CueSlotState.Idle,
+    val captureState: CapturePipelineState = CapturePipelineState.STOPPED,
+    val transportState: TransportLinkState = TransportLinkState.OFFLINE,
+    val powerMode: PowerMode = PowerMode.QUIET,
     val connected: Boolean = false,
     val reconnecting: Boolean = false,
     val bufferedAudioBytes: Int = 0,
+    val droppedAudioFrames: Long = 0L,
     val lastUtteranceId: String? = null,
     val canManuallyResume: Boolean = true,
+    val recoveredPausedSessionId: String? = null,
     val lastError: String? = null,
 )
 
@@ -89,6 +100,9 @@ class SessionController(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val endSessionFlushTimeoutMs: Long = 1_500L,
     private val tickIntervalMs: Long = 250L,
+    private val quietPowerThresholdMs: Long = 5_000L,
+    private val longIdlePowerThresholdMs: Long = 120_000L,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
     private val onSessionReset: (() -> Unit)? = null,
     private val onSpeechSegmentCaptured: (suspend (String, SpeechSegment) -> Unit)? = null,
     private val onUtterancePersisted: (suspend (UtteranceEntity) -> Unit)? = null,
@@ -112,11 +126,49 @@ class SessionController(
     private var sessionTimelineBaseMs: Long = 0L
     private var activeSpanStreamStartMs: Long? = null
     private var activeSpanDeliveredFully: Boolean = true
+    private var lastSpeechActivityMs: Long = 0L
 
     private var eventsJob: Job? = null
     private var audioJob: Job? = null
     private var reconnectJob: Job? = null
     private var tickJob: Job? = null
+
+    /**
+     * Crash/process-restart recovery (U2): transitions any orphaned ACTIVE Room sessions to PAUSED
+     * (SYSTEM_INTERRUPTED) and NEVER silently re-opens the microphone.
+     */
+    suspend fun recoverOrphanedActiveSessions(): String? {
+        val orphans = sessionDao.listByStatus(SessionStatus.ACTIVE.name)
+        if (orphans.isEmpty()) return null
+        val latest = orphans.first()
+        for (orphan in orphans) {
+            sessionDao.upsert(
+                orphan.copy(
+                    status = SessionStatus.PAUSED.name,
+                    pauseReason = PauseReason.SYSTEM_INTERRUPTED.name,
+                ),
+            )
+        }
+        if (_uiState.value.session.status == SessionStatus.IDLE) {
+            val recoveredState = SessionState(
+                sessionId = latest.sessionId,
+                status = SessionStatus.PAUSED,
+                pauseReason = PauseReason.SYSTEM_INTERRUPTED,
+                contextVersion = latest.contextVersion,
+                startedAtMs = latest.startedAtMs,
+            )
+            interruptionSnapshot = interruptionSnapshot.copy(sessionState = recoveredState)
+            _uiState.value = _uiState.value.copy(
+                session = recoveredState,
+                captureState = CapturePipelineState.STOPPED,
+                transportState = TransportLinkState.OFFLINE,
+                powerMode = PowerMode.QUIET,
+                recoveredPausedSessionId = latest.sessionId,
+                lastError = "recovered_after_restart: session paused safely awaiting manual resume",
+            )
+        }
+        return latest.sessionId
+    }
 
     suspend fun startSession(
         scope: CoroutineScope,
@@ -149,17 +201,30 @@ class SessionController(
         _uiState.value = LiveSessionUiState(
             session = initialSession,
             cueSlot = cueArbiter.slotState,
+            captureState = if (initialSession.status == SessionStatus.ACTIVE) {
+                CapturePipelineState.STARTING
+            } else {
+                CapturePipelineState.SILENCED
+            },
+            transportState = if (initialSession.status == SessionStatus.ACTIVE) {
+                TransportLinkState.CONNECTING
+            } else {
+                TransportLinkState.OFFLINE
+            },
+            powerMode = PowerMode.QUIET,
             connected = false,
             reconnecting = false,
             bufferedAudioBytes = 0,
+            droppedAudioFrames = audioSource.droppedFrameCount,
             lastUtteranceId = null,
             canManuallyResume = interruptionSnapshot.canManuallyResume,
+            recoveredPausedSessionId = null,
             lastError = null,
         )
 
         val profile = sellerProfileRepository.loadOrDefault()
         activeSellerProfile = profile
-        startArbiterTickLoop(scope)
+        lastSpeechActivityMs = nowMs
         if (initialSession.status == SessionStatus.ACTIVE) {
             openScopedConnection(scope, sessionId, initialSession.contextVersion)
             startAudioPump(scope, sessionId)
@@ -213,9 +278,15 @@ class SessionController(
         interruptionSnapshot = interruptionSnapshot.copy(sessionState = updated)
         audioJob?.cancel()
         audioJob = null
+        tickJob?.cancel()
+        tickJob = null
         audioSource.stop()
         // Clear pending VAD frames without resetting ASR stream offset while socket stays open.
         vadSegmenter.clearPendingBuffers()
+        _uiState.value = _uiState.value.copy(
+            captureState = CapturePipelineState.STOPPED,
+            powerMode = PowerMode.QUIET,
+        )
         persistSessionState(updated)
     }
 
@@ -227,8 +298,14 @@ class SessionController(
         ) {
             audioJob?.cancel()
             audioJob = null
+            tickJob?.cancel()
+            tickJob = null
             audioSource.stop()
             vadSegmenter.clearPendingBuffers()
+            _uiState.value = _uiState.value.copy(
+                captureState = CapturePipelineState.SILENCED,
+                powerMode = PowerMode.QUIET,
+            )
         }
         persistSessionState(nextSnap.sessionState)
     }
@@ -330,6 +407,9 @@ class SessionController(
         persistSessionState(ended, endedAtMs = clockMs())
         _uiState.value = _uiState.value.copy(
             cueSlot = CueSlotState.Idle,
+            captureState = CapturePipelineState.STOPPED,
+            transportState = TransportLinkState.OFFLINE,
+            powerMode = PowerMode.QUIET,
             connected = false,
             reconnecting = false,
             bufferedAudioBytes = 0,
@@ -432,23 +512,63 @@ class SessionController(
         onSessionReset?.invoke()
     }
 
-    private fun startArbiterTickLoop(scope: CoroutineScope) {
-        tickJob?.cancel()
+    /**
+     * Demand-driven arbiter tick loop (U2): only schedules ticks while a Cue is actively Loading
+     * or Showing so Idle/Paused sessions burn zero timer wakeups.
+     */
+    private fun ensureArbiterTickIfNeeded(scope: CoroutineScope) {
         if (tickIntervalMs <= 0L) return
+        if (cueArbiter.slotState == CueSlotState.Idle || _uiState.value.session.status != SessionStatus.ACTIVE) {
+            tickJob?.cancel()
+            tickJob = null
+            return
+        }
+        if (tickJob?.isActive == true) return
         tickJob = scope.launch {
-            while (isActive) {
+            while (isActive &&
+                cueArbiter.slotState != CueSlotState.Idle &&
+                _uiState.value.session.status == SessionStatus.ACTIVE
+            ) {
                 delay(tickIntervalMs)
                 runArbiterTickOnce()
             }
+            tickJob = null
+        }
+    }
+
+    private fun updatePowerMode(nowMs: Long, speechDetected: Boolean) {
+        if (speechDetected) {
+            lastSpeechActivityMs = nowMs
+            if (_uiState.value.powerMode != PowerMode.ACTIVE_SPEECH) {
+                _uiState.value = _uiState.value.copy(powerMode = PowerMode.ACTIVE_SPEECH)
+            }
+            return
+        }
+        val silentMs = (nowMs - lastSpeechActivityMs).coerceAtLeast(0L)
+        val target = when {
+            silentMs >= longIdlePowerThresholdMs -> PowerMode.LONG_IDLE
+            silentMs >= quietPowerThresholdMs -> PowerMode.QUIET
+            else -> _uiState.value.powerMode
+        }
+        if (target != _uiState.value.powerMode) {
+            _uiState.value = _uiState.value.copy(powerMode = target)
         }
     }
 
     private fun startAudioPump(scope: CoroutineScope, sessionId: String) {
         audioJob?.cancel()
+        _uiState.value = _uiState.value.copy(captureState = CapturePipelineState.CAPTURING)
         audioJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             audioSource.capture(AudioCaptureConfig()).collect { frame ->
                 if (_uiState.value.session.status != SessionStatus.ACTIVE) return@collect
-                val events = vadSegmenter.feedStreaming(frame)
+                val events = withContext(computeDispatcher) {
+                    vadSegmenter.feedStreaming(frame)
+                }
+                val dropped = audioSource.droppedFrameCount
+                if (dropped != _uiState.value.droppedAudioFrames) {
+                    _uiState.value = _uiState.value.copy(droppedAudioFrames = dropped)
+                }
+                updatePowerMode(clockMs(), speechDetected = events.isNotEmpty())
                 for (ev in events) {
                     when (ev) {
                         is SpeechEvent.Started -> {
@@ -471,10 +591,12 @@ class SessionController(
                             if (activeSpanDeliveredFully) {
                                 val spanStart = activeSpanStreamStartMs ?: ev.segment.streamStartMs
                                 val spanEnd = connectionTransmittedStreamMs
-                                onSpeechSegmentCaptured?.invoke(
-                                    sessionId,
-                                    ev.segment.copy(streamStartMs = spanStart, streamEndMs = spanEnd),
-                                )
+                                withContext(computeDispatcher) {
+                                    onSpeechSegmentCaptured?.invoke(
+                                        sessionId,
+                                        ev.segment.copy(streamStartMs = spanStart, streamEndMs = spanEnd),
+                                    )
+                                }
                             }
                             activeSpanStreamStartMs = null
                             activeSpanDeliveredFully = true
@@ -593,15 +715,27 @@ class SessionController(
                 reconnectJob = null
                 needsReconnectOnResume = false
                 // Wait for SessionAck (ASR startup confirmed) before flushing buffered PCM (P1-2).
-                _uiState.value = _uiState.value.copy(connected = true, reconnecting = false)
+                _uiState.value = _uiState.value.copy(
+                    connected = true,
+                    reconnecting = false,
+                    transportState = TransportLinkState.CONNECTING,
+                )
             }
             is GatewayEvent.SessionAck -> {
                 asrReady = true
+                _uiState.value = _uiState.value.copy(transportState = TransportLinkState.ASR_READY)
                 flushBufferedAudio(scope, sessionId)
             }
             is GatewayEvent.Disconnected -> {
                 asrReady = false
-                _uiState.value = _uiState.value.copy(connected = false)
+                _uiState.value = _uiState.value.copy(
+                    connected = false,
+                    transportState = if (_uiState.value.session.status == SessionStatus.ACTIVE) {
+                        TransportLinkState.DEGRADED
+                    } else {
+                        TransportLinkState.OFFLINE
+                    },
+                )
                 val current = _uiState.value.session
                 if (current.status == SessionStatus.ACTIVE) {
                     scheduleReconnect(scope, sessionId, current.contextVersion)
@@ -640,7 +774,9 @@ class SessionController(
                         asrFinalMs = asrFinalTs,
                     )
                     utteranceDao.upsert(persistedEntity)
-                    onUtterancePersisted?.invoke(shadowEntity)
+                    withContext(computeDispatcher) {
+                        onUtterancePersisted?.invoke(shadowEntity)
+                    }
                     _uiState.value = _uiState.value.copy(lastUtteranceId = event.utteranceId)
                 } else if (event.stability >= 0.5) {
                     // Track stable in-flight partial so manual rescue binds to current live speech (U1).
@@ -680,6 +816,7 @@ class SessionController(
                 val nowMs = clockMs()
                 val decision = cueArbiter.offer(event.cue, nowMs)
                 _uiState.value = _uiState.value.copy(cueSlot = cueArbiter.slotState)
+                ensureArbiterTickIfNeeded(scope)
                 if (decision == ArbiterDecision.ACCEPTED) {
                     val scratch = telemetryByTrace[event.cue.traceId]
                     val uttMeta = utteranceTelemetryById[event.cue.triggerUtteranceId]
