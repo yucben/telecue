@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+import websockets
+
+from telecue_gateway.domain import CueCategory, CueGenerationRequest
+from telecue_gateway.ports import AsrEvent, AsrStream, LlmCueChunk
+from telecue_gateway.prompts import build_fast_cue_messages
+
+
+class ProviderConfigError(RuntimeError):
+    """Raised when required external provider credentials or settings are missing."""
+
+
+class ProviderRequestError(RuntimeError):
+    """Raised when an external ASR or LLM boundary call fails."""
+
+
+def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
+    """Parse structured JSON returned by a merged gate-and-cue LLM call."""
+    stripped = raw_text.strip()
+    if stripped.startswith("```"):
+        lines = [line for line in stripped.splitlines() if not line.strip().startswith("```")]
+        stripped = "\n".join(lines).strip()
+
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return LlmCueChunk(
+            delta=stripped,
+            should_cue=True,
+            topic_key="general",
+            category="blind_spot_rescue",
+            priority=75,
+            done=True,
+        )
+
+    should_cue = bool(payload.get("should_cue", True))
+    topic_key = str(payload.get("topic_key") or "general")[:64]
+    raw_category = str(payload.get("category") or "blind_spot_rescue")
+    valid_categories: tuple[CueCategory, ...] = (
+        "blind_spot_rescue",
+        "concept_decode",
+        "requirement_probe",
+    )
+    category: CueCategory = (
+        raw_category if raw_category in valid_categories else "blind_spot_rescue"  # type: ignore[assignment]
+    )
+    try:
+        priority = max(1, min(100, int(payload.get("priority", 75))))
+    except (ValueError, TypeError):
+        priority = 75
+
+    raw_lines = payload.get("lines")
+    if isinstance(raw_lines, list):
+        text = "\n".join(str(item).strip() for item in raw_lines if str(item).strip())
+    elif isinstance(raw_lines, str):
+        text = raw_lines.strip()
+    else:
+        text = str(payload.get("cue") or "").strip()
+
+    return LlmCueChunk(
+        delta=text,
+        should_cue=should_cue,
+        topic_key=topic_key,
+        category=category,
+        priority=priority,
+        done=True,
+    )
+
+
+class OpenAICompatibleLlmProvider:
+    """Thin OpenAI-compatible non-reasoning fast LLM adapter."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_sec: float = 10.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key.strip()
+        self._model = model
+        self._timeout_sec = timeout_sec
+        self._transport = transport
+
+    async def stream_merged_gate_and_cue(
+        self, request: CueGenerationRequest
+    ) -> AsyncIterator[LlmCueChunk]:
+        if not self._api_key:
+            raise ProviderConfigError("TELECUE_FAST_LLM_API_KEY is required for live LLM mode")
+
+        messages = build_fast_cue_messages(request)
+        body = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": 180,
+            "stream": True,
+        }
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+
+        collected: list[str] = []
+        async with httpx.AsyncClient(
+            timeout=self._timeout_sec,
+            transport=self._transport,
+        ) as client:
+            try:
+                async with client.stream(
+                    "POST",
+                    f"{self._base_url}/chat/completions",
+                    headers=headers,
+                    json=body,
+                ) as response:
+                    if response.status_code >= 400:
+                        raise ProviderRequestError(
+                            f"LLM endpoint returned HTTP {response.status_code}"
+                        )
+                    async for line in response.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = event.get("choices") or []
+                        if not choices:
+                            continue
+                        delta_obj = choices[0].get("delta") or {}
+                        token = delta_obj.get("content")
+                        if isinstance(token, str) and token:
+                            collected.append(token)
+            except httpx.HTTPError as exc:
+                raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
+
+        yield parse_merged_cue_json("".join(collected))
+
+    async def complete_json(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 900,
+    ) -> str:
+        if not self._api_key:
+            raise ProviderConfigError("API key is required for live LLM completion")
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        async with httpx.AsyncClient(
+            timeout=self._timeout_sec,
+            transport=self._transport,
+        ) as client:
+            try:
+                resp = await client.post(
+                    f"{self._base_url}/chat/completions",
+                    headers=headers,
+                    json=body,
+                )
+                if resp.status_code >= 400:
+                    raise ProviderRequestError(f"LLM endpoint returned HTTP {resp.status_code}")
+                data = resp.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise ProviderRequestError(f"LLM completion failure: {type(exc).__name__}") from exc
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise ProviderRequestError("LLM response contained no choices")
+        content = (choices[0].get("message") or {}).get("content")
+        if not isinstance(content, str):
+            raise ProviderRequestError("LLM response choice missing message content")
+        return content
+
+
+class DashScopeParaformerAsrStream:
+    """Streaming ASR session backed by Alibaba DashScope Paraformer Realtime v2."""
+
+    def __init__(
+        self,
+        ws_url: str,
+        api_key: str,
+        model: str,
+        session_id: str,
+        sample_rate_hz: int = 16000,
+    ) -> None:
+        self._ws_url = ws_url
+        self._api_key = api_key
+        self._model = model
+        self._session_id = session_id
+        self._sample_rate_hz = sample_rate_hz
+        self._task_id = uuid.uuid4().hex
+        self._ws: Any = None
+        self._seq = 0
+
+    async def connect(self) -> None:
+        if not self._api_key:
+            raise ProviderConfigError("TELECUE_ASR_API_KEY is required for live DashScope ASR")
+        self._ws = await websockets.connect(
+            self._ws_url,
+            additional_headers={"Authorization": f"bearer {self._api_key}"},
+            open_timeout=5.0,
+        )
+        run_task = {
+            "header": {
+                "action": "run-task",
+                "task_id": self._task_id,
+                "streaming": "duplex",
+            },
+            "payload": {
+                "task_group": "audio",
+                "task": "asr",
+                "function": "recognition",
+                "model": self._model,
+                "parameters": {
+                    "format": "pcm",
+                    "sample_rate": self._sample_rate_hz,
+                },
+                "input": {},
+            },
+        }
+        await self._ws.send(json.dumps(run_task))
+
+    async def send_audio(self, pcm_bytes: bytes) -> None:
+        if self._ws is not None and pcm_bytes:
+            await self._ws.send(pcm_bytes)
+
+    async def finish(self) -> None:
+        if self._ws is None:
+            return
+        finish_msg = {
+            "header": {
+                "action": "finish-task",
+                "task_id": self._task_id,
+                "streaming": "duplex",
+            },
+            "payload": {"input": {}},
+        }
+        await self._ws.send(json.dumps(finish_msg))
+
+    async def events(self) -> AsyncIterator[AsrEvent]:
+        if self._ws is None:
+            return
+        async for raw in self._ws:
+            if not isinstance(raw, str):
+                continue
+            try:
+                frame = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            event_name = (frame.get("header") or {}).get("event")
+            if event_name == "task-finished":
+                break
+            if event_name == "task-failed":
+                raise ProviderRequestError("DashScope ASR task failed")
+            if event_name != "result-generated":
+                continue
+            sentence = ((frame.get("payload") or {}).get("output") or {}).get("sentence") or {}
+            text = str(sentence.get("text") or "").strip()
+            if not text:
+                continue
+            self._seq += 1
+            yield AsrEvent(
+                utterance_id=f"utt_{self._session_id}_{self._seq}",
+                text=text,
+                is_final=bool(sentence.get("sentence_end", False)),
+                start_ms=int(sentence.get("begin_time") or 0),
+                end_ms=int(sentence.get("end_time") or 0),
+            )
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            await self._ws.close()
+            self._ws = None
+
+
+class DashScopeParaformerAsrProvider:
+    def __init__(self, ws_url: str, api_key: str, model: str) -> None:
+        self._ws_url = ws_url
+        self._api_key = api_key.strip()
+        self._model = model
+
+    async def open_stream(
+        self, session_id: str, sample_rate_hz: int = 16000
+    ) -> AsrStream:
+        stream = DashScopeParaformerAsrStream(
+            ws_url=self._ws_url,
+            api_key=self._api_key,
+            model=self._model,
+            session_id=session_id,
+            sample_rate_hz=sample_rate_hz,
+        )
+        await stream.connect()
+        return stream
+
+
+class MockAsrStream:
+    """Offline deterministic ASR stream for Slice 0 replay smoke tests."""
+
+    def __init__(self, session_id: str, sample_rate_hz: int = 16000) -> None:
+        self._session_id = session_id
+        self._bytes_per_ms = (sample_rate_hz * 2) / 1000.0
+        self._total_bytes = 0
+        self._last_emit_bytes = 0
+        self._seq = 0
+        self._queue: asyncio.Queue[AsrEvent | None] = asyncio.Queue()
+
+    async def send_audio(self, pcm_bytes: bytes) -> None:
+        self._total_bytes += len(pcm_bytes)
+        # Emit one synthetic utterance every ~3 seconds of PCM audio (96,000 bytes at 16 kHz s16le).
+        chunk_threshold = int(self._bytes_per_ms * 3000)
+        if (self._total_bytes - self._last_emit_bytes) >= chunk_threshold:
+            start_ms = int(self._last_emit_bytes / self._bytes_per_ms)
+            end_ms = int(self._total_bytes / self._bytes_per_ms)
+            self._last_emit_bytes = self._total_bytes
+            self._seq += 1
+            await self._queue.put(
+                AsrEvent(
+                    utterance_id=f"utt_mock_{self._seq}",
+                    text=f"[mock-segment-{self._seq}] 客户询问交付周期、报价边界与合规能力",
+                    is_final=True,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                )
+            )
+
+    async def finish(self) -> None:
+        if self._total_bytes > self._last_emit_bytes:
+            start_ms = int(self._last_emit_bytes / self._bytes_per_ms)
+            end_ms = int(self._total_bytes / self._bytes_per_ms)
+            self._seq += 1
+            await self._queue.put(
+                AsrEvent(
+                    utterance_id=f"utt_mock_{self._seq}",
+                    text=f"[mock-segment-{self._seq}] 确认下周沟通细节与试用范围",
+                    is_final=True,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                )
+            )
+        await self._queue.put(None)
+
+    async def events(self) -> AsyncIterator[AsrEvent]:
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                break
+            yield item
+
+    async def close(self) -> None:
+        await self._queue.put(None)
+
+
+class MockAsrProvider:
+    async def open_stream(
+        self, session_id: str, sample_rate_hz: int = 16000
+    ) -> AsrStream:
+        return MockAsrStream(session_id=session_id, sample_rate_hz=sample_rate_hz)
+
+
+class MockLlmProvider:
+    """Offline deterministic fast LLM provider for local dev and replay validation."""
+
+    async def stream_merged_gate_and_cue(
+        self, request: CueGenerationRequest
+    ) -> AsyncIterator[LlmCueChunk]:
+        await asyncio.sleep(0.015)
+        yield LlmCueChunk(
+            delta="先明确边界：只承诺已验证能力，不口头特批价格或加急。\n",
+            should_cue=True,
+            topic_key="commercial_boundary_check",
+            category="requirement_probe",
+            priority=85,
+        )
+        await asyncio.sleep(0.01)
+        yield LlmCueChunk(
+            delta="追问：对方当前最核心的验收指标和上线时间是什么？",
+            done=True,
+        )

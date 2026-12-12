@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from telecue_gateway.app import create_app
+from telecue_gateway.audio_decode import decode_audio_slice
+from telecue_gateway.config import GatewaySettings
+from telecue_gateway.domain import SellerProfile
+from telecue_gateway.fast_cue import FastCueConfig
+from telecue_gateway.providers import (
+    DashScopeParaformerAsrProvider,
+    MockAsrProvider,
+    MockLlmProvider,
+    OpenAICompatibleLlmProvider,
+)
+
+
+def percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(ordered[idx], 2)
+
+
+@dataclass(frozen=True)
+class ReplayEvalSummary:
+    run_id: str
+    mode: str
+    audio_file: str
+    decoded_duration_ms: int
+    frames_sent: int
+    utterances_received: int
+    cues_received: int
+    cues_cancelled: int
+    asr_final_p50_ms: float | None
+    asr_final_p90_ms: float | None
+    llm_first_token_p50_ms: float | None
+    llm_first_token_p90_ms: float | None
+    llm_complete_p50_ms: float | None
+    llm_complete_p90_ms: float | None
+    feedback_counts: dict[str, int]
+    report_path: str
+
+
+def run_replay_eval(
+    *,
+    audio_path: Path,
+    out_dir: Path,
+    mode: str = "mock",
+    start_sec: float = 0.0,
+    duration_sec: float = 12.0,
+    trigger_every_sec: float = 4.0,
+    frame_ms: int = 100,
+    default_feedback: str = "unrated",
+    seller_profile: SellerProfile | None = None,
+    settings: GatewaySettings | None = None,
+) -> ReplayEvalSummary:
+    """Decode local .m4a audio slice and replay through Gateway WebSocket seam."""
+    cfg = settings or GatewaySettings()
+    frames, decoded = decode_audio_slice(
+        audio_path,
+        start_sec=start_sec,
+        duration_sec=duration_sec,
+        frame_ms=frame_ms,
+    )
+
+    if mode == "live":
+        asr_provider: Any = DashScopeParaformerAsrProvider(
+            ws_url=cfg.asr_ws_url,
+            api_key=cfg.asr_api_key,
+            model=cfg.asr_model,
+        )
+        llm_provider: Any = OpenAICompatibleLlmProvider(
+            base_url=cfg.fast_llm_base_url,
+            api_key=cfg.fast_llm_api_key,
+            model=cfg.fast_llm_model,
+        )
+    else:
+        asr_provider = MockAsrProvider()
+        llm_provider = MockLlmProvider()
+
+    app = create_app(
+        asr_provider=asr_provider,
+        llm_provider=llm_provider,
+        fast_cue_config=FastCueConfig(
+            deadline_ms=cfg.fast_cue_deadline_ms,
+            cue_ttl_ms=cfg.cue_ttl_ms,
+        ),
+    )
+
+    run_id = f"eval_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    session_id = f"sess_{run_id}"
+    profile = seller_profile or SellerProfile(
+        owner_name="Owner",
+        product_summary="Telecue Seller external brain",
+        capabilities=["实时提词", "会后复盘"],
+        pricing_boundaries=["标准定价，不口头承诺未审批折扣"],
+        delivery_boundaries=["按确认排期交付，不口头加急"],
+    )
+
+    trigger_interval_frames = max(1, int((trigger_every_sec * 1000) / frame_ms))
+    records: list[dict[str, Any]] = []
+    stage_latencies: dict[str, list[float]] = {
+        "asr_final": [],
+        "llm_first_token": [],
+        "llm_complete": [],
+    }
+    utterances_received = 0
+    cues_received = 0
+    cues_cancelled = 0
+    feedback_counts = {"up": 0, "down": 0, "unrated": 0}
+    context_version = 1
+
+    client = TestClient(app)
+    with client.websocket_connect(f"/ws/sessions/{session_id}") as ws:
+        ws.send_json(
+            {
+                "type": "session_start",
+                "context_version": context_version,
+                "seller_profile": profile.model_dump(),
+            }
+        )
+        ack = ws.receive_json()
+        assert ack["type"] == "session_ack"
+
+        triggers_sent = 0
+        for idx, pcm_frame in enumerate(frames, start=1):
+            ws.send_bytes(pcm_frame)
+            if idx % trigger_interval_frames == 0:
+                triggers_sent += 1
+                context_version += 1
+                ws.send_json(
+                    {
+                        "type": "manual_cue",
+                        "trace_id": f"tr_{run_id}_{triggers_sent}",
+                        "context_version": context_version,
+                    }
+                )
+
+        if triggers_sent == 0:
+            triggers_sent = 1
+            ws.send_json(
+                {
+                    "type": "manual_cue",
+                    "trace_id": f"tr_{run_id}_1",
+                    "context_version": context_version,
+                }
+            )
+
+        ws.send_json({"type": "session_end"})
+        while True:
+            msg = ws.receive_json()
+            msg_type = msg.get("type")
+            if msg_type == "utterance":
+                utterances_received += 1
+                records.append(
+                    {
+                        "event": "utterance_meta",
+                        "utterance_id": msg["utterance"]["utterance_id"],
+                        "start_ms": msg["utterance"]["start_ms"],
+                        "end_ms": msg["utterance"]["end_ms"],
+                        "char_len": len(msg["utterance"]["text"]),
+                    }
+                )
+            elif msg_type == "telemetry":
+                stage = msg.get("stage")
+                elapsed = msg.get("elapsed_ms")
+                if stage in stage_latencies and isinstance(elapsed, (int, float)):
+                    stage_latencies[stage].append(float(elapsed))
+                records.append({"event": "telemetry", **msg})
+            elif msg_type == "cue_final":
+                cues_received += 1
+                fb = default_feedback if default_feedback in feedback_counts else "unrated"
+                feedback_counts[fb] += 1
+                cue = msg["cue"]
+                records.append(
+                    {
+                        "event": "cue_eval",
+                        "trace_id": cue["trace_id"],
+                        "cue_id": cue["cue_id"],
+                        "topic_key": cue["topic_key"],
+                        "category": cue["category"],
+                        "line_count": len(cue["lines"]),
+                        "feedback": fb,
+                    }
+                )
+            elif msg_type == "cue_cancelled":
+                cues_cancelled += 1
+                records.append({"event": "cue_cancelled", **msg})
+            elif msg_type == "session_ended":
+                break
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = out_dir / f"{run_id}.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as fh:
+        for row in records:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    summary = ReplayEvalSummary(
+        run_id=run_id,
+        mode=mode,
+        audio_file=audio_path.name,
+        decoded_duration_ms=decoded.duration_ms,
+        frames_sent=decoded.frame_count,
+        utterances_received=utterances_received,
+        cues_received=cues_received,
+        cues_cancelled=cues_cancelled,
+        asr_final_p50_ms=percentile(stage_latencies["asr_final"], 50),
+        asr_final_p90_ms=percentile(stage_latencies["asr_final"], 90),
+        llm_first_token_p50_ms=percentile(stage_latencies["llm_first_token"], 50),
+        llm_first_token_p90_ms=percentile(stage_latencies["llm_first_token"], 90),
+        llm_complete_p50_ms=percentile(stage_latencies["llm_complete"], 50),
+        llm_complete_p90_ms=percentile(stage_latencies["llm_complete"], 90),
+        feedback_counts=feedback_counts,
+        report_path=str(jsonl_path),
+    )
+    summary_path = out_dir / f"{run_id}_summary.json"
+    summary_path.write_text(json.dumps(summary.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Telecue Slice 0 desktop replay evaluator")
+    parser.add_argument("--audio", required=True, type=Path, help="Path to local .m4a/.wav file")
+    parser.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
+    parser.add_argument("--duration", type=float, default=12.0, help="Duration slice in seconds")
+    parser.add_argument("--trigger-every-sec", type=float, default=4.0, help="Manual cue interval")
+    parser.add_argument("--mode", choices=("mock", "live"), default="mock")
+    parser.add_argument("--feedback", choices=("up", "down", "unrated"), default="unrated")
+    parser.add_argument("--out-dir", type=Path, default=Path("../eval_runs"))
+    args = parser.parse_args()
+
+    result = run_replay_eval(
+        audio_path=args.audio,
+        out_dir=args.out_dir,
+        mode=args.mode,
+        start_sec=args.start,
+        duration_sec=args.duration,
+        trigger_every_sec=args.trigger_every_sec,
+        default_feedback=args.feedback,
+    )
+    print(json.dumps(result.__dict__, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
