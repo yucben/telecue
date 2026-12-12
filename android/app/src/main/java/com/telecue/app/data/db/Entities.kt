@@ -1,0 +1,102 @@
+package com.telecue.app.data.db
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "sessions")
+data class SessionEntity(
+    @PrimaryKey val sessionId: String,
+    val title: String,
+    val status: String,
+    val pauseReason: String,
+    val startedAtMs: Long,
+    val endedAtMs: Long? = null,
+    val contextVersion: Int = 1,
+)
+
+@Entity(
+    tableName = "utterances",
+    indices = [Index(value = ["sessionId"])],
+)
+data class UtteranceEntity(
+    @PrimaryKey val utteranceId: String,
+    val sessionId: String,
+    val text: String,
+    val speakerRole: String,
+    val voiceprintConfidence: Float? = null,
+    val startMs: Long,
+    val endMs: Long,
+    val isFinal: Boolean = true,
+)
+
+@Entity(
+    tableName = "cues",
+    indices = [Index(value = ["sessionId"])],
+)
+data class CueEntity(
+    @PrimaryKey val cueId: String,
+    val sessionId: String,
+    val traceId: String,
+    val triggerUtteranceId: String,
+    val topicKey: String,
+    val category: String,
+    val priority: Int,
+    val contextVersion: Int,
+    val expiresAtMs: Long,
+    val line1: String,
+    val line2: String = "",
+    val source: String = "MANUAL",
+    val bookmarked: Boolean = false,
+    val feedback: String = "NONE",
+    val dismissed: Boolean = false,
+    val dismissReason: String = "",
+    val dismissedReviewed: Boolean = false,
+    val utteranceEndMs: Long? = null,
+    val asrFinalMs: Long? = null,
+    val llmFirstTokenMs: Long? = null,
+    val uiRenderedMs: Long? = null,
+    val createdAtMs: Long = 0L,
+)
+
+@Entity(tableName = "seller_profiles")
+data class SellerProfileEntity(
+    @PrimaryKey val profileId: String = "default",
+    val ownerName: String,
+    val productSummary: String,
+    val capabilitiesJson: String,
+    val pricingBoundariesJson: String,
+    val deliveryBoundariesJson: String,
+    val knownTopicsJson: String,
+    val blindSpotsJson: String,
+    val voiceprintEmbeddingJson: String? = null,
+    val updatedAtMs: Long,
+)
+
+@Entity(
+    tableName = "shadow_logs",
+    indices = [Index(value = ["sessionId"])],
+)
+data class ShadowLogEntity(
+    @PrimaryKey(autoGenerate = true) val logId: Long = 0L,
+    val sessionId: String,
+    val utteranceId: String,
+    val kind: String,
+    val wouldTrigger: Boolean = false,
+    val topicKey: String = "",
+    val predictedSpeaker: String = "UNCERTAIN",
+    val confidence: Float = 0f,
+    val reason: String = "",
+    val createdAtMs: Long = 0L,
+)
+
+@Entity(tableName = "session_reviews")
+data class SessionReviewEntity(
+    @PrimaryKey val sessionId: String,
+    val newKnowledgeJson: String,
+    val requirementGapsJson: String,
+    val commitmentsJson: String,
+    val upgradesJson: String,
+    val channel: String,
+    val updatedAtMs: Long,
+)
