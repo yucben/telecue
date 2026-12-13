@@ -23,6 +23,9 @@ object TelecueNotificationHelper {
     private val nextNotificationId = AtomicInteger(2100)
     private val sessionNotificationIds = mutableMapOf<String, MutableSet<Int>>()
 
+    private fun tagForSession(sessionId: String?): String =
+        if (sessionId.isNullOrBlank()) "telecue_global" else "telecue_sess_$sessionId"
+
     fun ensureHeadsUpChannel(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (manager.getNotificationChannel(INSIGHT_CHANNEL_ID) == null) {
@@ -76,8 +79,9 @@ object TelecueNotificationHelper {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .build()
 
+        val tag = tagForSession(sessionId)
         val posted = runCatching {
-            manager.notify(id, notification)
+            manager.notify(tag, id, notification)
             true
         }.getOrDefault(false)
         if (posted && !sessionId.isNullOrBlank()) {
@@ -90,11 +94,16 @@ object TelecueNotificationHelper {
 
     fun cancelSessionNotifications(context: Context, sessionId: String) {
         if (sessionId.isBlank()) return
-        val ids = synchronized(sessionNotificationIds) {
-            sessionNotificationIds.remove(sessionId)?.toList().orEmpty()
+        val targetTag = tagForSession(sessionId)
+        val trackedIds = synchronized(sessionNotificationIds) {
+            sessionNotificationIds.remove(sessionId)?.toSet().orEmpty()
         }
-        if (ids.isEmpty()) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        ids.forEach { id -> runCatching { manager.cancel(id) } }
+        trackedIds.forEach { id -> runCatching { manager.cancel(targetTag, id) } }
+        runCatching {
+            manager.activeNotifications
+                ?.filter { it.tag == targetTag }
+                ?.forEach { sbn -> manager.cancel(sbn.tag, sbn.id) }
+        }
     }
 }

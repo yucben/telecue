@@ -160,6 +160,7 @@ interface GatewayClient {
         profileRevision: Int = 1,
         protocolVersion: Int = 3,
         topicEpoch: Int = 1,
+        ambientAuto: Boolean = true,
     ): GatewayConnectionHandle = connectV2(
         sessionId = sessionId,
         sellerProfile = sellerProfile,
@@ -190,6 +191,8 @@ interface GatewayClient {
     suspend fun updateContextVersion(contextVersion: Int)
     suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) =
         updateContextVersion(contextVersion)
+    suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean, topicEpoch: Int) =
+        updateContextVersion(contextVersion, resetTopic)
     suspend fun setAmbientAutoMode(enabled: Boolean) {}
     suspend fun updateSellerProfile(profile: SellerProfile) {}
     suspend fun endSession()
@@ -242,6 +245,8 @@ data class BufferedAudioChunk(
     val track: AudioTrackKind = AudioTrackKind.MIC,
     val topicEpoch: Int = 1,
     val contextVersion: Int = 1,
+    val ambientEnabled: Boolean = true,
+    val ambientGeneration: Int = 1,
 )
 
 /**
@@ -267,6 +272,8 @@ class BoundedPcmRingBuffer(
         track: AudioTrackKind = AudioTrackKind.MIC,
         topicEpoch: Int = 1,
         contextVersion: Int = 1,
+        ambientEnabled: Boolean = true,
+        ambientGeneration: Int = 1,
     ) {
         if (chunk.isEmpty()) return
         if (chunk.size > maxBytes) {
@@ -283,6 +290,8 @@ class BoundedPcmRingBuffer(
                     track = track,
                     topicEpoch = topicEpoch,
                     contextVersion = contextVersion,
+                    ambientEnabled = ambientEnabled,
+                    ambientGeneration = ambientGeneration,
                 ),
             )
             bufferedBytes = maxBytes
@@ -303,6 +312,8 @@ class BoundedPcmRingBuffer(
                 track = track,
                 topicEpoch = topicEpoch,
                 contextVersion = contextVersion,
+                ambientEnabled = ambientEnabled,
+                ambientGeneration = ambientGeneration,
             ),
         )
         bufferedBytes += chunk.size
@@ -422,6 +433,7 @@ class OkHttpGatewayClient(
         profileRevision: Int,
         protocolVersion: Int,
         topicEpoch: Int,
+        ambientAuto: Boolean,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
@@ -445,6 +457,7 @@ class OkHttpGatewayClient(
             profileRevision = profileRevision,
             protocolVersion = protocolVersion,
             topicEpoch = topicEpoch,
+            ambientAuto = ambientAuto,
         )
 
         val disconnectEmitted = AtomicBoolean(false)
@@ -572,6 +585,16 @@ class OkHttpGatewayClient(
         socket?.send(payload)
     }
 
+    override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean, topicEpoch: Int) {
+        val payload = buildJsonObject {
+            put("type", "context_update")
+            put("context_version", contextVersion)
+            put("reset_topic", resetTopic)
+            put("topic_epoch", topicEpoch.coerceAtLeast(1))
+        }.toString()
+        socket?.send(payload)
+    }
+
     override suspend fun setAmbientAutoMode(enabled: Boolean) {
         val payload = buildJsonObject {
             put("type", "ambient_mode")
@@ -640,6 +663,7 @@ class OkHttpGatewayClient(
         profileRevision: Int = 1,
         protocolVersion: Int = 3,
         topicEpoch: Int = 1,
+        ambientAuto: Boolean = true,
     ): String {
         val cleanProto = protocolVersion.coerceIn(1, 3)
         val cleanTopicEpoch = topicEpoch.coerceAtLeast(1)
@@ -650,6 +674,7 @@ class OkHttpGatewayClient(
             put("context_version", contextVersion)
             if (cleanProto >= 3) {
                 put("topic_epoch", cleanTopicEpoch)
+                put("ambient_auto", ambientAuto)
             }
             put("profile_revision", maxOf(profileRevision, profile.profileRevision))
             put("seller_profile", buildSellerProfileJsonObject(profile))

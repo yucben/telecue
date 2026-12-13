@@ -525,6 +525,49 @@ class DailyMemoryRepository(
         true
     }
 
+    /**
+     * Atomically verifies session existence under `ledgerMutex` before saving a manual knowledge note (N18).
+     */
+    suspend fun saveKnowledgeNoteFact(
+        sessionId: String,
+        factId: String,
+        title: String,
+        summary: String,
+        keyPoints: List<String>,
+        tags: List<String>,
+        sourceExcerpt: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = ledgerMutex.withLock {
+        val targetSid = sessionId.trim()
+        if (targetSid.isEmpty() || sessionDao.getById(targetSid) == null) {
+            return@withLock false
+        }
+        val formatted = buildString {
+            append("【").append(title).append("】\n")
+            append(summary)
+            if (keyPoints.isNotEmpty()) {
+                append("\n")
+                keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
+            }
+            if (tags.isNotEmpty()) {
+                append("#").append(tags.joinToString(" #"))
+            }
+        }.trim()
+        memoryFactDao.upsert(
+            MemoryFactEntity(
+                factId = factId,
+                sessionId = targetSid,
+                scopeId = "knowledge_note",
+                summary = formatted,
+                trustLevel = "knowledge_card",
+                sourceRefsJson = sourceExcerpt,
+                ownerApproved = true,
+                createdAtMs = nowMs,
+            ),
+        )
+        true
+    }
+
     private fun decodeList(raw: String): List<String> =
         runCatching { dailyJson.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
 

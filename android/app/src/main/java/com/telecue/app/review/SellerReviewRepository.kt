@@ -131,7 +131,7 @@ class OkHttpReviewGatewayApi(
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string() ?: return@use null
-                parseReviewPayload(sessionId, raw)
+                parseReviewPayload(sessionId, raw, utterances)
             }
         }.getOrNull()
     }
@@ -339,8 +339,13 @@ class OkHttpReviewGatewayApi(
             )
         }.toString()
 
-    internal fun parseReviewPayload(sessionId: String, raw: String): SessionReviewData? {
+    internal fun parseReviewPayload(
+        sessionId: String,
+        raw: String,
+        utterances: List<UtteranceEntity> = emptyList(),
+    ): SessionReviewData? {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val byId = utterances.associateBy { it.utteranceId }
         val seenIds = mutableSetOf<String>()
         val commitments = obj["commitment_candidates"]?.jsonArray?.mapNotNull { el ->
             val item = el.jsonObject
@@ -348,6 +353,15 @@ class OkHttpReviewGatewayApi(
             val quote = item["source_quote"]?.jsonPrimitive?.content.orEmpty().trim()
             val summary = item["summary"]?.jsonPrimitive?.content.orEmpty().trim()
             if (summary.isEmpty() || quote.isEmpty()) return@mapNotNull null
+            if (byId.isNotEmpty()) {
+                val src = byId[uttId] ?: return@mapNotNull null
+                if (src.track == "playback" || src.speakerRole.equals("MEDIA", ignoreCase = true)) {
+                    return@mapNotNull null
+                }
+                val normQuote = quote.replace(Regex("\\s+"), " ").lowercase()
+                val normText = src.text.trim().replace(Regex("\\s+"), " ").lowercase()
+                if (normQuote.length < 2 || !normText.contains(normQuote)) return@mapNotNull null
+            }
             val uniqueId = stableCommitmentId(uttId, quote, summary)
             if (!seenIds.add(uniqueId)) return@mapNotNull null
             CommitmentCandidate(
@@ -389,11 +403,21 @@ class SellerReviewRepository(
         sessionId: String,
         onlineApi: ReviewGatewayApi? = null,
     ): SessionReviewData {
+        val allUtterances = utteranceDao.listForSession(sessionId)
+        val mediaUtteranceIds = allUtterances
+            .filter { it.track == "playback" || it.speakerRole.equals("MEDIA", ignoreCase = true) }
+            .mapTo(mutableSetOf()) { it.utteranceId }
         val refreshed = if (onlineApi != null) {
-            val utterances = utteranceDao.listForSession(sessionId)
             val cues = cueDao.listForSession(sessionId)
             val profile = profileRepository.loadOrDefault()
-            onlineApi.fetchReview(sessionId, utterances, cues, profile)
+            onlineApi.fetchReview(sessionId, allUtterances, cues, profile)?.let { online ->
+                // N17: Reject any online commitment referencing a playback/MEDIA utterance!
+                online.copy(
+                    commitmentCandidates = online.commitmentCandidates.filter { cand ->
+                        cand.sourceUtteranceId !in mediaUtteranceIds
+                    },
+                )
+            }
         } else {
             null
         }

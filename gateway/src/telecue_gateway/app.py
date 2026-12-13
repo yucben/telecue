@@ -443,7 +443,10 @@ def create_app(
             get_profile_fn=lambda: seller_profile,
             get_context_version_fn=lambda: coordinator.current_context_version,
             get_topic_epoch_fn=lambda: topic_epoch,
-            get_ambient_state_fn=lambda: (ambient_auto_enabled, ambient_generation),
+            get_ambient_state_fn=lambda: (
+                ambient_auto_enabled and not session_end_requested and not asr_failed,
+                ambient_generation,
+            ),
             logger=safe_logger,
         )
 
@@ -676,9 +679,16 @@ def create_app(
                             current_topic_epoch=topic_epoch,
                             is_final=event.is_final,
                         )
-                    # B04/B14: Stale or unmapped ASR results from before an explicit topic reset MUST NOT enter active context,
-                    # while their deferred audio_ack is still honored so transport accounting never stalls!
-                    if orig_topic_epoch <= 0 or orig_topic_epoch < topic_epoch:
+                    # B14/B27: Genuinely unmapped/evicted ASR intervals fail closed while honoring deferred ACK!
+                    if orig_topic_epoch <= 0:
+                        if event.ack_seq > 0:
+                            safe_seq = ack_tracker.complete_through(track, event.ack_seq)
+                            await emit_audio_ack(safe_seq)
+                        continue
+                    is_historical_topic = orig_topic_epoch < topic_epoch
+                    # B29: Drop stale non-final partials from prior topics, while delivering mapped historical FINALS
+                    # with their original topic_epoch so whole-session history & review stay 100% lossless!
+                    if is_historical_topic and not event.is_final:
                         if event.ack_seq > 0:
                             safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                             await emit_audio_ack(safe_seq)
@@ -699,19 +709,20 @@ def create_app(
                         stability=event.stability,
                     )
                     if event.is_final:
-                        if track == "mic" and active_partial is not None and active_partial.utterance_id == utt.utterance_id:
-                            active_partial = None
-                        # Deduplicate by utterance_id if final revision supersedes an earlier record.
-                        replaced = False
-                        for idx, existing in enumerate(recent_utterances):
-                            if existing.utterance_id == utt.utterance_id:
-                                recent_utterances[idx] = utt
-                                replaced = True
-                                break
-                        if not replaced:
-                            recent_utterances.append(utt)
-                        if len(recent_utterances) > 48:
-                            del recent_utterances[:-48]
+                        if not is_historical_topic:
+                            if track == "mic" and active_partial is not None and active_partial.utterance_id == utt.utterance_id:
+                                active_partial = None
+                            # Deduplicate by utterance_id if final revision supersedes an earlier record.
+                            replaced = False
+                            for idx, existing in enumerate(recent_utterances):
+                                if existing.utterance_id == utt.utterance_id:
+                                    recent_utterances[idx] = utt
+                                    replaced = True
+                                    break
+                            if not replaced:
+                                recent_utterances.append(utt)
+                            if len(recent_utterances) > 48:
+                                del recent_utterances[:-48]
                         elapsed = (
                             float(now_ms - first_unfinalized_audio_ts_ms)
                             if first_unfinalized_audio_ts_ms is not None
@@ -739,9 +750,8 @@ def create_app(
                     if event.ack_seq > 0:
                         safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                         await emit_audio_ack(safe_seq)
-                    if event.is_final:
-                        # B21: Audio captured while muted (or from an earlier mute generation) MUST NEVER trigger
-                        # automatic TurnAggregator / AttentionRouter LLM calls even if unmuted before ASR completes!
+                    if event.is_final and not is_historical_topic and not session_end_requested:
+                        # B21 / B29 / B30: Historical topics, muted audio, and closing sessions NEVER trigger automatic routing!
                         if (
                             ambient_auto_enabled
                             and orig_ambient_enabled
@@ -985,6 +995,11 @@ def create_app(
                 elif msg_type == "context_update":
                     try:
                         new_ver = _parse_bounded_int(msg["context_version"], minimum=0)
+                        requested_topic_epoch = (
+                            _parse_bounded_int(msg["topic_epoch"], minimum=1)
+                            if "topic_epoch" in msg and msg["topic_epoch"] is not None
+                            else None
+                        )
                     except (KeyError, ValueError, TypeError):
                         await send_json(
                             {
@@ -995,8 +1010,25 @@ def create_app(
                         )
                         continue
                     reset_topic = msg.get("reset_topic") is not False
-                    if reset_topic and new_ver > coordinator.current_context_version:
-                        topic_epoch += 1
+                    if requested_topic_epoch is not None and requested_topic_epoch < topic_epoch:
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "stale_topic_epoch",
+                                "message": "topic_epoch cannot roll back below active topic_epoch",
+                            }
+                        )
+                        continue
+                    if reset_topic and (
+                        new_ver > coordinator.current_context_version
+                        or (requested_topic_epoch is not None and requested_topic_epoch > topic_epoch)
+                    ):
+                        # B24: Honor absolute topic_epoch across multi-step offline topic resets!
+                        topic_epoch = (
+                            max(topic_epoch + 1, requested_topic_epoch)
+                            if requested_topic_epoch is not None
+                            else (topic_epoch + 1)
+                        )
                         turn_aggregator.clear_and_cancel_active()
                         episode_buffer.advance_topic_epoch(topic_epoch)
                         recent_utterances.clear()
@@ -1099,8 +1131,8 @@ def create_app(
                     ):
                         context_utterances.append(active_partial)
                     trace_id = str(msg.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}")
-                    # B21: Reject explicit automatic live cue triggers while muted, preserving manual rescue!
-                    if not is_manual and cue_source == "auto_live" and (
+                    # B21 / N15: Reject ALL explicit automatic cue triggers (auto_live and auto_shadow) while muted, preserving manual rescue!
+                    if not is_manual and (
                         explicit_ambient_muted or (protocol_version >= 3 and not ambient_auto_enabled)
                     ):
                         await send_json(
@@ -1191,6 +1223,9 @@ def create_app(
 
                 elif msg_type == "session_end":
                     session_end_requested = True
+                    ambient_generation += 1
+                    # B30: Immediately fence and cancel any pending or dispatched ambient routes BEFORE draining ASR!
+                    turn_aggregator.clear_and_cancel_active()
                     # Explicitly emit cue_cancelled for any in-flight cue on session_end (P1-12).
                     await coordinator.cancel_for_session_end(session_id=session_id, send_json=send_json)
                     if not audio_writer_task.done() and not asr_failed:

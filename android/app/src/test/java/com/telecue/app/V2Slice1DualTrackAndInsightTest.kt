@@ -105,10 +105,11 @@ class V2Slice1DualTrackAndInsightTest {
             profileRevision: Int,
             protocolVersion: Int,
             topicEpoch: Int,
+            ambientAuto: Boolean,
         ): GatewayConnectionHandle {
             gen += 1
             connectCalls.add(Triple(protocolVersion, topicEpoch, recentUtterances))
-            wireTrace.add("connect(proto=$protocolVersion,topic=$topicEpoch,ctx=$contextVersion)")
+            wireTrace.add("connect(proto=$protocolVersion,topic=$topicEpoch,ctx=$contextVersion,ambient=$ambientAuto)")
             val c = Channel<GatewayEvent>(Channel.UNLIMITED)
             channel = c
             c.trySend(GatewayEvent.Connected)
@@ -153,6 +154,7 @@ class V2Slice1DualTrackAndInsightTest {
 
         override suspend fun setAmbientAutoMode(enabled: Boolean) {
             ambientModesSent.add(enabled)
+            wireTrace.add("ambient_mode($enabled)")
         }
 
         override suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int) {}
@@ -165,6 +167,11 @@ class V2Slice1DualTrackAndInsightTest {
         override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) {
             resetFlags.add(resetTopic)
             wireTrace.add("ctx_update(ctx=$contextVersion,reset=$resetTopic)")
+        }
+
+        override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean, topicEpoch: Int) {
+            resetFlags.add(resetTopic)
+            wireTrace.add("ctx_update(ctx=$contextVersion,reset=$resetTopic,topic=$topicEpoch)")
         }
 
         override suspend fun endSession() {
@@ -630,15 +637,37 @@ class V2Slice1DualTrackAndInsightTest {
         controller.endSession()
         advanceUntilIdle()
 
-        // Verify Room MIGRATION_4_5 upgrades a v4 SQLite schema cleanly
+        // N19: Full Room v4 -> v5 on-disk open-and-validate migration test covering all 10 tables and 8 indexes!
+        val appCtx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbFile = appCtx.getDatabasePath("telecue_mig_v4_v5_test.db")
+        dbFile.parentFile?.mkdirs()
+        dbFile.delete()
         val helper = FrameworkSQLiteOpenHelperFactory().create(
-            SupportSQLiteOpenHelper.Configuration.builder(ApplicationProvider.getApplicationContext())
-                .name(null)
+            SupportSQLiteOpenHelper.Configuration.builder(appCtx)
+                .name(dbFile.absolutePath)
                 .callback(
                     object : SupportSQLiteOpenHelper.Callback(4) {
                         override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                            db.execSQL("CREATE TABLE sessions (sessionId TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, pauseReason TEXT NOT NULL, startedAtMs INTEGER NOT NULL, endedAtMs INTEGER, contextVersion INTEGER NOT NULL, deliveryStatus TEXT NOT NULL, lastCapturedSeq INTEGER NOT NULL, lastAckedSeq INTEGER NOT NULL, missingAudioMs INTEGER NOT NULL, finalizationReason TEXT NOT NULL)")
-                            db.execSQL("CREATE TABLE utterances (utteranceId TEXT NOT NULL PRIMARY KEY, sessionId TEXT NOT NULL, text TEXT NOT NULL, speakerRole TEXT NOT NULL, voiceprintConfidence REAL, startMs INTEGER NOT NULL, endMs INTEGER NOT NULL, isFinal INTEGER NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `sessions` (`sessionId` TEXT NOT NULL, `title` TEXT NOT NULL, `status` TEXT NOT NULL, `pauseReason` TEXT NOT NULL, `startedAtMs` INTEGER NOT NULL, `endedAtMs` INTEGER, `contextVersion` INTEGER NOT NULL, `deliveryStatus` TEXT NOT NULL, `lastCapturedSeq` INTEGER NOT NULL, `lastAckedSeq` INTEGER NOT NULL, `missingAudioMs` INTEGER NOT NULL, `finalizationReason` TEXT NOT NULL, PRIMARY KEY(`sessionId`))")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `utterances` (`utteranceId` TEXT NOT NULL, `sessionId` TEXT NOT NULL, `text` TEXT NOT NULL, `speakerRole` TEXT NOT NULL, `voiceprintConfidence` REAL, `startMs` INTEGER NOT NULL, `endMs` INTEGER NOT NULL, `isFinal` INTEGER NOT NULL, PRIMARY KEY(`utteranceId`))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_utterances_sessionId` ON `utterances` (`sessionId`)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `cues` (`cueId` TEXT NOT NULL, `sessionId` TEXT NOT NULL, `traceId` TEXT NOT NULL, `triggerUtteranceId` TEXT NOT NULL, `topicKey` TEXT NOT NULL, `category` TEXT NOT NULL, `priority` INTEGER NOT NULL, `contextVersion` INTEGER NOT NULL, `expiresAtMs` INTEGER NOT NULL, `line1` TEXT NOT NULL, `line2` TEXT NOT NULL, `source` TEXT NOT NULL, `bookmarked` INTEGER NOT NULL, `feedback` TEXT NOT NULL, `dismissed` INTEGER NOT NULL, `dismissReason` TEXT NOT NULL, `dismissedReviewed` INTEGER NOT NULL, `utteranceEndMs` INTEGER, `asrFinalMs` INTEGER, `llmFirstTokenMs` INTEGER, `uiRenderedMs` INTEGER, `createdAtMs` INTEGER NOT NULL, PRIMARY KEY(`cueId`))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_cues_sessionId` ON `cues` (`sessionId`)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `seller_profiles` (`profileId` TEXT NOT NULL, `ownerName` TEXT NOT NULL, `productSummary` TEXT NOT NULL, `profileRevision` INTEGER NOT NULL, `capabilitiesJson` TEXT NOT NULL, `pricingBoundariesJson` TEXT NOT NULL, `deliveryBoundariesJson` TEXT NOT NULL, `knownTopicsJson` TEXT NOT NULL, `blindSpotsJson` TEXT NOT NULL, `commercialFactsJson` TEXT NOT NULL, `voiceprintEmbeddingJson` TEXT, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`profileId`))")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `shadow_logs` (`logId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` TEXT NOT NULL, `utteranceId` TEXT NOT NULL, `kind` TEXT NOT NULL, `wouldTrigger` INTEGER NOT NULL, `topicKey` TEXT NOT NULL, `predictedSpeaker` TEXT NOT NULL, `confidence` REAL NOT NULL, `reason` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_shadow_logs_sessionId` ON `shadow_logs` (`sessionId`)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `session_reviews` (`sessionId` TEXT NOT NULL, `newKnowledgeJson` TEXT NOT NULL, `requirementGapsJson` TEXT NOT NULL, `commitmentsJson` TEXT NOT NULL, `upgradesJson` TEXT NOT NULL, `channel` TEXT NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`sessionId`))")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `review_jobs` (`jobId` TEXT NOT NULL, `sessionId` TEXT NOT NULL, `inputRevision` INTEGER NOT NULL, `status` TEXT NOT NULL, `retryCount` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`jobId`))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_review_jobs_sessionId` ON `review_jobs` (`sessionId`)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_review_jobs_status` ON `review_jobs` (`status`)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `commitments_ledger` (`commitmentId` TEXT NOT NULL, `sessionId` TEXT NOT NULL, `scopeId` TEXT NOT NULL, `sourceUtteranceId` TEXT NOT NULL, `sourceQuote` TEXT NOT NULL, `summary` TEXT NOT NULL, `approvalStatus` TEXT NOT NULL, `lifecycleStatus` TEXT NOT NULL, `dueAtMs` INTEGER, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`commitmentId`))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_ledger_sessionId` ON `commitments_ledger` (`sessionId`)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_ledger_approvalStatus` ON `commitments_ledger` (`approvalStatus`)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_commitments_ledger_scopeId` ON `commitments_ledger` (`scopeId`)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `memory_facts` (`factId` TEXT NOT NULL, `sessionId` TEXT NOT NULL, `scopeId` TEXT NOT NULL, `summary` TEXT NOT NULL, `trustLevel` TEXT NOT NULL, `sourceRefsJson` TEXT NOT NULL, `validUntilMs` INTEGER, `ownerApproved` INTEGER NOT NULL, `createdAtMs` INTEGER NOT NULL, PRIMARY KEY(`factId`))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_memory_facts_sessionId` ON `memory_facts` (`sessionId`)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS `index_memory_facts_scopeId` ON `memory_facts` (`scopeId`)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS `daily_reviews` (`localDate` TEXT NOT NULL, `zoneId` TEXT NOT NULL, `inputHash` TEXT NOT NULL, `revision` INTEGER NOT NULL, `sessionIdsJson` TEXT NOT NULL, `newKnowledgeJson` TEXT NOT NULL, `requirementGapsJson` TEXT NOT NULL, `commitmentsJson` TEXT NOT NULL, `upgradesJson` TEXT NOT NULL, `updatedAtMs` INTEGER NOT NULL, PRIMARY KEY(`localDate`))")
                         }
 
                         override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
@@ -646,21 +675,32 @@ class V2Slice1DualTrackAndInsightTest {
                 )
                 .build(),
         )
-        val rawDb = helper.writableDatabase
-        rawDb.execSQL("INSERT INTO sessions VALUES ('s_v4', 'Old', 'ENDED', 'NONE', 100, 200, 1, 'COMPLETE', 0, 0, 0, 'ok')")
-        rawDb.execSQL("INSERT INTO utterances VALUES ('u_v4', 's_v4', 'hi', 'UNCERTAIN', NULL, 0, 500, 1)")
-        TelecueDatabase.MIGRATION_4_5.migrate(rawDb)
-        rawDb.query("SELECT topicEpoch FROM sessions WHERE sessionId = 's_v4'").use { c ->
-            assertTrue(c.moveToFirst())
-            assertEquals(1, c.getInt(0))
-        }
-        rawDb.query("SELECT track, captureWallMs, topicEpoch FROM utterances WHERE utteranceId = 'u_v4'").use { c ->
-            assertTrue(c.moveToFirst())
-            assertEquals("mic", c.getString(0))
-            assertEquals(0L, c.getLong(1))
-            assertEquals(1, c.getInt(2))
+        helper.writableDatabase.apply {
+            execSQL("INSERT INTO sessions VALUES ('s_v4', 'Old', 'ENDED', 'NONE', 100, 200, 1, 'COMPLETE', 0, 0, 0, 'ok')")
+            execSQL("INSERT INTO utterances VALUES ('u_v4', 's_v4', 'hi', 'UNCERTAIN', NULL, 0, 500, 1)")
         }
         helper.close()
+
+        val migratedRoom = Room.databaseBuilder(appCtx, TelecueDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(
+                TelecueDatabase.MIGRATION_1_2,
+                TelecueDatabase.MIGRATION_2_3,
+                TelecueDatabase.MIGRATION_3_4,
+                TelecueDatabase.MIGRATION_4_5,
+            )
+            .allowMainThreadQueries()
+            .setQueryExecutor(Runnable::run)
+            .setTransactionExecutor(Runnable::run)
+            .build()
+        val migSession = migratedRoom.sessionDao().getById("s_v4")
+        assertNotNull(migSession)
+        assertEquals(1, migSession?.topicEpoch)
+        val migUtt = migratedRoom.utteranceDao().listForSession("s_v4").single()
+        assertEquals("mic", migUtt.track)
+        assertEquals(0L, migUtt.captureWallMs)
+        assertEquals(1, migUtt.topicEpoch)
+        migratedRoom.close()
+        dbFile.delete()
     }
 
     @Test
@@ -812,9 +852,9 @@ class V2Slice1DualTrackAndInsightTest {
 
         assertEquals(
             listOf(
-                "connect(proto=3,topic=2,ctx=2)",
+                "connect(proto=3,topic=2,ctx=2,ambient=true)",
                 "audio_v3(seq=1,track=MIC)",
-                "ctx_update(ctx=3,reset=true)",
+                "ctx_update(ctx=3,reset=true,topic=3)",
                 "audio_v3(seq=2,track=MIC)",
             ),
             gateway.wireTrace,
@@ -822,5 +862,139 @@ class V2Slice1DualTrackAndInsightTest {
 
         controller.endSession()
         advanceUntilIdle()
+    }
+
+    @Test
+    fun `B24 B25 B26 B31 - multi-reset epoch sync, 2-frame VAD flush boundary, muted offline replay, and wall-time DAO ordering`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway()
+        // Production 2-frame streaming chunk config (streamEmitChunkFrames = 2) to exercise B25!
+        val prod2FrameVadCfg = VadConfig(
+            speechThreshold = 0.5f,
+            preSpeechFrames = 0,
+            postSpeechFrames = 2,
+            streamEmitChunkFrames = 2,
+        )
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            vadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), prod2FrameVadCfg),
+            playbackVadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), prod2FrameVadCfg),
+            backoffPolicy = ExponentialBackoffPolicy(initialDelayMs = 100L, maxDelayMs = 200L),
+            tickIntervalMs = 0L,
+        )
+
+        controller.startSession(this, "sess_r3")
+        advanceUntilIdle()
+        gateway.wireTrace.clear()
+
+        // 1) B25: Begin speech (frame 1 emits onset seq=1), capture 1 additional 32ms frame (held inside 2-frame VadSegmenter),
+        // advanceTopicContext(), then capture speech frame in topic 2 -> pending frame MUST flush as seq=2 BEFORE ctx_update!
+        val loud = ByteArray(1024) { if (it % 2 == 1) 0x40 else 0x00 }
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1000L, track = AudioTrackKind.MIC))
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1032L, track = AudioTrackKind.MIC))
+        advanceUntilIdle()
+        // Only onset seq=1 sent so far; second 32ms frame is pending inside VadSegmenter!
+        assertEquals(listOf("audio_v3(seq=1,track=MIC)"), gateway.wireTrace)
+        controller.advanceTopicContext() // -> topicEpoch=2, ctx=2: MUST flush pending frame as seq=2 under topic 1 BEFORE ctx_update!
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1064L, track = AudioTrackKind.MIC))
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                "audio_v3(seq=1,track=MIC)",
+                "audio_v3(seq=2,track=MIC)",
+                "ctx_update(ctx=2,reset=true,topic=2)",
+                "audio_v3(seq=3,track=MIC)",
+            ),
+            gateway.wireTrace,
+        )
+
+        // 2) B24 + B26: Go offline, mute ambient mode, record muted topic 2 speech (onset seq=4),
+        // advance topic TWICE offline (skipping empty topic 3 -> topicEpoch=4, ctx=4), unmute, record topic 4 speech (onset seq=5), and reconnect!
+        gateway.wireTrace.clear()
+        gateway.channel?.trySend(GatewayEvent.Disconnected("tunnel_drop"))
+        advanceTimeBy(10L)
+
+        controller.setAmbientAutoEnabled(false)
+        audio.frames.emit(AudioFrame(loud, timestampMs = 3000L, track = AudioTrackKind.MIC))
+        advanceTimeBy(5L)
+
+        controller.advanceTopicContext() // empty topic 3 (ctx=3)
+        controller.advanceTopicContext() // topic 4 (ctx=4)
+        controller.setAmbientAutoEnabled(true)
+        audio.frames.emit(AudioFrame(loud, timestampMs = 4000L, track = AudioTrackKind.MIC))
+
+        advanceTimeBy(150L)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "connect(proto=3,topic=2,ctx=2,ambient=false)",
+                "ambient_mode(false)",
+                "audio_v3(seq=4,track=MIC)",
+                "ctx_update(ctx=3,reset=true,topic=3)",
+                "ctx_update(ctx=4,reset=true,topic=4)",
+                "ambient_mode(true)",
+                "audio_v3(seq=5,track=MIC)",
+            ),
+            gateway.wireTrace,
+        )
+
+        // Gateway responds with topic_epoch=4 utterance: Android MUST render it live (zero epoch desync)!
+        gateway.channel?.trySend(
+            GatewayEvent.UtteranceReceived(
+                utteranceId = "u_ep4_live",
+                text = "第四话题实时生效",
+                startMs = 0L,
+                endMs = 64L,
+                isFinal = true,
+                track = "mic",
+                captureWallMs = 1797140004064L,
+                topicEpoch = 4,
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("第四话题实时生效"), controller.uiState.value.liveTranscriptLines)
+
+        controller.endSession()
+        advanceUntilIdle()
+
+        // 3) B31: Merged-track Room DAO ordering puts newly asked MIC question (startMs=0, latest captureWallMs) LAST!
+        for (i in 1..10) {
+            db.utteranceDao().upsert(
+                UtteranceEntity(
+                    utteranceId = "pb_$i",
+                    sessionId = "sess_b31",
+                    text = "视频台词$i",
+                    speakerRole = "MEDIA",
+                    startMs = i * 20_000L,
+                    endMs = i * 20_000L + 2000L,
+                    isFinal = true,
+                    track = "playback",
+                    captureWallMs = 1_000_000L + i * 20_000L,
+                    topicEpoch = 1,
+                ),
+            )
+        }
+        db.utteranceDao().upsert(
+            UtteranceEntity(
+                utteranceId = "mic_latest_q",
+                sessionId = "sess_b31",
+                text = "帮我总结这段视频重点",
+                speakerRole = "UNCERTAIN",
+                startMs = 0L,
+                endMs = 1800L,
+                isFinal = true,
+                track = "mic",
+                captureWallMs = 1_250_000L,
+                topicEpoch = 1,
+            ),
+        )
+        val recent8 = db.utteranceDao().listForSession("sess_b31").takeLast(8)
+        assertEquals("mic_latest_q", recent8.last().utteranceId)
     }
 }

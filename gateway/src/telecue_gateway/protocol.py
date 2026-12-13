@@ -120,7 +120,7 @@ def parse_binary_audio_frame(
             raise ValueError("TCQ3 frame received on protocol_version 1 connection")
     if len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
         _m2, ep2, sq2, sc2 = V2_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
-        if ep2 > 0 and sq2 > 0 and sc2 > 0 and (len(raw) - V2_AUDIO_HEADER_SIZE) == sc2 * 2:
+        if ep2 >= 0 and sq2 > 0 and sc2 > 0 and (len(raw) - V2_AUDIO_HEADER_SIZE) == sc2 * 2:
             raise ValueError("TCQ2 frame received on protocol_version 1 connection")
     return DecodedAudioFrame(
         is_v2=False,

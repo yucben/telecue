@@ -487,30 +487,16 @@ fun TelecueShellScreen(
                                             profile = sellerProfile,
                                         )
                                         if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
-                                            if (container.database.sessionDao().getById(sid) != null) {
-                                                val formatted = buildString {
-                                                    append("【").append(note.title).append("】\n")
-                                                    append(note.summary)
-                                                    if (note.keyPoints.isNotEmpty()) {
-                                                        append("\n")
-                                                        note.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
-                                                    }
-                                                    if (note.tags.isNotEmpty()) {
-                                                        append("#").append(note.tags.joinToString(" #"))
-                                                    }
-                                                }.trim()
-                                                container.database.memoryFactDao().upsert(
-                                                    MemoryFactEntity(
-                                                        factId = "kn_${UUID.randomUUID().toString().take(8)}",
-                                                        sessionId = sid,
-                                                        scopeId = "knowledge_note",
-                                                        summary = formatted,
-                                                        trustLevel = "knowledge_card",
-                                                        sourceRefsJson = note.sourceExcerpt,
-                                                        ownerApproved = true,
-                                                        createdAtMs = System.currentTimeMillis(),
-                                                    ),
-                                                )
+                                            val saved = container.dailyMemoryRepository.saveKnowledgeNoteFact(
+                                                sessionId = sid,
+                                                factId = "kn_${UUID.randomUUID().toString().take(8)}",
+                                                title = note.title,
+                                                summary = note.summary,
+                                                keyPoints = note.keyPoints,
+                                                tags = note.tags,
+                                                sourceExcerpt = note.sourceExcerpt,
+                                            )
+                                            if (saved) {
                                                 noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
                                             } else {
                                                 noteBanner = "请先开启或选择一个有效会话再保存知识卡片"

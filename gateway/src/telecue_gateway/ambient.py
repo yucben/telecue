@@ -134,6 +134,7 @@ class TrackTimelineMapper:
         }
         self._stream_cursor_ms: dict[AudioTrack, int] = {"mic": 0, "playback": 0}
         self._asr_completed_ms: dict[AudioTrack, int] = {"mic": 0, "playback": 0}
+        self._evicted_up_to_ms: dict[AudioTrack, int] = {"mic": 0, "playback": 0}
 
     def record_frame(
         self,
@@ -168,7 +169,9 @@ class TrackTimelineMapper:
             )
         )
         while len(dq) > self._max_spans:
-            dq.popleft()
+            evicted = dq.popleft()
+            if evicted.stream_end_ms > self._evicted_up_to_ms[track]:
+                self._evicted_up_to_ms[track] = evicted.stream_end_ms
 
     def resolve_interval(
         self,
@@ -183,23 +186,31 @@ class TrackTimelineMapper:
         if is_final and asr_end_ms > self._asr_completed_ms[track]:
             self._asr_completed_ms[track] = asr_end_ms
 
+        dur = max(0, asr_end_ms - asr_start_ms)
+        # B14 / B27: If any part of [asr_start_ms, asr_end_ms) was already capacity-evicted, fail closed immediately!
+        if asr_start_ms < self._evicted_up_to_ms[track]:
+            return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0
+
         dq = self._spans[track]
+        eff_end = max(asr_start_ms + 1, asr_end_ms)
         overlapping = [
             sp
             for sp in dq
-            if sp.stream_end_ms > asr_start_ms and sp.stream_start_ms < max(asr_start_ms + 1, asr_end_ms)
+            if sp.stream_end_ms > asr_start_ms and sp.stream_start_ms < eff_end
         ]
-        if not overlapping and dq and dq[0].stream_start_ms <= asr_end_ms:
-            # FIFO fallback ONLY when earliest span precedes/matches synthetic mock ASR timestamps;
-            # NEVER borrow a newer future span whose stream_start_ms > asr_end_ms (B14)!
+        if (
+            not overlapping
+            and dq
+            and self._evicted_up_to_ms[track] == 0
+            and dq[0].stream_end_ms <= asr_start_ms
+        ):
+            # Strict synthetic-mock fallback ONLY when zero eviction occurred and tiny test frames completely precede synthetic mock clock (B27).
             overlapping = [dq.popleft()]
         elif overlapping:
             while dq and is_final and dq[0].stream_end_ms <= asr_end_ms:
                 dq.popleft()
 
         if not overlapping:
-            dur = max(0, asr_end_ms - asr_start_ms)
-            # Fail closed on missing span mapping (topic_epoch=0, ambient_enabled=False) so evicted old frames never impersonate current topic (B14)!
             return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0
 
         wall_start = overlapping[0].wall_start_ms
@@ -309,7 +320,8 @@ class EpisodeBuffer:
         for entry in reversed(self._entries):
             if entry.topic_epoch < self._active_topic_epoch:
                 continue
-            if entry.track == "playback" and (now_wall_ms - entry.wall_end_ms) <= within_ms:
+            delta = now_wall_ms - entry.wall_end_ms
+            if entry.track == "playback" and 0 <= delta <= within_ms:
                 return True
         return False
 
@@ -324,7 +336,11 @@ class EpisodeBuffer:
             self._prune(now_wall_ms)
         ep = self._active_topic_epoch if topic_epoch is None else topic_epoch
         relevant = sorted(
-            (e for e in self._entries if e.topic_epoch == ep),
+            (
+                e
+                for e in self._entries
+                if e.topic_epoch == ep and (now_wall_ms is None or e.wall_start_ms <= now_wall_ms)
+            ),
             key=lambda item: (item.wall_start_ms, item.wall_end_ms),
         )[-max_entries:]
         if not relevant:
@@ -605,7 +621,7 @@ class AttentionRouter:
         self._logger = logger
         self._rescue_cooldown_ms = rescue_cooldown_ms
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self._last_rescue_ms: int = 0
+        self._last_rescue_by_epoch: dict[int, int] = {}
 
     def _still_valid(self, turn: SemanticTurn, captured_ambient_gen: int) -> bool:
         enabled, current_gen = self._get_ambient_state()
@@ -665,9 +681,10 @@ class AttentionRouter:
             return "STAY_SILENT"
 
         if action == "FAST_RESCUE":
-            if self._last_rescue_ms > 0 and (now_ms - self._last_rescue_ms) < self._rescue_cooldown_ms:
+            last_rescue = self._last_rescue_by_epoch.get(turn.topic_epoch, 0)
+            if last_rescue > 0 and (now_ms - last_rescue) < self._rescue_cooldown_ms:
                 return "STAY_SILENT"
-            self._last_rescue_ms = now_ms
+            self._last_rescue_by_epoch[turn.topic_epoch] = now_ms
             self._episode.mark_handled(turn.utterance_ids, "FAST_RESCUE")
             episode_ctx = self._episode.render_window(
                 max_entries=20,

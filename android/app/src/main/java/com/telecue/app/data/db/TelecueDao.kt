@@ -32,7 +32,10 @@ interface UtteranceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(utterance: UtteranceEntity)
 
-    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY startMs ASC")
+    @Query(
+        "SELECT * FROM utterances WHERE sessionId = :sessionId " +
+            "ORDER BY CASE WHEN captureWallMs > 0 THEN captureWallMs ELSE startMs END ASC, startMs ASC",
+    )
     suspend fun listForSession(sessionId: String): List<UtteranceEntity>
 
     @Query("UPDATE utterances SET speakerRole = :speakerRole, voiceprintConfidence = :confidence WHERE utteranceId = :utteranceId")

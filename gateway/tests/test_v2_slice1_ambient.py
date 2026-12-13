@@ -15,6 +15,7 @@ from telecue_gateway.ambient import (
     DualTrackAckTracker,
     EpisodeBuffer,
     SemanticTurn,
+    TrackTimelineMapper,
     classify_turn_stage0,
     sanitize_insight_card_fields,
 )
@@ -620,11 +621,13 @@ def test_b04_b05_b08_b09_b10_end_to_end_regressions() -> None:
         time.sleep(0.02)
         ws.send_json({"type": "context_update", "context_version": 3, "reset_topic": True})
 
-        # Wait for seq=1 deferred audio_ack: must still arrive even though stale utterance is dropped (B04)!
+        # B04 + B29: Historical final utterance from topic_epoch=2 is delivered with topic_epoch=2 for archival
+        # while NEVER entering active topic_epoch=3 prompts, and seq=1 deferred audio_ack still advances!
         acked_1 = False
         for _ in range(10):
             msg = ws.receive_json()
-            assert msg.get("utterance", {}).get("text") != "旧话题抖音台词不应混入新话题"
+            if msg["type"] == "utterance" and msg["utterance"]["text"] == "旧话题抖音台词不应混入新话题":
+                assert msg["utterance"]["topic_epoch"] == 2
             if msg["type"] == "audio_ack" and msg["acked_seq"] >= 1:
                 acked_1 = True
                 break
@@ -855,9 +858,9 @@ def test_b12_b13_b14_b21_b22_same_track_topic_boundary_prompt_gen_eviction_mute_
             elif msg["type"] == "audio_ack":
                 acked_up_to = max(acked_up_to, msg["acked_seq"])
 
-        # B12: Topic 1 utterance dropped, Topic 2 640ms utterance DELIVERED (never discarded!), and seq 2 ACKed!
-        assert [u["text"] for u in delivered_utts] == ["新话题正常交付内容"]
-        assert delivered_utts[0]["topic_epoch"] == 2
+        # B12 + B29: Both historical Topic 1 final (topic_epoch=1) AND new Topic 2 640ms final (topic_epoch=2) are delivered!
+        by_text = {u["text"]: u["topic_epoch"] for u in delivered_utts}
+        assert by_text == {"旧话题机密词汇ALPHA": 1, "新话题正常交付内容": 2}
         assert acked_up_to == 2
 
         # 2) B21 + B13: Mute ambient mode, speak commercial MIC query (seq=3), and try explicit auto_cue while muted!
@@ -965,6 +968,233 @@ def test_b14_520_frames_after_topic_reset_never_relabels_delayed_old_transcript(
         assert ended is not None
         assert ended["last_acked_seq"] == 521
         assert ended["audio_gap_count"] == 0
-        # Delayed topic 1 utterance MUST NEVER be delivered or relabeled as topic_epoch=2!
-        assert all(u["text"] != "第1轮被延迟520帧的旧台词" for u in seen_utts)
-        assert all(u["topic_epoch"] == 2 for u in seen_utts)
+        # Delayed topic 1 utterance is delivered ONLY with topic_epoch=1 (NEVER relabeled as topic_epoch=2)!
+        old_matches = [u for u in seen_utts if u["text"] == "第1轮被延迟520帧的旧台词"]
+        assert len(old_matches) == 1
+        assert old_matches[0]["topic_epoch"] == 1
+        assert all(u["topic_epoch"] == 2 for u in seen_utts if u["text"] != "第1轮被延迟520帧的旧台词")
+
+
+@pytest.mark.asyncio
+async def test_b23_b24_b27_b28_b30_and_n13_n16_round3_regressions() -> None:
+    now_ms = int(time.time() * 1000)
+
+    # 1) B23: 10折 vs 1折/90% off, mixed 8点5折 / 8五折, and 八折半 vs 八折
+    p_10 = SellerProfile(pricing_boundaries=["标准挂牌价10折"])
+    assert validate_cue_commercial_safety(["可以直接打1折"], p_10, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["直接给90% off"], p_10, now_ms=now_ms).downgraded is True
+
+    p_empty = SellerProfile()
+    assert validate_cue_commercial_safety(["可以打8点5折"], p_empty, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可以给8五折"], p_empty, now_ms=now_ms).downgraded is True
+
+    p_8_half = SellerProfile(pricing_boundaries=["年付最高可给八折半"])
+    assert validate_cue_commercial_safety(["可以直接给八折"], p_8_half, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["年付可申请8.5折"], p_8_half, now_ms=now_ms).downgraded is False
+
+    # 2) N16: Structurally valid TCQ2 packet with stream_epoch=0 rejected on v1
+    v2_ep0 = encode_v2_audio_frame(0, 1, b"\x01\x00" * 40)
+    with pytest.raises(ValueError, match="protocol_version 1"):
+        parse_binary_audio_frame(v2_ep0, negotiated_v2=False, negotiated_version=1)
+
+    # 3) B27: Real capacity eviction (16,385 spans) fails closed on evicted [0, 32)
+    mapper = TrackTimelineMapper(sample_rate_hz=16000, max_spans_per_track=16384)
+    mapper.record_frame(
+        track="mic",
+        pcm_byte_len=1024,
+        capture_wall_ms=1032,
+        fallback_now_ms=1032,
+        topic_epoch=1,
+        ambient_enabled=False,
+        ambient_gen=1,
+    )
+    for idx in range(1, 16385):
+        w = 1032 + idx * 32
+        mapper.record_frame(
+            track="mic",
+            pcm_byte_len=1024,
+            capture_wall_ms=w,
+            fallback_now_ms=w,
+            topic_epoch=2,
+            ambient_enabled=True,
+            ambient_gen=2,
+        )
+    _ws, _we, ep_evicted, amb_evicted, gen_evicted = mapper.resolve_interval(
+        track="mic",
+        asr_start_ms=0,
+        asr_end_ms=32,
+        fallback_now_ms=999999,
+        current_topic_epoch=2,
+        is_final=True,
+    )
+    assert ep_evicted == 0
+    assert amb_evicted is False
+    assert gen_evicted == 0
+
+    # 4) B28: HTTP smart split across a 10-second capture discontinuity preserves exact wall boundaries!
+    def split_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "块"})
+
+    split_stream = OpenAITranscriptionsAsrStream(
+        endpoint_url="http://127.0.0.1:3425/v1/audio/transcriptions",
+        api_key="test-key",
+        model="mock-asr",
+        session_id="sess_b28",
+        chunk_ms=2000,
+        idle_flush_ms=0,
+        transport=httpx.MockTransport(split_handler),
+    )
+    await split_stream.start()
+    silent_64ms = b"\x00\x00" * 1024  # 2048 bytes = 64ms
+    for i in range(1, 49):
+        # 10-second capture gap after frame 16 (16 * 64 = 1024ms -> jumps +10,000ms)
+        wall_end = (10_000 + i * 64) if i <= 16 else (20_000 + i * 64)
+        await split_stream.send_audio(silent_64ms, audio_seq=i, topic_epoch=1, capture_wall_ms=wall_end)
+    await split_stream.finish()
+    b28_events = [ev async for ev in split_stream.events()]
+    await split_stream.close()
+    assert len(b28_events) == 2
+    assert b28_events[0].capture_start_wall_ms == 10_000
+    assert b28_events[0].capture_end_wall_ms == 22_000
+    assert b28_events[1].capture_start_wall_ms == 22_000
+    assert b28_events[1].capture_end_wall_ms == 23_072
+
+    # 5) N13: Future playback (> turn.end_wall_ms) excluded from has_recent_playback & render_window
+    ep_buf = EpisodeBuffer()
+    ep_buf.append(
+        Utterance(
+            utterance_id="u_future_pb",
+            session_id="s1",
+            text="未来的视频台词",
+            track="playback",
+            speaker="media",
+            capture_start_wall_ms=80_000,
+            capture_wall_ms=82_000,
+            start_ms=0,
+            end_ms=2000,
+        ),
+        now_wall_ms=82_000,
+        topic_epoch=1,
+    )
+    assert ep_buf.has_recent_playback(10_000) is False
+    assert "未来的视频台词" not in ep_buf.render_window(now_wall_ms=10_000)
+
+    # 6) B24 + B30 + N14 + N15: Absolute topic_epoch on context_update, rescue cooldown scoped per topic,
+    # auto_shadow rejected while muted, and slow triage cancelled immediately on session_end!
+    class TriageSlowLlm(AmbientFakeLlmProvider):
+        async def complete_json(self, messages: list[dict[str, str]], max_tokens: int = 700) -> str:
+            await asyncio.sleep(0.12)
+            return json.dumps({"action": "FAST_RESCUE"})
+
+    class SlowPlaybackAsrProvider:
+        async def open_stream(self, session_id: str, sample_rate_hz: int = 16000) -> Any:
+            is_pb = session_id.endswith("_pb")
+
+            class _Stream:
+                def __init__(self) -> None:
+                    self._q: asyncio.Queue[AsrEvent | None] = asyncio.Queue()
+                    self._idx = 0
+
+                async def send_audio(self, pcm_bytes: bytes) -> None:
+                    self._idx += 1
+                    txt = pcm_bytes.decode("utf-8")
+                    if is_pb:
+                        await asyncio.sleep(0.25)
+                    await self._q.put(
+                        AsrEvent(
+                            utterance_id=f"u_{'pb' if is_pb else 'mic'}_{self._idx}",
+                            text=txt,
+                            is_final=True,
+                            start_ms=0,
+                            end_ms=100,
+                        )
+                    )
+
+                async def finish(self) -> None:
+                    await self._q.put(None)
+
+                async def events(self) -> AsyncIterator[AsrEvent]:
+                    while True:
+                        it = await self._q.get()
+                        if it is None:
+                            break
+                        yield it
+
+                async def close(self) -> None:
+                    return
+
+            return _Stream()
+
+    triage_llm = TriageSlowLlm()
+    app = create_app(asr_provider=SlowPlaybackAsrProvider(), llm_provider=triage_llm, ambient_settle_ms=30)
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws/sessions/sess_b24_b30") as ws:
+        ws.send_json({"type": "session_start", "protocol_version": 3, "stream_epoch": 1, "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+
+        # B24: Multi-step offline topic jump sends absolute topic_epoch=3 in one context_update!
+        ws.send_json({"type": "context_update", "context_version": 3, "reset_topic": True, "topic_epoch": 3})
+        ws.send_bytes(encode_v3_audio_frame(1, 1, _utf8_pcm("多少钱？"), track="mic", capture_wall_ms=100_000))
+        got_ep3 = False
+        got_cue1 = False
+        for _ in range(15):
+            m = ws.receive_json()
+            if m["type"] == "utterance":
+                assert m["utterance"]["topic_epoch"] == 3
+                got_ep3 = True
+            elif m["type"] == "cue_final":
+                got_cue1 = True
+                break
+        assert got_ep3 and got_cue1
+
+        # N14: Advance to topic_epoch=4 immediately (<8s cooldown) -> new topic commercial objection MUST NOT be suppressed!
+        ws.send_json({"type": "context_update", "context_version": 4, "reset_topic": True, "topic_epoch": 4})
+        ws.send_bytes(encode_v3_audio_frame(1, 2, _utf8_pcm("太贵了！"), track="mic", capture_wall_ms=101_000))
+        got_cue2 = False
+        for _ in range(15):
+            m = ws.receive_json()
+            if m["type"] == "cue_final":
+                got_cue2 = True
+                break
+        assert got_cue2 is True
+
+        # N15: auto_shadow while muted must be cancelled without calling LLM
+        before_reqs = len(triage_llm.fast_requests)
+        ws.send_json({"type": "ambient_mode", "enabled": False})
+        ws.send_json({"type": "auto_cue", "trace_id": "tr_shadow_muted", "context_version": 4, "mode": "auto_shadow"})
+        for _ in range(6):
+            m = ws.receive_json()
+            if m["type"] == "cue_cancelled" and m["trace_id"] == "tr_shadow_muted":
+                break
+        assert len(triage_llm.fast_requests) == before_reqs
+        ws.send_json({"type": "ambient_mode", "enabled": True})
+
+        # B30: Start slow Stage-1 triage (120ms) + slow playback (250ms), then send session_end -> ZERO new fast_requests during shutdown!
+        ws.send_bytes(
+            encode_v3_audio_frame(
+                1,
+                3,
+                _utf8_pcm("我们团队目前在评估跨区域协同流程的重构方向与组织落地路径"),
+                track="mic",
+                capture_wall_ms=110_000,
+            )
+        )
+        ws.send_bytes(
+            encode_v3_audio_frame(
+                1,
+                4,
+                _utf8_pcm("后台播客慢速收尾"),
+                track="playback",
+                capture_wall_ms=110_500,
+            )
+        )
+        time.sleep(0.06)
+        reqs_before_end = len(triage_llm.fast_requests)
+        ws.send_json({"type": "session_end"})
+        for _ in range(20):
+            m = ws.receive_json()
+            assert m["type"] not in ("cue_delta", "cue_final", "insight_card")
+            if m["type"] == "session_ended":
+                break
+        assert len(triage_llm.fast_requests) == reqs_before_end

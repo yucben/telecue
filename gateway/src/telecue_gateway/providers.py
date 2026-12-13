@@ -623,13 +623,11 @@ class OpenAITranscriptionsAsrStream:
         self._buffer = bytearray()
         self._buffer_start_ms = 0
         self._buffer_topic_epoch = 0
-        self._buffer_wall_start_ms = 0
-        self._buffer_wall_end_ms = 0
         self._buffer_ambient_enabled: bool | None = None
         self._buffer_ambient_gen = 0
         self._buffer_max_seq = 0
         self._last_acked_seq = 0
-        self._seq_spans: deque[tuple[int, int]] = deque()
+        self._frame_spans: deque[tuple[int, int, int, int]] = deque()
         self._chunk_queue: asyncio.Queue[_QueuedAsrChunk | None] = asyncio.Queue(maxsize=16)
         self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
         self._in_flight_chunks = 0
@@ -813,48 +811,53 @@ class OpenAITranscriptionsAsrStream:
             return
         self._idle_flush_task = asyncio.create_task(self._idle_flush_after_delay())
 
-    def _consume_seq_bytes(self, consumed_bytes: int) -> int:
-        """Advance byte-aligned audio_seq spans and return ONLY fully-consumed sequence numbers (P0-8)."""
+    def _consume_frame_bytes(self, consumed_bytes: int) -> tuple[int, int, int]:
+        """Advance byte-aligned (seq, wall_start_ms, wall_end_ms) spans across smart splits & capture gaps (P0-8 / B28)."""
         remaining = max(0, consumed_bytes)
         fully_consumed_seq = self._last_acked_seq
-        while remaining > 0 and self._seq_spans:
-            span_len, span_seq = self._seq_spans[0]
+        first_wall_start = 0
+        last_wall_end = 0
+        saw_wall = False
+        while remaining > 0 and self._frame_spans:
+            span_len, span_seq, w_start, w_end = self._frame_spans[0]
             if remaining >= span_len:
                 remaining -= span_len
-                self._seq_spans.popleft()
+                self._frame_spans.popleft()
                 if span_seq > fully_consumed_seq:
                     fully_consumed_seq = span_seq
+                if w_end > 0 or w_start > 0:
+                    if not saw_wall:
+                        first_wall_start = w_start
+                        saw_wall = True
+                    last_wall_end = max(last_wall_end, w_end)
             else:
-                self._seq_spans[0] = (span_len - remaining, span_seq)
+                if w_end > 0 or w_start > 0:
+                    ratio = remaining / max(1, span_len)
+                    split_wall = w_start + int(round((w_end - w_start) * ratio))
+                    if not saw_wall:
+                        first_wall_start = w_start
+                        saw_wall = True
+                    last_wall_end = max(last_wall_end, split_wall)
+                    self._frame_spans[0] = (span_len - remaining, span_seq, split_wall, max(split_wall, w_end))
+                else:
+                    self._frame_spans[0] = (span_len - remaining, span_seq, 0, 0)
                 remaining = 0
         if fully_consumed_seq > self._last_acked_seq:
             self._last_acked_seq = fully_consumed_seq
-        return fully_consumed_seq
+        return fully_consumed_seq, first_wall_start, max(first_wall_start, last_wall_end)
 
     def _pop_buffered_chunk(self, byte_count: int) -> _QueuedAsrChunk:
-        """Atomically slice `byte_count` from `_buffer`, advance `_seq_spans`, and snapshot provenance (B01/B12/B14/B21)."""
+        """Atomically slice `byte_count` from `_buffer`, advance `_frame_spans`, and snapshot provenance (B01/B12/B14/B21/B28)."""
         take = min(max(0, byte_count), len(self._buffer))
         chunk = bytes(self._buffer[:take])
         del self._buffer[:take]
-        ack_seq = self._consume_seq_bytes(len(chunk))
+        ack_seq, w_start, w_end = self._consume_frame_bytes(len(chunk))
         chunk_dur_ms = int(len(chunk) / self._bytes_per_ms)
         start_ms = self._buffer_start_ms
         if len(self._buffer) == 0:
             end_ms = max(start_ms, int(self._total_bytes / self._bytes_per_ms))
-            w_start = self._buffer_wall_start_ms
-            w_end = max(w_start, self._buffer_wall_end_ms)
-            self._buffer_wall_start_ms = 0
-            self._buffer_wall_end_ms = 0
         else:
             end_ms = start_ms + chunk_dur_ms
-            w_start = self._buffer_wall_start_ms
-            if w_start > 0:
-                w_end = w_start + max(1, chunk_dur_ms)
-                if self._buffer_wall_end_ms > 0:
-                    w_end = min(w_end, self._buffer_wall_end_ms)
-                self._buffer_wall_start_ms = w_end
-            else:
-                w_end = 0
         self._buffer_start_ms = end_ms
         return _QueuedAsrChunk(
             pcm_chunk=chunk,
@@ -924,19 +927,11 @@ class OpenAITranscriptionsAsrStream:
             self._buffer_topic_epoch = topic_epoch
             self._buffer_ambient_enabled = ambient_enabled
             self._buffer_ambient_gen = ambient_gen
-            if capture_wall_ms > 0:
-                self._buffer_wall_start_ms = max(0, capture_wall_ms - frame_dur_ms)
-                self._buffer_wall_end_ms = capture_wall_ms
-            else:
-                self._buffer_wall_start_ms = 0
-                self._buffer_wall_end_ms = 0
-        elif capture_wall_ms > 0:
-            if self._buffer_wall_start_ms <= 0:
-                self._buffer_wall_start_ms = max(0, capture_wall_ms - int(round((len(self._buffer) + len(pcm_bytes)) / self._bytes_per_ms)))
-            self._buffer_wall_end_ms = max(self._buffer_wall_end_ms, capture_wall_ms)
 
+        frame_w_end = max(0, capture_wall_ms)
+        frame_w_start = max(0, frame_w_end - frame_dur_ms) if frame_w_end > 0 else 0
         self._buffer.extend(pcm_bytes)
-        self._seq_spans.append((len(pcm_bytes), max(0, audio_seq)))
+        self._frame_spans.append((len(pcm_bytes), max(0, audio_seq), frame_w_start, frame_w_end))
         self._total_bytes += len(pcm_bytes)
         if audio_seq > self._buffer_max_seq:
             self._buffer_max_seq = audio_seq

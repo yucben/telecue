@@ -6,9 +6,10 @@ from dataclasses import dataclass
 
 from telecue_gateway.domain import SellerProfile
 
-# Concrete commercial commitments: Arabic & Chinese discounts with strict boundaries across whitespace & decimals (B02/B19).
+# Concrete commercial commitments: unified Arabic/Chinese discount grammar + trailing 折半 + strict boundaries (B02/B19/B23).
+_DISCOUNT_NUM_CHARS = r"\d.一二三四五六七八九十零两半点"
 _DISCOUNT_RE = re.compile(
-    r"(?:(?<![\d.一二三四五六七八九十零两半点])(?:打\s*)?(?:\d+(?:\s*\.\s*\d+)?(?:\s+\d+)*|(?<!一波)[一二三四五六七八九十零两半点]+(?:\s+[一二三四五六七八九十零两半点]+)*)\s*折"
+    rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:\s*半)?"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价)",
     re.IGNORECASE,
@@ -30,7 +31,7 @@ _CN_DIGIT_MAP: dict[str, int] = {
 
 
 def _canonical_discount_token(raw: str) -> str | None:
-    """Normalize equivalent Chinese/Arabic discount expressions to exact 4-decimal folded value; return None if invalid/ambiguous (B19)."""
+    """Normalize equivalent Chinese/Arabic/mixed discount expressions to exact 4-decimal folded value; return None if invalid/ambiguous (B19/B23)."""
     s = re.sub(r"\s+", "", raw).lower()
     if s in ("半价", "打半折", "半折"):
         return "discount:5.0000"
@@ -43,33 +44,65 @@ def _canonical_discount_token(raw: str) -> str | None:
             return None
         fold = round((100.0 - pct_off) / 10.0, 4)
         return f"discount:{fold:.4f}"
-    if not s.endswith("折"):
+
+    trailing_half = False
+    if s.endswith("折半"):
+        trailing_half = True
+        core = s[:-2]
+    elif s.endswith("折"):
+        core = s[:-1]
+    else:
         return None
-    core = s[:-1]
+
     if core.startswith("打"):
         core = core[1:]
     if not core:
         return None
+
+    if trailing_half:
+        # "八折半" / "8折半" -> 8.5折; multi-digit or decimal before "折半" is invalid -> fail closed.
+        if len(core) != 1:
+            return None
+        if core.isdigit() and core != "0":
+            return f"discount:{int(core) + 0.5:.4f}"
+        if core in _CN_DIGIT_MAP and _CN_DIGIT_MAP[core] > 0:
+            return f"discount:{_CN_DIGIT_MAP[core] + 0.5:.4f}"
+        return None
+
     if core == "半":
         return "discount:5.0000"
-    if re.fullmatch(r"[1-9]\.\d{1,4}", core):
-        val = float(core)
-        return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
-    if re.fullmatch(r"[1-9]\d{0,3}", core):
-        val = float(core) if len(core) == 1 else float(f"{core[0]}.{core[1:]}")
-        return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
-    if core.count("点") > 1 or core.startswith("点") or core.endswith("点"):
+    # B23: Full-price "10折" / "10.0折" / "十折" is 10.0 (no discount), NEVER "1折" (1.0)!
+    if core in ("10", "10.0", "十"):
+        return "discount:10.0000"
+    if "十" in core or "半" in core:
         return None
-    cleaned_cn = core.replace("点", "")
-    if not cleaned_cn or len(cleaned_cn) > 4:
-        return None
-    if all(ch in _CN_DIGIT_MAP for ch in cleaned_cn):
-        digits = "".join(str(_CN_DIGIT_MAP[ch]) for ch in cleaned_cn)
-        if digits[0] == "0":
+
+    # Normalize mixed Chinese/Arabic numerals & "点" -> "." into pure ASCII digits/dot (e.g. "8点5" -> "8.5", "8五" -> "85").
+    mapped_chars: list[str] = []
+    for ch in core:
+        if ch.isdigit() or ch == ".":
+            mapped_chars.append(ch)
+        elif ch == "点":
+            mapped_chars.append(".")
+        elif ch in _CN_DIGIT_MAP:
+            mapped_chars.append(str(_CN_DIGIT_MAP[ch]))
+        else:
             return None
-        val = float(digits) if len(digits) == 1 else float(f"{digits[0]}.{digits[1:]}")
+    norm_num = "".join(mapped_chars)
+
+    if "." in norm_num:
+        if not re.fullmatch(r"[1-9]\.\d{1,4}", norm_num):
+            return None
+        val = float(norm_num)
         return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
-    return None
+
+    if not re.fullmatch(r"[1-9]\d{0,3}", norm_num):
+        return None
+    if len(norm_num) >= 2 and norm_num.endswith("0"):
+        # Ambiguous trailing-zero multi-digit form like "20折" / "80折" -> fail closed!
+        return None
+    val = float(norm_num) if len(norm_num) == 1 else float(f"{norm_num[0]}.{norm_num[1:]}")
+    return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
 _PRICE_QUOTE_RE = re.compile(
     r"(?:[¥￥$]\s*\d+(?:[.,]\d+)?(?:\s*[万千kKwW])?(?:/[年月天周])?"
     r"|\d+(?:\.\d+)?\s*(?:万元|万块|块钱|块(?:/[年月天周])?|元(?:/[年月天周])?|美元|美金|USD|RMB|CNY))",
