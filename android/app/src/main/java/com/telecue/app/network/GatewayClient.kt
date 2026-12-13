@@ -48,6 +48,7 @@ sealed interface GatewayEvent {
         val contextVersion: Int,
         val protocolVersion: Int = 1,
         val streamEpoch: Int = 0,
+        val vaultId: String = "",
     ) : GatewayEvent
 
     data class SessionEnded(
@@ -93,6 +94,10 @@ sealed interface GatewayEvent {
         val card: SecondBrainInsightCard,
     ) : GatewayEvent
 
+    data class MemorySavedReceived(
+        val memory: SyncedSecondBrainMemory,
+    ) : GatewayEvent
+
     data class CueDelta(
         val traceId: String,
         val cueId: String,
@@ -130,6 +135,43 @@ data class SecondBrainInsightCard(
     val contextVersion: Int = 1,
     val createdAtMs: Long = 0L,
     val channel: String = "slow",
+    val vaultId: String = "",
+    val cursorSeq: Long = 0L,
+)
+
+data class SyncedSecondBrainMemory(
+    val memoryId: String,
+    val vaultId: String = "",
+    val cursorSeq: Long = 0L,
+    val sessionId: String,
+    val triggerSessionId: String = "",
+    val contributingSessionIds: List<String> = emptyList(),
+    val category: String = "knowledge_insight",
+    val title: String = "",
+    val summary: String = "",
+    val tags: List<String> = emptyList(),
+    val sourceTrack: String = "mic",
+    val sourceUtteranceIds: List<String> = emptyList(),
+    val sourceQuote: String = "",
+    val trustLevel: String = "session_memory",
+    val status: String = "active",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+data class SyncedInsightCardDelta(
+    val card: SecondBrainInsightCard,
+    val cursorSeq: Long = 0L,
+    val status: String = "active",
+    val updatedAtMs: Long = 0L,
+)
+
+data class GatewayMemorySyncBatch(
+    val vaultId: String = "",
+    val memories: List<SyncedSecondBrainMemory> = emptyList(),
+    val cards: List<SyncedInsightCardDelta> = emptyList(),
+    val nextCursor: Long = 0L,
+    val hasMore: Boolean = false,
 )
 
 /**
@@ -174,6 +216,30 @@ interface GatewayClient {
         streamEpoch = streamEpoch,
         recentUtterances = recentUtterances,
         profileRevision = profileRevision,
+    )
+
+    suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+        expectedVaultId: String?,
+        overrideWsUrl: String? = null,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = protocolVersion,
+        topicEpoch = topicEpoch,
+        ambientAuto = ambientAuto,
     )
 
     suspend fun sendAudio(pcm16: ByteArray): Boolean
@@ -495,6 +561,32 @@ class OkHttpGatewayClient(
         protocolVersion: Int,
         topicEpoch: Int,
         ambientAuto: Boolean,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = protocolVersion,
+        topicEpoch = topicEpoch,
+        ambientAuto = ambientAuto,
+        expectedVaultId = null,
+        overrideWsUrl = null,
+    )
+
+    override suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+        expectedVaultId: String?,
+        overrideWsUrl: String?,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
@@ -502,12 +594,16 @@ class OkHttpGatewayClient(
         activeGeneration = generation
         activeChannel = channel
 
-        val base = baseWsUrlProvider().trim().trimEnd('/')
+        val base = (overrideWsUrl?.takeIf { it.isNotBlank() } ?: baseWsUrlProvider()).trim().trimEnd('/')
         val url = "$base/ws/sessions/$sessionId"
         val reqBuilder = Request.Builder().url(url)
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
         }
         val request = reqBuilder.build()
         val startPayload = buildSessionStartJson(
@@ -790,6 +886,7 @@ class OkHttpGatewayClient(
                 contextVersion = obj["context_version"]?.jsonPrimitive?.intOrNull ?: 0,
                 protocolVersion = obj["protocol_version"]?.jsonPrimitive?.intOrNull ?: 1,
                 streamEpoch = obj["stream_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
+                vaultId = obj["vault_id"]?.jsonPrimitive?.content.orEmpty(),
             )
             "session_ended" -> GatewayEvent.SessionEnded(
                 sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
@@ -846,8 +943,16 @@ class OkHttpGatewayClient(
                         contextVersion = c["context_version"]?.jsonPrimitive?.intOrNull ?: 1,
                         createdAtMs = c["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                         channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                        vaultId = c["vault_id"]?.jsonPrimitive?.content.orEmpty(),
+                        cursorSeq = c["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
                     ),
                 )
+            }
+            "memory_saved" -> {
+                val m = obj["memory"]?.jsonObject ?: return null
+                val memoryId = m["memory_id"]?.jsonPrimitive?.content.orEmpty()
+                if (memoryId.isBlank()) return null
+                GatewayEvent.MemorySavedReceived(parseSyncedMemoryJsonObject(m))
             }
             "cue_delta" -> GatewayEvent.CueDelta(
                 traceId = obj["trace_id"]?.jsonPrimitive?.content.orEmpty(),
@@ -904,3 +1009,26 @@ class OkHttpGatewayClient(
         return GatewayEvent.CueFinal(cue)
     }
 }
+
+internal fun parseSyncedMemoryJsonObject(m: JsonObject): SyncedSecondBrainMemory =
+    SyncedSecondBrainMemory(
+        memoryId = m["memory_id"]?.jsonPrimitive?.content.orEmpty(),
+        vaultId = m["vault_id"]?.jsonPrimitive?.content.orEmpty(),
+        cursorSeq = m["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+        sessionId = m["session_id"]?.jsonPrimitive?.content.orEmpty(),
+        triggerSessionId = m["trigger_session_id"]?.jsonPrimitive?.content.orEmpty(),
+        contributingSessionIds = m["contributing_session_ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
+            ?: emptyList(),
+        category = m["category"]?.jsonPrimitive?.content ?: "knowledge_insight",
+        title = m["title"]?.jsonPrimitive?.content.orEmpty(),
+        summary = m["summary"]?.jsonPrimitive?.content.orEmpty(),
+        tags = m["tags"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+        sourceTrack = m["source_track"]?.jsonPrimitive?.content ?: "mic",
+        sourceUtteranceIds = m["source_utterance_ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
+            ?: emptyList(),
+        sourceQuote = m["source_quote"]?.jsonPrimitive?.content.orEmpty(),
+        trustLevel = m["trust_level"]?.jsonPrimitive?.content ?: "session_memory",
+        status = m["status"]?.jsonPrimitive?.content ?: "active",
+        createdAtMs = m["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+        updatedAtMs = m["updated_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+    )

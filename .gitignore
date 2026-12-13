@@ -12,6 +12,13 @@ eval_runs/
 local_eval/
 decisions.tsv
 .audit/
+.data/
+vault/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # Secrets & local config
 .env

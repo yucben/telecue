@@ -60,6 +60,8 @@ class Utterance(BaseModel):
 
 class InsightCardEnvelope(BaseModel):
     card_id: str
+    vault_id: str = ""
+    cursor_seq: int = 0
     trace_id: str
     session_id: str
     trigger_turn_id: str
@@ -71,6 +73,8 @@ class InsightCardEnvelope(BaseModel):
     context_version: int = Field(ge=0)
     created_at_ms: int = Field(ge=0)
     channel: str = "slow"
+    source_memory_revisions: dict[str, int] = Field(default_factory=dict, exclude=True)
+    turn_context_text: str = Field(default="", exclude=True)
 
 
 class CueEnvelope(BaseModel):
@@ -140,6 +144,12 @@ class KnowledgeNoteRequest(BaseModel):
 
 class KnowledgeNoteResponse(BaseModel):
     session_id: str
+    vault_id: str = ""
+    memory_id: str = ""
+    cursor_seq: int = 0
+    category: str = "knowledge_insight"
+    trust_level: str = "session_memory"
+    source_track: str = "mic"
     title: str
     summary: str
     key_points: list[str] = Field(default_factory=list)

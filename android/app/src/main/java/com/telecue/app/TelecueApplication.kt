@@ -20,6 +20,7 @@ import com.telecue.app.network.SecondBrainInsightCard
 import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.SellerReviewRepository
+import com.telecue.app.review.SharedPrefsMemorySyncCursorStore
 import com.telecue.app.session.SessionController
 import com.telecue.app.session.SessionRuntime
 import com.telecue.app.shadow.OwnerVoiceprintEnroller
@@ -30,6 +31,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,6 +90,7 @@ class TelecueAppContainer(private val appContext: Context) {
         profileRepository = profileRepository,
         sessionDao = database.sessionDao(),
     )
+    val syncCursorStore: SharedPrefsMemorySyncCursorStore = SharedPrefsMemorySyncCursorStore(prefs)
     val dailyMemoryRepository: DailyMemoryRepository = DailyMemoryRepository(
         sessionDao = database.sessionDao(),
         utteranceDao = database.utteranceDao(),
@@ -100,6 +103,7 @@ class TelecueAppContainer(private val appContext: Context) {
         dailyReviewDao = database.dailyReviewDao(),
         database = database,
         onSessionDeleted = { sid -> purgeDeletedSessionUiState(sid) },
+        syncCursorStore = syncCursorStore,
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
@@ -129,6 +133,8 @@ class TelecueAppContainer(private val appContext: Context) {
     private val inboxJson = Json { ignoreUnknownKeys = true }
     private val startupInsightInbox: List<SecondBrainInsightCard> = loadPersistedInsightInbox()
     private val startupInsightCardIds: Set<String> = startupInsightInbox.map { it.cardId }.toSet()
+    private val sessionPinnedWsUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val endpointEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     val sessionController: SessionController = SessionController(
         audioSource = audioSource,
@@ -164,6 +170,51 @@ class TelecueAppContainer(private val appContext: Context) {
         },
         initialInsightCards = startupInsightInbox,
         onInsightCardsChanged = { cards -> savePersistedInsightInbox(cards) },
+        onInsightCardReceived = { card ->
+            val originEp = syncCursorStore.getReviewJobOriginEndpoint(card.sessionId)
+            val currentEp = _endpointConfig.value.httpUrl.trim().trimEnd('/')
+            if (originEp.isNotBlank() && originEp != currentEp) {
+                false
+            } else {
+                dailyMemoryRepository.applyLiveInsightCard(card, currentEndpoint = currentEp)
+            }
+        },
+        onMemorySavedReceived = { mem ->
+            val checkSid = mem.triggerSessionId.ifBlank { mem.sessionId }
+            val originEp = syncCursorStore.getReviewJobOriginEndpoint(checkSid)
+            val currentEp = _endpointConfig.value.httpUrl.trim().trimEnd('/')
+            if (originEp.isNotBlank() && originEp != currentEp) {
+                false
+            } else {
+                dailyMemoryRepository.applyLiveSyncedMemory(mem, currentEndpoint = currentEp)
+            }
+        },
+        canConnectSessionToGateway = { sid ->
+            val cfg = _endpointConfig.value
+            val currentHttp = cfg.httpUrl.trim().trimEnd('/')
+            val currentWs = cfg.wsUrl.trim().trimEnd('/')
+            syncCursorStore.recordReviewJobOrigin(sid, syncCursorStore.getVaultId(), currentHttp)
+            sessionPinnedWsUrls.putIfAbsent(sid, currentWs)
+            val originEp = syncCursorStore.getReviewJobOriginEndpoint(sid)
+            val pinnedWs = sessionPinnedWsUrls[sid]
+            (originEp.isBlank() || originEp == currentHttp) && (pinnedWs == null || pinnedWs == currentWs)
+        },
+        getSessionExpectedVaultId = { sid ->
+            syncCursorStore.getReviewJobOriginVault(sid).ifBlank { null }
+        },
+        getSessionPinnedWsUrl = { sid ->
+            sessionPinnedWsUrls[sid]
+        },
+        onSessionVaultAcked = { sid, ackedVid ->
+            val originEp = syncCursorStore.getReviewJobOriginEndpoint(sid).ifBlank { _endpointConfig.value.httpUrl }
+            syncCursorStore.recordReviewJobOrigin(sid, ackedVid, originEp)
+            if (syncCursorStore.getVaultId().isBlank() && syncCursorStore.getCursor() == 0L) {
+                val currentEp = _endpointConfig.value.httpUrl.trim().trimEnd('/')
+                if (originEp.trim().trimEnd('/') == currentEp) {
+                    syncCursorStore.adoptUnboundPendingOperations(ackedVid, currentEp)
+                }
+            }
+        },
     )
 
     val sessionRuntime: SessionRuntime = SessionRuntime(
@@ -200,7 +251,30 @@ class TelecueAppContainer(private val appContext: Context) {
             sessionRuntime.recoverAfterProcessRestart()
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val validSids = database.sessionDao().observeAll().first().map { it.sessionId }.toSet()
-            sessionController.retainValidSessionCards(validSids, onlyAmongCardIds = startupInsightCardIds)
+            syncCursorStore.bindUnboundSessionsToOrigin(
+                validSids,
+                syncCursorStore.getVaultId(),
+                _endpointConfig.value.httpUrl,
+            )
+            for (delSid in syncCursorStore.getLocallyDeletedSessions()) {
+                sessionController.purgeSessionCards(delSid)
+            }
+            val gatewaySyncedCardIds = syncCursorStore.getSyncedGatewayCardIds()
+            sessionController.retainValidSessionCards(
+                validSessionIds = validSids,
+                onlyAmongCardIds = startupInsightCardIds - gatewaySyncedCardIds,
+            )
+            val roomCards = dailyMemoryRepository.loadActiveInsightCards(30)
+            if (roomCards.isNotEmpty()) {
+                sessionController.applySyncedInsightCards(roomCards, emptySet())
+            }
+            syncSecondBrainWithGateway()
+            val bootCfg = _endpointConfig.value
+            dailyMemoryRepository.processPendingReviewJobs(
+                reviewRepository,
+                reviewApi.pinnedTo(bootCfg.httpUrl, bootCfg.authToken),
+                currentEndpoint = bootCfg.httpUrl,
+            )
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(
@@ -218,22 +292,243 @@ class TelecueAppContainer(private val appContext: Context) {
     }
 
     private fun purgeDeletedSessionUiState(sessionId: String) {
+        val removedCardIds = sessionController.uiState.value.insightCards
+            .filter { it.sessionId == sessionId }
+            .map { it.cardId }
+        if (removedCardIds.isNotEmpty()) {
+            syncCursorStore.removeSyncedGatewayCardIds(removedCardIds)
+        }
         sessionController.purgeSessionCards(sessionId)
         TelecueNotificationHelper.cancelSessionNotifications(appContext, sessionId)
+        appScope.launch {
+            syncSecondBrainWithGateway()
+        }
     }
 
-    suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()
+    suspend fun syncSecondBrainWithGateway(): Int {
+        val capturedEpoch = endpointEpoch.get()
+        val cfg = _endpointConfig.value
+        val pinnedApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken)
+        return dailyMemoryRepository.syncFromGateway(
+            gatewayApi = pinnedApi,
+            currentEndpoint = cfg.httpUrl,
+            isTargetStillCurrent = { endpointEpoch.get() == capturedEpoch },
+            onCardsSynced = { activeCards, revokedIds ->
+                if (endpointEpoch.get() == capturedEpoch) {
+                    sessionController.applySyncedInsightCards(activeCards, revokedIds)
+                }
+            },
+            onVaultReset = { _ ->
+                if (endpointEpoch.get() == capturedEpoch) {
+                    sessionController.clearLatestAutoSavedMemory()
+                    sessionController.replaceInsightCards(emptyList())
+                }
+            },
+            onMemoriesRevoked = { revokedMemoryIds ->
+                if (endpointEpoch.get() == capturedEpoch) {
+                    revokedMemoryIds.forEach { mid -> sessionController.clearLatestAutoSavedMemory(mid) }
+                }
+            },
+            onMemoriesUpdated = { updatedMems ->
+                if (endpointEpoch.get() == capturedEpoch) {
+                    sessionController.reconcileLatestAutoSavedMemory(updatedMems)
+                }
+            },
+        )
+    }
 
-    suspend fun resumeExclusiveSession(): Boolean = sessionRuntime.resumeSession()
+    suspend fun canUploadSessionToCurrentGateway(sessionId: String): Boolean {
+        val cfg = _endpointConfig.value
+        val pinnedApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken)
+        return dailyMemoryRepository.resolveSafeReviewTarget(
+            sessionId = sessionId,
+            gatewayApi = pinnedApi,
+            currentEndpoint = cfg.httpUrl,
+        ).first != null
+    }
+
+    suspend fun executeDeepAssistSafely(
+        sessionId: String,
+        utterances: List<com.telecue.app.data.db.UtteranceEntity>,
+        profile: com.telecue.app.domain.SellerProfile,
+        currentCueLines: List<String>,
+    ): Pair<Boolean, com.telecue.app.review.DeepAssistResult?> {
+        val cfg = _endpointConfig.value
+        val pinnedProbeApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken)
+        val (safeApi, expectedVid) = dailyMemoryRepository.resolveSafeReviewTarget(
+            sessionId = sessionId,
+            gatewayApi = pinnedProbeApi,
+            currentEndpoint = cfg.httpUrl,
+        )
+        if (safeApi == null) return false to null
+        val pinnedTargetApi = pinnedProbeApi.pinnedTo(cfg.httpUrl, cfg.authToken, expectedVid)
+        return true to pinnedTargetApi.fetchDeepAssist(
+            sessionId = sessionId,
+            utterances = utterances,
+            profile = profile,
+            currentCueLines = currentCueLines,
+            expectedVaultId = expectedVid,
+        )
+    }
+
+    suspend fun captureAndSaveKnowledgeNoteSafely(
+        sessionId: String,
+        utterances: List<com.telecue.app.data.db.UtteranceEntity>,
+        profile: com.telecue.app.domain.SellerProfile,
+        fallbackFactIdProvider: () -> String,
+    ): Triple<Boolean, com.telecue.app.review.KnowledgeNoteResult?, Boolean> {
+        val capturedEpoch = endpointEpoch.get()
+        val cfg = _endpointConfig.value
+        val pinnedProbeApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken)
+        val (safeApi, expectedVid) = dailyMemoryRepository.resolveSafeReviewTarget(
+            sessionId = sessionId,
+            gatewayApi = pinnedProbeApi,
+            currentEndpoint = cfg.httpUrl,
+        )
+        if (safeApi == null) return Triple(false, null, false)
+        val pinnedTargetApi = pinnedProbeApi.pinnedTo(cfg.httpUrl, cfg.authToken, expectedVid)
+        val note = pinnedTargetApi.captureKnowledgeNote(
+            sessionId = sessionId,
+            utterances = utterances,
+            profile = profile,
+            expectedVaultId = expectedVid,
+        )
+        if (note == null || note.title.isBlank() || note.title == "空白摘录") {
+            return Triple(true, note, false)
+        }
+        val syncedToGateway = note.memoryId.startsWith("mem_")
+        val resolvedFactId = note.memoryId.ifBlank { fallbackFactIdProvider() }
+        val saved = dailyMemoryRepository.saveKnowledgeNoteFact(
+            sessionId = sessionId,
+            factId = resolvedFactId,
+            title = note.title,
+            summary = note.summary,
+            keyPoints = note.keyPoints,
+            tags = note.tags,
+            sourceExcerpt = note.sourceExcerpt,
+            originVaultId = if (syncedToGateway) note.vaultId else "",
+            cursorSeq = note.cursorSeq,
+            category = note.category,
+            trustLevel = if (syncedToGateway) note.trustLevel else "knowledge_card",
+            currentEndpoint = cfg.httpUrl,
+            isTargetStillCurrent = { !syncedToGateway || endpointEpoch.get() == capturedEpoch },
+        )
+        return Triple(true, note, saved)
+    }
+
+    suspend fun loadSessionReviewSafely(
+        sessionId: String,
+        preferCachedOnline: Boolean = true,
+    ): com.telecue.app.review.SessionReviewData {
+        val cfg = _endpointConfig.value
+        val pinnedApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken)
+        return dailyMemoryRepository.loadSessionReviewWithOriginGuard(
+            sessionId = sessionId,
+            reviewRepository = reviewRepository,
+            gatewayApi = pinnedApi,
+            currentEndpoint = cfg.httpUrl,
+            preferCachedOnline = preferCachedOnline,
+        )
+    }
+
+    fun dismissSecondBrainCard(cardId: String) {
+        sessionController.dismissInsightCard(cardId)
+        appScope.launch {
+            val reloaded = dailyMemoryRepository.dismissSyncedInsightCard(cardId, limit = 30)
+            sessionController.replaceInsightCards(reloaded)
+        }
+    }
+
+    suspend fun revokeSecondBrainMemory(
+        memoryId: String,
+        scopeSessionId: String? = null,
+    ): Boolean {
+        val cfg = _endpointConfig.value
+        sessionController.clearLatestAutoSavedMemory(memoryId)
+        return dailyMemoryRepository.revokeMemoryFact(
+            factId = memoryId,
+            gatewayApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken),
+            scopeSessionId = scopeSessionId,
+            currentEndpoint = cfg.httpUrl,
+        )
+    }
+
+    suspend fun startExclusiveSession(): Boolean {
+        val started = sessionRuntime.startSession()
+        if (started) {
+            val activeSid = sessionController.uiState.value.session.sessionId
+            if (!activeSid.isNullOrBlank()) {
+                syncCursorStore.recordReviewJobOrigin(
+                    activeSid,
+                    syncCursorStore.getVaultId(),
+                    _endpointConfig.value.httpUrl,
+                )
+            }
+        }
+        return started
+    }
+
+    suspend fun resumeExclusiveSession(): Boolean {
+        val resumed = sessionRuntime.resumeSession()
+        if (resumed) {
+            val activeSid = sessionController.uiState.value.session.sessionId
+            if (!activeSid.isNullOrBlank()) {
+                syncCursorStore.recordReviewJobOrigin(
+                    activeSid,
+                    syncCursorStore.getVaultId(),
+                    _endpointConfig.value.httpUrl,
+                )
+            }
+        }
+        return resumed
+    }
 
     suspend fun pauseExclusiveSession() = sessionRuntime.pauseSession()
 
-    suspend fun endExclusiveSession() = sessionRuntime.endSession()
+    suspend fun endExclusiveSession() {
+        val endingSid = sessionController.uiState.value.session.sessionId
+        val endingCfg = _endpointConfig.value
+        sessionRuntime.endSession()
+        appScope.launch {
+            if (!endingSid.isNullOrBlank()) {
+                dailyMemoryRepository.enqueueReviewJob(endingSid, originEndpoint = endingCfg.httpUrl)
+                val jobCfg = _endpointConfig.value
+                dailyMemoryRepository.processPendingReviewJobs(
+                    reviewRepository,
+                    reviewApi.pinnedTo(jobCfg.httpUrl, jobCfg.authToken),
+                    currentEndpoint = jobCfg.httpUrl,
+                )
+            }
+            syncSecondBrainWithGateway()
+            delay(2_500L)
+            syncSecondBrainWithGateway()
+        }
+    }
 
     fun updateEndpointConfig(wsUrl: String, httpUrl: String, authToken: String) {
         val cleanWs = wsUrl.trim().ifEmpty { "ws://127.0.0.1:8000" }
         val cleanHttp = httpUrl.trim().ifEmpty { deriveHttpUrl(cleanWs) }
         val cleanToken = authToken.trim()
+        val prevWs = _endpointConfig.value.wsUrl
+        val prevHttp = _endpointConfig.value.httpUrl
+        val prevVid = syncCursorStore.getVaultId()
+        val wsChanged = prevWs.trim().trimEnd('/') != cleanWs.trim().trimEnd('/')
+        val endpointChanged = prevHttp.trim().trimEnd('/') != cleanHttp.trim().trimEnd('/') || wsChanged
+        if (endpointChanged) {
+            endpointEpoch.incrementAndGet()
+            val activeSid = sessionController.uiState.value.session.sessionId
+            if (!activeSid.isNullOrBlank()) {
+                syncCursorStore.recordReviewJobOrigin(activeSid, prevVid, prevHttp)
+                sessionPinnedWsUrls.putIfAbsent(activeSid, prevWs.trim().trimEnd('/'))
+            }
+            syncCursorStore.freezeUnboundReviewJobsToOrigin(prevVid, prevHttp)
+            // R8-P1-1 / R8-P1-2: Reset transport connection state cleanly (`needsReconnectOnResume=true`)
+            // and invalidate any in-flight syncs via endpointEpoch before purging the old vault mirror!
+            sessionController.disconnectTransportForEndpointSwitch()
+            syncCursorStore.resetActiveVaultMirror("")
+            sessionController.clearLatestAutoSavedMemory()
+            sessionController.replaceInsightCards(emptyList())
+        }
         prefs.edit()
             .putString(KEY_WS_URL, cleanWs)
             .putString(KEY_HTTP_URL, cleanHttp)
@@ -241,13 +536,30 @@ class TelecueAppContainer(private val appContext: Context) {
         tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
         _gatewayHealthOnline.value = null
-        refreshGatewayHealth()
+        if (endpointChanged) {
+            healthProbeJob?.cancel()
+            appScope.launch {
+                if (sessionController.uiState.value.session.status == SessionStatus.ACTIVE) {
+                    pauseExclusiveSession()
+                }
+                dailyMemoryRepository.resetMirrorForEndpointSwitch()
+                val existingSids = database.sessionDao().observeAll().first().map { it.sessionId }
+                syncCursorStore.bindUnboundSessionsToOrigin(existingSids, prevVid, prevHttp)
+                refreshGatewayHealth()
+            }
+        } else {
+            refreshGatewayHealth()
+        }
     }
 
     fun refreshGatewayHealth() {
         healthProbeJob?.cancel()
         healthProbeJob = appScope.launch {
-            _gatewayHealthOnline.value = reviewApi.checkHealth()
+            val online = reviewApi.checkHealth()
+            _gatewayHealthOnline.value = online
+            if (online) {
+                syncSecondBrainWithGateway()
+            }
         }
     }
 
@@ -390,7 +702,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 )
             }
         }.toString()
-        prefs.edit().putString(KEY_INSIGHT_INBOX_JSON, serialized).apply()
+        prefs.edit().putString(KEY_INSIGHT_INBOX_JSON, serialized).commit()
     }
 
     private fun loadEndpointConfig(): GatewayEndpointConfig {

@@ -323,6 +323,49 @@ class OpenAICompatibleLlmProvider:
             raise ProviderRequestError("LLM response choice missing message content")
         return content
 
+    async def complete_tool_calls(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        max_tokens: int = 550,
+    ) -> dict[str, Any]:
+        """Execute one OpenAI-compatible chat completion step with function tool-calling enabled."""
+        if not self._api_key:
+            raise ProviderConfigError("API key is required for tool-calling LLM completion")
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        body: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        client = self._get_client()
+        try:
+            resp = await client.post(
+                f"{self._base_url}/chat/completions",
+                headers=headers,
+                json=body,
+            )
+            if resp.status_code >= 400:
+                raise ProviderRequestError(f"LLM endpoint returned HTTP {resp.status_code}")
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderRequestError(f"LLM tool-calling failure: {type(exc).__name__}") from exc
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise ProviderRequestError("LLM tool-calling response contained no choices")
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict):
+            raise ProviderRequestError("LLM tool-calling choice missing message object")
+        return msg
+
 
 class DashScopeParaformerAsrStream:
     """Streaming ASR session backed by Alibaba DashScope Paraformer Realtime v2."""

@@ -42,6 +42,7 @@ import com.telecue.app.network.GatewayClient
 import com.telecue.app.network.GatewayConnectionHandle
 import com.telecue.app.network.GatewayEvent
 import com.telecue.app.network.SecondBrainInsightCard
+import com.telecue.app.network.SyncedSecondBrainMemory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -112,6 +113,7 @@ data class LiveSessionUiState(
     val livePartialText: String? = null,
     val insightLoadingMessage: String? = null,
     val insightCards: List<SecondBrainInsightCard> = emptyList(),
+    val latestAutoSavedMemory: SyncedSecondBrainMemory? = null,
     val lastError: String? = null,
 )
 
@@ -147,6 +149,12 @@ class SessionController(
     private val onProactiveAlert: ((String, String) -> Unit)? = null,
     initialInsightCards: List<SecondBrainInsightCard> = emptyList(),
     private val onInsightCardsChanged: ((List<SecondBrainInsightCard>) -> Unit)? = null,
+    private val onInsightCardReceived: (suspend (SecondBrainInsightCard) -> Boolean)? = null,
+    private val onMemorySavedReceived: (suspend (SyncedSecondBrainMemory) -> Boolean)? = null,
+    private val canConnectSessionToGateway: ((String) -> Boolean)? = null,
+    private val getSessionExpectedVaultId: ((String) -> String?)? = null,
+    private val getSessionPinnedWsUrl: ((String) -> String?)? = null,
+    private val onSessionVaultAcked: ((String, String) -> Unit)? = null,
 ) {
     private val _uiState = MutableStateFlow(LiveSessionUiState(insightCards = initialInsightCards.take(30)))
     val uiState: StateFlow<LiveSessionUiState> = _uiState.asStateFlow()
@@ -442,8 +450,78 @@ class SessionController(
 
     fun purgeSessionCards(sessionId: String) {
         val updated = _uiState.value.insightCards.filterNot { it.sessionId == sessionId }
-        _uiState.value = _uiState.value.copy(insightCards = updated)
+        val clearedAutoMem = _uiState.value.latestAutoSavedMemory?.takeUnless {
+            it.sessionId == sessionId || it.triggerSessionId == sessionId
+        }
+        _uiState.value = _uiState.value.copy(
+            insightCards = updated,
+            latestAutoSavedMemory = clearedAutoMem,
+        )
         onInsightCardsChanged?.invoke(updated)
+    }
+
+    fun clearLatestAutoSavedMemory(memoryId: String? = null) {
+        val cur = _uiState.value.latestAutoSavedMemory ?: return
+        if (memoryId == null || cur.memoryId == memoryId) {
+            _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
+        }
+    }
+
+    fun reconcileLatestAutoSavedMemory(updatedMemories: List<SyncedSecondBrainMemory>) {
+        val cur = _uiState.value.latestAutoSavedMemory ?: return
+        val match = updatedMemories.lastOrNull { it.memoryId == cur.memoryId } ?: return
+        val triggerRemoved = cur.triggerSessionId.isNotBlank() &&
+            match.contributingSessionIds.isNotEmpty() &&
+            cur.triggerSessionId !in match.contributingSessionIds
+        if (match.status == "revoked" || triggerRemoved) {
+            _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
+        } else {
+            _uiState.value = _uiState.value.copy(
+                latestAutoSavedMemory = match.copy(
+                    triggerSessionId = match.triggerSessionId.ifBlank { cur.triggerSessionId },
+                ),
+            )
+        }
+    }
+
+    fun applySyncedInsightCards(
+        activeCards: List<SecondBrainInsightCard>,
+        revokedCardIds: Set<String>,
+    ) {
+        val mergedById = LinkedHashMap<String, SecondBrainInsightCard>()
+        for (card in activeCards) {
+            if (card.cardId !in revokedCardIds) {
+                mergedById[card.cardId] = card
+            }
+        }
+        for (existing in _uiState.value.insightCards) {
+            if (existing.cardId !in revokedCardIds && existing.cardId !in mergedById) {
+                mergedById[existing.cardId] = existing
+            }
+        }
+        val updated = mergedById.values
+            .sortedByDescending { it.createdAtMs }
+            .take(30)
+        if (updated != _uiState.value.insightCards) {
+            _uiState.value = _uiState.value.copy(insightCards = updated)
+            onInsightCardsChanged?.invoke(updated)
+        }
+    }
+
+    fun replaceInsightCards(cards: List<SecondBrainInsightCard>) {
+        val bounded = cards
+            .distinctBy { it.cardId }
+            .sortedByDescending { it.createdAtMs }
+            .take(30)
+        if (bounded != _uiState.value.insightCards) {
+            _uiState.value = _uiState.value.copy(insightCards = bounded)
+            onInsightCardsChanged?.invoke(bounded)
+        }
+    }
+
+    fun purgeCardsByIds(cardIds: Set<String>) {
+        if (cardIds.isEmpty()) return
+        applySyncedInsightCards(emptyList(), cardIds)
     }
 
     fun retainValidSessionCards(
@@ -653,6 +731,13 @@ class SessionController(
         // Respect ADR-0001 / P1-3: refuse resuming while system preemption is still active.
         if (!interruptionSnapshot.canManuallyResume) {
             _uiState.value = _uiState.value.copy(canManuallyResume = false)
+            return false
+        }
+        val existingSid = _uiState.value.session.sessionId
+        if (existingSid != null && canConnectSessionToGateway?.invoke(existingSid) == false) {
+            _uiState.value = _uiState.value.copy(
+                lastError = "endpoint_changed: 当前会话录自原网关，请切回原网关或结束会话后开启新会话",
+            )
             return false
         }
         activeRuntimeScope = scope
@@ -928,6 +1013,37 @@ class SessionController(
         }
     }
 
+    /**
+     * R8-P1-1: Cleanly tears down the active WebSocket transport on endpoint switch while updating
+     * controller state (`connected=false`, `asrReady=false`, `needsReconnectOnResume=true`) and
+     * re-queuing unacknowledged audio so switching back to the originating endpoint and resuming
+     * immediately opens a fresh connection instead of recording into a closed socket!
+     */
+    fun disconnectTransportForEndpointSwitch() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        eventsJob?.cancel()
+        eventsJob = null
+        activeConnectionGeneration = -1L
+        asrReady = false
+        needsReconnectOnResume = true
+        gatewayClient.disconnect()
+        if (negotiatedProtocolVersion >= 2 && unackedAudio.isNotEmpty()) {
+            val toReplay = unackedAudio.toList().asReversed()
+            unackedAudio.clear()
+            for (chunk in toReplay) {
+                pcmBuffer.prepend(chunk)
+            }
+        }
+        _uiState.value = _uiState.value.copy(
+            connected = false,
+            reconnecting = false,
+            bufferedAudioBytes = pcmBuffer.bufferedBytes,
+            insightLoadingMessage = null,
+            transportState = TransportLinkState.OFFLINE,
+        )
+    }
+
     private suspend fun openScopedConnection(
         scope: CoroutineScope,
         sessionId: String,
@@ -944,6 +1060,15 @@ class SessionController(
         transmittedIntervals.clear()
         playbackTransmittedIntervals.clear()
         lastCaptureEndMs = null
+        if (canConnectSessionToGateway?.invoke(sessionId) == false) {
+            _uiState.value = _uiState.value.copy(
+                connected = false,
+                reconnecting = false,
+                transportState = TransportLinkState.OFFLINE,
+                lastError = "endpoint_changed: 网关地址已切换，已阻止向新网关上传原会话记录",
+            )
+            return
+        }
         streamEpoch += 1
         asrReady = false
         onSessionReset?.invoke()
@@ -967,11 +1092,20 @@ class SessionController(
                 }
                 .takeLast(8)
         }
-        // Re-verify session identity and ACTIVE lifecycle after suspension so teardown never reopens a stale socket (P1-04).
+        // Re-verify session identity, ACTIVE lifecycle, AND session-origin endpoint guard after suspension (P1-04 / R7-P1-1).
         if (sessionInstanceToken != capturedToken ||
             _uiState.value.session.sessionId != sessionId ||
             _uiState.value.session.status != SessionStatus.ACTIVE
         ) {
+            return
+        }
+        if (canConnectSessionToGateway?.invoke(sessionId) == false) {
+            _uiState.value = _uiState.value.copy(
+                connected = false,
+                reconnecting = false,
+                transportState = TransportLinkState.OFFLINE,
+                lastError = "endpoint_changed: 网关地址已切换，已阻止向新网关上传原会话记录",
+            )
             return
         }
         val firstBuffered = pcmBuffer.peekFirst()
@@ -983,6 +1117,8 @@ class SessionController(
         handshakeWireAmbientGen = startAmbientGen
         val snapshotProfile = activeSellerProfile
         connectedProfileRevision = snapshotProfile.profileRevision
+        val expectedVid = getSessionExpectedVaultId?.invoke(sessionId)?.trim()?.takeIf { it.isNotEmpty() }
+        val pinnedWsUrl = getSessionPinnedWsUrl?.invoke(sessionId)?.trim()?.takeIf { it.isNotEmpty() }
         val handle: GatewayConnectionHandle = gatewayClient.connectV3(
             sessionId = sessionId,
             sellerProfile = snapshotProfile,
@@ -993,6 +1129,8 @@ class SessionController(
             protocolVersion = snapshotPreferredProto,
             topicEpoch = startTopicEpoch,
             ambientAuto = startAmbient,
+            expectedVaultId = expectedVid,
+            overrideWsUrl = pinnedWsUrl,
         )
         activeConnectionGeneration = handle.generation
         eventsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -1454,6 +1592,9 @@ class SessionController(
             }
             is GatewayEvent.SessionAck -> {
                 negotiatedProtocolVersion = maxOf(1, event.protocolVersion)
+                if (event.vaultId.isNotBlank()) {
+                    onSessionVaultAcked?.invoke(sessionId, event.vaultId)
+                }
                 asrReady = true
                 _uiState.value = _uiState.value.copy(transportState = TransportLinkState.ASR_READY)
                 // Reconcile any SellerProfile update that occurred while WebSocket was opening (P0-03).
@@ -1694,7 +1835,7 @@ class SessionController(
                 if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled) return
                 if (event.contextVersion >= cueArbiter.currentContextVersion) {
-                    _uiState.value = _uiState.value.copy(insightLoadingMessage = event.message)
+                    _uiState.value = _uiState.value.copy(insightLoadingMessage = event.message.ifBlank { null })
                 }
             }
             is GatewayEvent.InsightCardReceived -> {
@@ -1702,6 +1843,11 @@ class SessionController(
                 if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled) return
                 if (event.card.contextVersion >= cueArbiter.currentContextVersion) {
+                    val accepted = onInsightCardReceived?.invoke(event.card) ?: true
+                    if (!accepted) {
+                        _uiState.value = _uiState.value.copy(insightLoadingMessage = null)
+                        return
+                    }
                     val updatedCards = (listOf(event.card) + _uiState.value.insightCards)
                         .distinctBy { it.cardId }
                         .take(30)
@@ -1718,6 +1864,20 @@ class SessionController(
                         }.trim().ifEmpty { event.card.headline }
                         onProactiveAlert?.invoke("第二大脑：${event.card.headline}", alertBody)
                     }
+                }
+            }
+            is GatewayEvent.MemorySavedReceived -> {
+                val memWithTrigger = if (event.memory.triggerSessionId.isNotBlank()) {
+                    event.memory
+                } else {
+                    event.memory.copy(triggerSessionId = sessionId)
+                }
+                // P3-3: Never display the auto-saved banner if DailyMemoryRepository rejected a locally revoked/deleted memory!
+                val accepted = onMemorySavedReceived?.invoke(memWithTrigger) ?: true
+                if (accepted && memWithTrigger.status == "active" && memWithTrigger.title.isNotBlank()) {
+                    _uiState.value = _uiState.value.copy(latestAutoSavedMemory = memWithTrigger)
+                } else if (_uiState.value.latestAutoSavedMemory?.memoryId == memWithTrigger.memoryId) {
+                    _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
                 }
             }
             is GatewayEvent.CueCancelled -> {
