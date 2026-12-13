@@ -90,6 +90,7 @@ class TelecueAppContainer(private val appContext: Context) {
         profileRepository = profileRepository,
         sessionDao = database.sessionDao(),
     )
+    val syncCursorStore: SharedPrefsMemorySyncCursorStore = SharedPrefsMemorySyncCursorStore(prefs)
     val dailyMemoryRepository: DailyMemoryRepository = DailyMemoryRepository(
         sessionDao = database.sessionDao(),
         utteranceDao = database.utteranceDao(),
@@ -102,7 +103,7 @@ class TelecueAppContainer(private val appContext: Context) {
         dailyReviewDao = database.dailyReviewDao(),
         database = database,
         onSessionDeleted = { sid -> purgeDeletedSessionUiState(sid) },
-        syncCursorStore = SharedPrefsMemorySyncCursorStore(prefs),
+        syncCursorStore = syncCursorStore,
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
@@ -204,7 +205,14 @@ class TelecueAppContainer(private val appContext: Context) {
             sessionRuntime.recoverAfterProcessRestart()
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val validSids = database.sessionDao().observeAll().first().map { it.sessionId }.toSet()
-            sessionController.retainValidSessionCards(validSids, onlyAmongCardIds = startupInsightCardIds)
+            for (delSid in syncCursorStore.getLocallyDeletedSessions()) {
+                sessionController.purgeSessionCards(delSid)
+            }
+            val gatewaySyncedCardIds = syncCursorStore.getSyncedGatewayCardIds()
+            sessionController.retainValidSessionCards(
+                validSessionIds = validSids,
+                onlyAmongCardIds = startupInsightCardIds - gatewaySyncedCardIds,
+            )
             syncSecondBrainWithGateway()
             dailyMemoryRepository.processPendingReviewJobs(reviewRepository, reviewApi)
             val existing = profileRepository.loadVoiceprintEmbedding()
@@ -224,6 +232,12 @@ class TelecueAppContainer(private val appContext: Context) {
     }
 
     private fun purgeDeletedSessionUiState(sessionId: String) {
+        val removedCardIds = sessionController.uiState.value.insightCards
+            .filter { it.sessionId == sessionId }
+            .map { it.cardId }
+        if (removedCardIds.isNotEmpty()) {
+            syncCursorStore.removeSyncedGatewayCardIds(removedCardIds)
+        }
         sessionController.purgeSessionCards(sessionId)
         TelecueNotificationHelper.cancelSessionNotifications(appContext, sessionId)
         appScope.launch {
@@ -236,6 +250,9 @@ class TelecueAppContainer(private val appContext: Context) {
             gatewayApi = reviewApi,
             onCardsSynced = { activeCards, revokedIds ->
                 sessionController.applySyncedInsightCards(activeCards, revokedIds)
+            },
+            onVaultReset = { oldSyncedCardIds ->
+                sessionController.purgeCardsByIds(oldSyncedCardIds)
             },
         )
 

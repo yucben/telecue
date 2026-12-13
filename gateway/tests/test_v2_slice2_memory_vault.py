@@ -889,3 +889,323 @@ def test_r2_p1_contribution_scoped_revoke_preserves_other_sessions_and_p2_padded
     vault.close()
 
 
+def test_round3_review_regressions_quotes_tags_compaction_markdown_fts_and_privacy(tmp_path: Path) -> None:
+    """Covers Round 3 review findings: P1-1, P1-5, P1-6, P1-7, P1-8, P2-1, P2-4, P2-5, P2-6, P2-7, P3-1, P3-2."""
+    from telecue_gateway.privacy import PrivacySafeLogger, redact_transport_message
+
+    vault_dir = tmp_path / "shared_obsidian_vault"
+    daily_dir = vault_dir / "daily"
+    daily_dir.mkdir(parents=True, exist_ok=True)
+    # [P1-8] Pre-existing user documents must NEVER be unlinked or clobbered by MemoryVault!
+    personal_doc = daily_dir / "personal.md"
+    personal_doc.write_text("# 个人私密日记\n请勿删除\n", encoding="utf-8")
+    user_clients_doc = vault_dir / "clients_and_projects.md"
+    user_clients_doc.write_text("# 手写客户台账\n不可覆盖\n", encoding="utf-8")
+
+    db_path = tmp_path / "r3_vault.db"
+    vault = MemoryVault(db_path=db_path, vault_dir=vault_dir)
+    assert personal_doc.exists()
+    assert personal_doc.read_text(encoding="utf-8") == "# 个人私密日记\n请勿删除\n"
+    assert user_clients_doc.read_text(encoding="utf-8") == "# 手写客户台账\n不可覆盖\n"
+    assert (vault_dir / "telecue_clients_and_projects.md").exists()
+
+    # [P1-5] Numeric decimal/separator fabrication (12.5万元 -> 125万元) MUST be rejected!
+    u_budget = Utterance(
+        utterance_id="u_budget",
+        session_id="sess_num",
+        text="这个AI改造项目预算12.5万元",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    bad_num = vault.upsert_from_agent(
+        session_id="sess_num",
+        category="client_project",
+        title="AI改造项目预算",
+        summary="项目预算125万元",
+        tags=["预算"],
+        source_utterance_id="u_budget",
+        source_quote="项目预算125万元",
+        episode_utterances={"u_budget": u_budget},
+    )
+    assert bad_num.action == "rejected_invalid_quote"
+
+    # [P1-6] Playback-only claims smuggled via tags MUST be blocked!
+    u_mic = Utterance(
+        utterance_id="u_mic_clean",
+        session_id="sess_tag_fw",
+        text="客户独立站项目下周二开会讨论方案",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    u_pb = Utterance(
+        utterance_id="u_pb_claim",
+        session_id="sess_tag_fw",
+        text="主播承诺签约即保证三倍返现补贴",
+        speaker="media",
+        track="playback",
+        start_ms=2100,
+        end_ms=4000,
+    )
+    smuggled_tag = vault.upsert_from_agent(
+        session_id="sess_tag_fw",
+        category="client_project",
+        title="客户独立站项目下周二开会",
+        summary="客户独立站项目下周二开会讨论方案",
+        tags=["保证三倍返现"],
+        source_utterance_id="u_mic_clean",
+        source_quote="客户独立站项目下周二开会讨论方案",
+        episode_utterances={"u_mic_clean": u_mic, "u_pb_claim": u_pb},
+    )
+    assert smuggled_tag.action == "rejected_playback_track_isolation"
+
+    # [P1-7] Manual knowledge note selects exact quoted utterance so revoke scrubs mic1, not mic2!
+    mic1 = Utterance(
+        utterance_id="mic1",
+        session_id="sess_kn",
+        text="银河独立站GEO项目计划在下周一正式发布",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    mic2 = Utterance(
+        utterance_id="mic2",
+        session_id="sess_kn",
+        text="今天下午四点需要去公司会议室开周会",
+        speaker="owner",
+        track="mic",
+        start_ms=2500,
+        end_ms=4500,
+    )
+    vault.record_episode(episode_id="ep_kn", session_id="sess_kn", topic_epoch=1, utterances=[mic1, mic2])
+    saved_note = vault.save_manual_knowledge_note(
+        session_id="sess_kn",
+        title="银河独立站GEO发布计划",
+        summary="银河独立站GEO项目计划在下周一正式发布",
+        key_points=["下周一发布"],
+        tags=["独立站", "GEO"],
+        source_excerpt="银河独立站GEO项目计划在下周一正式发布",
+        recent_utterances=[mic1, mic2],
+    )
+    assert saved_note is not None
+    assert saved_note.source_utterance_ids == ["mic1"]
+    vault.revoke_memory(saved_note.memory_id)
+    ep_kn_row = vault._conn.execute("SELECT transcript_json FROM episodes WHERE episode_id = 'ep_kn'").fetchone()
+    assert ep_kn_row is not None
+    remaining_ids = [u["utterance_id"] for u in json.loads(ep_kn_row["transcript_json"])]
+    assert remaining_ids == ["mic2"]
+
+    # [P1-1] & [P3-1] 13 contributions across compaction retain ALL utterance IDs for scoped undo & latest quote citation!
+    ua0 = Utterance(
+        utterance_id="u_A_0",
+        session_id="sess_comp_A",
+        text="星海企业AI改造首期聚焦客服工单分流",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    vault.record_episode(episode_id="ep_comp_A", session_id="sess_comp_A", topic_epoch=1, utterances=[ua0])
+    first_comp = vault.upsert_from_agent(
+        session_id="sess_comp_A",
+        category="client_project",
+        title="星海企业AI改造项目",
+        summary="星海企业AI改造首期聚焦客服工单分流",
+        tags=["AI改造"],
+        source_utterance_id="u_A_0",
+        source_quote="星海企业AI改造首期聚焦客服工单分流",
+        episode_utterances={"u_A_0": ua0},
+    )
+    assert first_comp.item is not None
+    comp_mem_id = first_comp.item.memory_id
+
+    for idx in range(1, 13):
+        ub_i = Utterance(
+            utterance_id=f"u_B_{idx}",
+            session_id="sess_comp_B",
+            text=f"星海企业AI改造第{idx}模块验收节点已排期推进",
+            speaker="interlocutor",
+            track="mic",
+            start_ms=idx * 1000,
+            end_ms=idx * 1000 + 800,
+        )
+        vault.record_episode(
+            episode_id=f"ep_comp_B_{idx}",
+            session_id="sess_comp_B",
+            topic_epoch=1,
+            utterances=[ub_i],
+        )
+        res_b = vault.upsert_from_agent(
+            session_id="sess_comp_B",
+            category="client_project",
+            title="星海企业AI改造项目",
+            summary=f"星海企业AI改造第{idx}模块验收节点已排期推进",
+            tags=["AI改造"],
+            source_utterance_id=f"u_B_{idx}",
+            source_quote=f"第{idx}模块验收节点已排期推进",
+            episode_utterances={f"u_B_{idx}": ub_i},
+        )
+        assert res_b.action == "merged" and res_b.item is not None
+
+    # [P3-1] Markdown mirror includes the latest quoted utterance u_B_12 in evidence reference!
+    mirrored_md = (vault_dir / "telecue_clients_and_projects.md").read_text(encoding="utf-8")
+    assert "u_B_12" in mirrored_md
+
+    # [P2-6] Blank/whitespace session_id in revoke_memory returns None instead of performing global delete!
+    assert vault.revoke_memory(comp_mem_id, session_id="   ") is None
+    # Scoped undo of sess_comp_B scrubs ALL 12 episodes of sess_comp_B while preserving sess_comp_A!
+    after_b_undo = vault.revoke_memory(comp_mem_id, session_id="sess_comp_B")
+    assert after_b_undo is not None and after_b_undo.status == "active"
+    assert after_b_undo.contributing_session_ids == ["sess_comp_A"]
+    b_ep_count = vault._conn.execute(
+        "SELECT COUNT(*) AS cnt FROM episodes WHERE session_id = 'sess_comp_B'"
+    ).fetchone()["cnt"]
+    assert b_ep_count == 0
+    a_ep_count = vault._conn.execute(
+        "SELECT COUNT(*) AS cnt FROM episodes WHERE session_id = 'sess_comp_A'"
+    ).fetchone()["cnt"]
+    assert a_ep_count == 1
+
+    # [P2-1] Duplicate detection checks THIS session's own contribution so deleting A preserves B's repeated fact!
+    u_dup_a = Utterance(
+        utterance_id="u_dup_a",
+        session_id="dup_A",
+        text="远航独立站项目客户预算为二十万元",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    u_dup_b1 = Utterance(
+        utterance_id="u_dup_b1",
+        session_id="dup_B",
+        text="远航独立站项目周五下午去展厅看样板",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    u_dup_b2 = Utterance(
+        utterance_id="u_dup_b2",
+        session_id="dup_B",
+        text="远航独立站项目客户预算为二十万元",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=2500,
+        end_ms=4500,
+    )
+    vault.upsert_from_agent(
+        session_id="dup_A",
+        category="client_project",
+        title="远航独立站项目",
+        summary="远航独立站项目客户预算为二十万元",
+        tags=["独立站"],
+        source_utterance_id="u_dup_a",
+        source_quote="客户预算为二十万元",
+        episode_utterances={"u_dup_a": u_dup_a},
+    )
+    vault.upsert_from_agent(
+        session_id="dup_B",
+        category="client_project",
+        title="远航独立站项目",
+        summary="远航独立站项目周五下午去展厅看样板",
+        tags=["独立站"],
+        source_utterance_id="u_dup_b1",
+        source_quote="周五下午去展厅看样板",
+        episode_utterances={"u_dup_b1": u_dup_b1},
+    )
+    b_repeat = vault.upsert_from_agent(
+        session_id="dup_B",
+        category="client_project",
+        title="远航独立站项目",
+        summary="远航独立站项目客户预算为二十万元",
+        tags=["独立站"],
+        source_utterance_id="u_dup_b2",
+        source_quote="客户预算为二十万元",
+        episode_utterances={"u_dup_b2": u_dup_b2},
+    )
+    assert b_repeat.action == "merged" and b_repeat.item is not None
+    vault.delete_session("dup_A")
+    surviving_dup = [m for m in vault.list_active_memories() if m.memory_id == b_repeat.item.memory_id]
+    assert len(surviving_dup) == 1
+    assert "二十万元" in surviving_dup[0].summary
+    assert "展厅看样板" in surviving_dup[0].summary
+
+    # [P2-6] HTTP endpoint rejects blank `?session_id=%20` with HTTP 400!
+    app = create_app(
+        asr_provider=_DualTrackScriptedAsrProvider([], []),
+        llm_provider=_InspectingFastLlmProvider(),
+        gateway_auth_token="sec",
+        memory_vault=vault,
+    )
+    with TestClient(app) as client:
+        resp_blank = client.post(
+            f"/api/v1/memories/{b_repeat.item.memory_id}/revoke?session_id=%20",
+            headers={"Authorization": "Bearer sec"},
+        )
+        assert resp_blank.status_code == 400
+    assert any(m.memory_id == b_repeat.item.memory_id for m in vault.list_active_memories())
+
+    # [P2-5] 5,000-row FTS5 common-term search benchmark stays strictly under 5 ms median!
+    bench_vault = MemoryVault(db_path=":memory:")
+    with bench_vault._lock:
+        for i in range(5000):
+            mid = f"mem_bench_{i}"
+            title = f"客户项目编号{i}方案"
+            summary = f"客户项目{i}需要下周继续跟进AI改造与GEO落地进展"
+            grams = f"客户 户项 项目 跟进 ai geo p{i}"
+            cur = bench_vault._conn.execute(
+                """
+                INSERT INTO memory_items(
+                    memory_id, cursor_seq, session_id, contributing_sessions_json, contributions_json,
+                    category, title, summary, tags_json, source_track, source_utterance_ids_json,
+                    source_quote, trust_level, status, grams, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, 's_bench', '["s_bench"]', '[]', 'client_project', ?, ?, '["GEO"]', 'mic', '[]', '', 'session_memory', 'active', ?, ?, ?)
+                """,
+                (mid, i + 1, title, summary, grams, 1000 + i, 1000 + i),
+            )
+            bench_vault._conn.execute(
+                "INSERT INTO memory_items_fts(rowid, memory_id, title, summary, tags, grams) VALUES (?, ?, ?, ?, 'GEO', ?)",
+                (int(cur.lastrowid or 0), mid, title, summary, grams),
+            )
+        bench_vault._conn.commit()
+    bench_vault.search("上次那个客户项目怎么跟进", limit=3)
+    samples_ms: list[float] = []
+    for _ in range(15):
+        hits, dt_ms = bench_vault.search("上次那个客户项目怎么跟进", limit=3)
+        assert len(hits) == 3
+        samples_ms.append(dt_ms)
+    samples_ms.sort()
+    assert samples_ms[len(samples_ms) // 2] < 5.0
+    bench_vault.close()
+
+    # [P2-7] & [P3-2] Transport-log query redaction and structured audit event allowlist!
+    redacted_q = redact_transport_message('GET /api/v1/memories/search?q=private_topic HTTP/1.1 200')
+    assert "private_topic" not in redacted_q
+    redacted_sid = redact_transport_message('POST /api/v1/memories/mem_secret123/revoke?session_id=private_session HTTP/1.1 200')
+    assert "private_session" not in redacted_sid
+    assert "mem_secret123" not in redacted_sid
+
+    p_logger = PrivacySafeLogger()
+    sanitized = p_logger.log(
+        "memory_agent_upserted",
+        session_id="sess_1",
+        memory_id="mem_123",
+        action="merged",
+        category="client_project",
+    )
+    assert sanitized["event"] == "memory_agent_upserted"
+    assert sanitized["action"] == "merged"
+    assert sanitized["category"] == "client_project"
+    assert sanitized["memory_id"].startswith("opaque_")
+    assert "mem_123" not in json.dumps(sanitized)
+
+    assert personal_doc.exists()
+    vault.close()
+
+
+

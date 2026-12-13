@@ -55,6 +55,11 @@ ALLOWED_EVENTS = frozenset(
         "deep_retrieve_error",
         "deep_search_error",
         "deep_reason_error",
+        "memory_agent_upserted",
+        "memory_agent_upsert_filtered",
+        "memory_agent_failed",
+        "memory_revoked",
+        "session_memory_deleted",
     }
 )
 
@@ -89,10 +94,45 @@ ALLOWED_ERROR_CODES = frozenset(
     }
 )
 
-OPAQUE_ID_KEYS = frozenset({"trace_id", "session_id", "cue_id", "card_id", "turn_id"})
-NUMERIC_KEYS = frozenset({"ts_ms", "byte_len", "elapsed_ms", "context_version", "utterance_count", "cue_count"})
+OPAQUE_ID_KEYS = frozenset({"trace_id", "session_id", "cue_id", "card_id", "turn_id", "memory_id"})
+NUMERIC_KEYS = frozenset(
+    {
+        "ts_ms",
+        "byte_len",
+        "elapsed_ms",
+        "context_version",
+        "utterance_count",
+        "cue_count",
+        "revoked_memories",
+        "updated_memories",
+        "revoked_cards",
+    }
+)
+ALLOWED_MEMORY_ACTIONS = frozenset(
+    {
+        "inserted",
+        "merged",
+        "noop_duplicate",
+        "rejected_deleted_session",
+        "rejected_empty",
+        "rejected_missing_utterance",
+        "rejected_invalid_quote",
+        "rejected_playback_track_isolation",
+    }
+)
+ALLOWED_MEMORY_CATEGORIES = frozenset(
+    {
+        "client_project",
+        "knowledge_insight",
+        "media_insight",
+        "preference_fact",
+        "action_todo",
+    }
+)
 
 SESSION_PATH_RE = re.compile(r"(/(?:ws|api/v1)/sessions/)[^/\s\"'?]+")
+MEMORY_PATH_RE = re.compile(r"(/api/v1/memories/(?!sync\b|search\b))[^/\s\"'?]+")
+SENSITIVE_QUERY_RE = re.compile(r"([?&](?:q|query|session_id|token|authorization)=)[^&\s\"']+", re.IGNORECASE)
 
 
 def opaque_identifier(raw: str) -> str:
@@ -102,8 +142,10 @@ def opaque_identifier(raw: str) -> str:
 
 
 def redact_transport_message(message: str) -> str:
-    """Redact raw session identifiers from Uvicorn transport log lines."""
-    return SESSION_PATH_RE.sub(r"\1<redacted>", message)
+    """Redact raw session/memory identifiers and sensitive query parameters from Uvicorn transport logs."""
+    redacted = SESSION_PATH_RE.sub(r"\1<redacted>", message)
+    redacted = MEMORY_PATH_RE.sub(r"\1<redacted>", redacted)
+    return SENSITIVE_QUERY_RE.sub(r"\1<redacted>", redacted)
 
 
 class TransportLogRedactionFilter(logging.Filter):
@@ -156,6 +198,10 @@ def sanitize_log_fields(fields: dict[str, Any]) -> dict[str, Any]:
             clean["channel"] = value if value in ALLOWED_CHANNELS else "other_channel"
         elif lowered == "error_code":
             clean["error_code"] = value if value in ALLOWED_ERROR_CODES else "unknown_error"
+        elif lowered == "action":
+            clean["action"] = value if value in ALLOWED_MEMORY_ACTIONS else "other_action"
+        elif lowered == "category":
+            clean["category"] = value if value in ALLOWED_MEMORY_CATEGORIES else "other_category"
         elif lowered in OPAQUE_ID_KEYS:
             clean[lowered] = opaque_identifier(value)
     return clean

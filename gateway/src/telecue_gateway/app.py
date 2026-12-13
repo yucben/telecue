@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from telecue_gateway.ambient import (
@@ -440,11 +440,19 @@ def create_app(
     async def revoke_memory(
         memory_id: str,
         session_id: str | None = None,
+        payload: dict[str, Any] | None = Body(default=None),
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        item = await asyncio.to_thread(vault.revoke_memory, memory_id, session_id=session_id)
+        body_sid_present = isinstance(payload, dict) and "session_id" in payload and payload["session_id"] is not None
+        raw_sid = payload["session_id"] if body_sid_present else session_id  # type: ignore[index]
+        effective_sid: str | None = None
+        if raw_sid is not None:
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                raise HTTPException(status_code=400, detail="session_id must be a non-empty string when provided")
+            effective_sid = raw_sid.strip()
+        item = await asyncio.to_thread(vault.revoke_memory, memory_id, session_id=effective_sid)
         if item is not None:
             safe_logger.log("memory_revoked", memory_id=memory_id, session_id=item.session_id)
         status_label = (

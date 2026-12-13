@@ -17,7 +17,6 @@ import com.telecue.app.network.SyncedInsightCardDelta
 import com.telecue.app.network.SyncedSecondBrainMemory
 import com.telecue.app.network.buildTunSafeOkHttpClient
 import com.telecue.app.network.parseSyncedMemoryJsonObject
-import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -341,14 +340,14 @@ class OkHttpReviewGatewayApi(
         val cleanSid = sessionId?.trim().orEmpty()
         val base = baseHttpUrlProvider().trim().trimEnd('/')
         if (cleanId.isEmpty() || base.isEmpty()) return@withContext (false to null)
-        val query = if (cleanSid.isNotEmpty()) {
-            "?session_id=${URLEncoder.encode(cleanSid, "UTF-8")}"
+        val payloadJson = if (cleanSid.isNotEmpty()) {
+            buildJsonObject { put("session_id", cleanSid) }.toString()
         } else {
-            ""
+            "{}"
         }
         val reqBuilder = Request.Builder()
-            .url("$base/api/v1/memories/$cleanId/revoke$query")
-            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .url("$base/api/v1/memories/$cleanId/revoke")
+            .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")

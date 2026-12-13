@@ -236,10 +236,24 @@ class V2Slice2MemoryVaultSyncTest {
                   "updated_at_ms": 3100
                 },
                 {
-                  "memory_id": "mem_merged_surviving",
+                  "memory_id": "mem_merged_tainted_uncleaned",
                   "cursor_seq": 3,
                   "session_id": "sess_del",
                   "contributing_session_ids": ["sess_del", "sess_keep"],
+                  "category": "client_project",
+                  "title": "未清洗的合并载荷必须拦截",
+                  "summary": "包含已删会话私密内容绝不可重绑到存活会话",
+                  "tags": ["独立站"],
+                  "source_quote": "已删私密内容",
+                  "status": "active",
+                  "created_at_ms": 3400,
+                  "updated_at_ms": 3450
+                },
+                {
+                  "memory_id": "mem_merged_surviving",
+                  "cursor_seq": 4,
+                  "session_id": "sess_keep",
+                  "contributing_session_ids": ["sess_keep"],
                   "category": "client_project",
                   "title": "跨会话合并独立站GEO客户",
                   "summary": "保留存活会话贡献的GEO策略要点",
@@ -377,9 +391,10 @@ class V2Slice2MemoryVaultSyncTest {
         assertTrue(cursorStore.getPendingRevokedMemories().isEmpty())
         assertEquals(6L, cursorStore.getCursor())
 
-        // Zombie items from deleted session or offline-revoked memory MUST NOT exist!
+        // Zombie items from deleted session, offline-revoked memory, or uncleaned A+B tainted merge MUST NOT exist!
         assertNull(db.memoryFactDao().getById("mem_zombie_del"))
         assertNull(db.memoryFactDao().getById("mem_revoked_offline"))
+        assertNull(db.memoryFactDao().getById("mem_merged_tainted_uncleaned"))
 
         // Cross-session merged memory rebound its primary sessionId to surviving "sess_keep"!
         val surviving = db.memoryFactDao().getById("mem_merged_surviving")
@@ -413,7 +428,10 @@ class V2Slice2MemoryVaultSyncTest {
             override suspend fun deleteGatewaySession(sessionId: String): Boolean = false
 
             override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch? {
-                throw AssertionError("fetchMemorySync must not be called while pending session delete failed to flush")
+                if (limit == 1) {
+                    return GatewayMemorySyncBatch(vaultId = "", nextCursor = afterCursor, hasMore = false)
+                }
+                throw AssertionError("fetchMemorySync pagination must not run while pending session delete failed to flush")
             }
         }
         assertEquals(0, memoryRepo.syncFromGateway(failingDeleteApi))
@@ -531,10 +549,196 @@ class V2Slice2MemoryVaultSyncTest {
         assertTrue(restoredA!!.summary.contains("需要GEO优化"))
         assertTrue(!restoredA.summary.contains("预算十万"))
 
-        // Re-apply merged [sess_A, sess_B], then delete sess_B OFFLINE -> tainted merged row is purged immediately!
-        assertTrue(memoryRepo.applyLiveSyncedMemory(mergedPush))
+        // Re-apply newer merged [sess_A, sess_B] at cursorSeq=12, then delete sess_B OFFLINE -> tainted merged row is purged immediately!
+        assertTrue(memoryRepo.applyLiveSyncedMemory(mergedPush.copy(cursorSeq = 12L)))
         assertNotNull(db.memoryFactDao().getById("mem_ab_1"))
         memoryRepo.deleteSessionCascade("sess_B", nowMs = 4000L)
         assertNull(db.memoryFactDao().getById("mem_ab_1"))
+        // [R3-P1-3] Delayed WS or stale sync delivery containing deleted sess_B MUST NOT rebind B's text onto sess_A!
+        assertTrue(!memoryRepo.applyLiveSyncedMemory(mergedPush.copy(cursorSeq = 13L)))
+        assertNull(db.memoryFactDao().getById("mem_ab_1"))
+    }
+
+    @Test
+    fun `r3_p1_2 stale in-flight sync cannot resurrect undone contribution and r3_p1_4 vault switch isolates outbox and cards`() = runTest {
+        // 1) [R3-P1-2] Live undo applies rebuilt cursorSeq=11; late cursorSeq=10 A+B sync batch MUST NOT overwrite it!
+        val staleMergedCursor10 = SyncedSecondBrainMemory(
+            memoryId = "mem_race_1",
+            cursorSeq = 10L,
+            sessionId = "sess_A",
+            triggerSessionId = "sess_B",
+            contributingSessionIds = listOf("sess_A", "sess_B"),
+            category = "client_project",
+            title = "星海AI改造项目",
+            summary = "A会话需求；B会话已撤销报价",
+            tags = listOf("AI改造"),
+            sourceQuote = "B会话已撤销报价",
+            status = "active",
+            createdAtMs = 1000L,
+            updatedAtMs = 2000L,
+        )
+        val rebuiltAOnlyCursor11 = staleMergedCursor10.copy(
+            cursorSeq = 11L,
+            triggerSessionId = "sess_A",
+            contributingSessionIds = listOf("sess_A"),
+            summary = "A会话需求",
+            sourceQuote = "A会话需求",
+            updatedAtMs = 2100L,
+        )
+        val undoApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> = true to rebuiltAOnlyCursor11
+        }
+        memoryRepo.revokeMemoryFact("mem_race_1", gatewayApi = undoApi, scopeSessionId = "sess_B")
+        assertEquals("A会话需求", db.memoryFactDao().getById("mem_race_1")!!.sourceRefsJson)
+
+        val delayedSyncApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(
+                    vaultId = "vault_A",
+                    memories = listOf(staleMergedCursor10),
+                    cards = listOf(
+                        SyncedInsightCardDelta(
+                            card = SecondBrainInsightCard(
+                                cardId = "card_vault_A_only",
+                                traceId = "tr_a",
+                                sessionId = "sess_remote_gw_only",
+                                triggerTurnId = "u_1",
+                                kind = "voice_answer",
+                                headline = "Vault A 专属洞察卡",
+                                summary = "来自网关其他设备会话",
+                                keyPoints = emptyList(),
+                                suggestedAction = "",
+                                contextVersion = 1,
+                                createdAtMs = 2200L,
+                                channel = "slow",
+                            ),
+                            cursorSeq = 12L,
+                            status = "active",
+                            updatedAtMs = 2200L,
+                        ),
+                    ),
+                    nextCursor = 12L,
+                    hasMore = false,
+                )
+        }
+        val controller = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = MemoryPushFakeGateway(),
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+        )
+        memoryRepo.syncFromGateway(
+            gatewayApi = delayedSyncApi,
+            onCardsSynced = { active, revoked -> controller.applySyncedInsightCards(active, revoked) },
+            onVaultReset = { oldCards -> controller.purgeCardsByIds(oldCards) },
+        )
+        // Stale cursor 10 was rejected; rebuilt A-only summary survives intact!
+        val afterDelayedSync = db.memoryFactDao().getById("mem_race_1")!!
+        assertTrue(!afterDelayedSync.summary.contains("B会话已撤销报价"))
+        assertEquals(listOf("card_vault_A_only"), controller.uiState.value.insightCards.map { it.cardId })
+        assertTrue("card_vault_A_only" in cursorStore.getSyncedGatewayCardIds())
+
+        // [R3-P2-3] Simulate startup filter: Gateway-only synced cards survive retainValidSessionCards!
+        val startupIds = controller.uiState.value.insightCards.map { it.cardId }.toSet()
+        controller.retainValidSessionCards(
+            validSessionIds = emptySet(),
+            onlyAmongCardIds = startupIds - cursorStore.getSyncedGatewayCardIds(),
+        )
+        assertEquals(listOf("card_vault_A_only"), controller.uiState.value.insightCards.map { it.cardId })
+
+        // 2) [R3-P1-4] & [R3-P2-2] Queue offline delete + scoped undo on Vault A, then switch to empty Vault B:
+        // Vault B MUST NOT receive Vault A's deletions/revocations, Vault A's cards are cleared,
+        // and reconnecting to Vault A flushes Vault A's preserved outbox!
+        memoryRepo.deleteSessionCascade("sess_offline_A", nowMs = 3000L)
+        memoryRepo.revokeMemoryFact("mem_race_1", gatewayApi = null, scopeSessionId = "sess_A")
+
+        val vaultBReceivedDeletes = mutableListOf<String>()
+        val vaultBReceivedRevokes = mutableListOf<Pair<String, String?>>()
+        val vaultBApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun deleteGatewaySession(sessionId: String): Boolean {
+                vaultBReceivedDeletes.add(sessionId)
+                return true
+            }
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> {
+                vaultBReceivedRevokes.add(memoryId to sessionId)
+                return true to null
+            }
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_B", memories = emptyList(), cards = emptyList(), nextCursor = 0L)
+        }
+        memoryRepo.syncFromGateway(
+            gatewayApi = vaultBApi,
+            onCardsSynced = { active, revoked -> controller.applySyncedInsightCards(active, revoked) },
+            onVaultReset = { oldCards -> controller.purgeCardsByIds(oldCards) },
+        )
+        assertTrue(vaultBReceivedDeletes.isEmpty())
+        assertTrue(vaultBReceivedRevokes.isEmpty())
+        assertTrue(controller.uiState.value.insightCards.isEmpty())
+
+        // Reconnect to Vault A -> Vault A's preserved outbox flushes cleanly to Vault A!
+        val vaultAReceivedDeletes = mutableListOf<String>()
+        val vaultAReceivedRevokes = mutableListOf<Pair<String, String?>>()
+        val vaultAReconnectApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun deleteGatewaySession(sessionId: String): Boolean {
+                vaultAReceivedDeletes.add(sessionId)
+                return true
+            }
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> {
+                vaultAReceivedRevokes.add(memoryId to sessionId)
+                return true to null
+            }
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_A", memories = emptyList(), cards = emptyList(), nextCursor = 12L)
+        }
+        memoryRepo.syncFromGateway(
+            gatewayApi = vaultAReconnectApi,
+            onCardsSynced = { active, revoked -> controller.applySyncedInsightCards(active, revoked) },
+            onVaultReset = { oldCards -> controller.purgeCardsByIds(oldCards) },
+        )
+        assertEquals(listOf("sess_offline_A"), vaultAReceivedDeletes)
+        assertEquals(listOf("mem_race_1" to "sess_A"), vaultAReceivedRevokes)
     }
 }

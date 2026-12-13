@@ -486,6 +486,11 @@ class SessionController(
         }
     }
 
+    fun purgeCardsByIds(cardIds: Set<String>) {
+        if (cardIds.isEmpty()) return
+        applySyncedInsightCards(emptyList(), cardIds)
+    }
+
     fun retainValidSessionCards(
         validSessionIds: Set<String>,
         onlyAmongCardIds: Set<String>? = null,
