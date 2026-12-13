@@ -413,7 +413,7 @@ object TailscaleTunDirectProxySelector : ProxySelector() {
 
 fun buildTunSafeOkHttpClient(
     connectTimeoutSeconds: Long = 10L,
-    readTimeoutSeconds: Long = 0L,
+    readTimeoutSeconds: Long = 10L,
     writeTimeoutSeconds: Long = 15L,
     pingIntervalSeconds: Long = 0L,
 ): OkHttpClient = OkHttpClient.Builder()

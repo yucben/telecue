@@ -120,17 +120,13 @@ class OkHttpReviewGatewayApi(
     suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
         val base = baseHttpUrlProvider().trim().trimEnd('/')
         if (base.isEmpty()) return@withContext false
-        val reqBuilder = Request.Builder().url("$base/health").get()
-        val token = authTokenProvider().trim()
-        if (token.isNotEmpty()) {
-            reqBuilder.addHeader("Authorization", "Bearer $token")
-        }
         runCatching {
             httpClient.newBuilder()
+                .callTimeout(4, TimeUnit.SECONDS)
                 .connectTimeout(4, TimeUnit.SECONDS)
                 .readTimeout(4, TimeUnit.SECONDS)
                 .build()
-                .newCall(reqBuilder.build())
+                .newCall(Request.Builder().url("$base/health").get().build())
                 .execute()
                 .use { resp -> resp.isSuccessful }
         }.getOrDefault(false)

@@ -107,6 +107,7 @@ class TelecueAppContainer(private val appContext: Context) {
 
     private val _gatewayHealthOnline = MutableStateFlow<Boolean?>(null)
     val gatewayHealthOnline: StateFlow<Boolean?> = _gatewayHealthOnline.asStateFlow()
+    private var healthProbeJob: Job? = null
 
     val audioSource: BuiltInMicAudioStreamSource = BuiltInMicAudioStreamSource(appContext)
     val shadowCoordinator: ShadowModeCoordinator = ShadowModeCoordinator(
@@ -239,11 +240,13 @@ class TelecueAppContainer(private val appContext: Context) {
             .apply()
         tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
+        _gatewayHealthOnline.value = null
         refreshGatewayHealth()
     }
 
     fun refreshGatewayHealth() {
-        appScope.launch {
+        healthProbeJob?.cancel()
+        healthProbeJob = appScope.launch {
             _gatewayHealthOnline.value = reviewApi.checkHealth()
         }
     }
