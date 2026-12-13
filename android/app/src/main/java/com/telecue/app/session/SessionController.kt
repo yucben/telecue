@@ -463,6 +463,23 @@ class SessionController(
         }
     }
 
+    fun reconcileLatestAutoSavedMemory(updatedMemories: List<SyncedSecondBrainMemory>) {
+        val cur = _uiState.value.latestAutoSavedMemory ?: return
+        val match = updatedMemories.lastOrNull { it.memoryId == cur.memoryId } ?: return
+        val triggerRemoved = cur.triggerSessionId.isNotBlank() &&
+            match.contributingSessionIds.isNotEmpty() &&
+            cur.triggerSessionId !in match.contributingSessionIds
+        if (match.status == "revoked" || triggerRemoved) {
+            _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
+        } else {
+            _uiState.value = _uiState.value.copy(
+                latestAutoSavedMemory = match.copy(
+                    triggerSessionId = match.triggerSessionId.ifBlank { cur.triggerSessionId },
+                ),
+            )
+        }
+    }
+
     fun applySyncedInsightCards(
         activeCards: List<SecondBrainInsightCard>,
         revokedCardIds: Set<String>,

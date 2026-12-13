@@ -313,10 +313,12 @@ def create_app(
     ) -> KnowledgeNoteResponse:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        raw_recent = payload.recent_utterances[-16:]
+        snapshot_by_id = {u.utterance_id: u for u in raw_recent if u.utterance_id}
         active_recent = await asyncio.to_thread(
             vault.filter_non_revoked_utterances,
             session_id,
-            payload.recent_utterances[-16:],
+            raw_recent,
         )
         recent_texts = [u.text.strip() for u in active_recent if u.text.strip()]
         utterances_text = "\n".join(recent_texts)
@@ -338,29 +340,75 @@ def create_app(
             user_hint=payload.user_hint,
         )
         parsed, channel = await _complete_structured_json(messages)
-        if parsed is None:
-            fb_title = f"知识摘录：{joined_excerpt[:16]}"
-            fb_pts = recent_texts[-3:]
+        # R6-P1-4: Re-filter after model await AND pass full snapshot_by_id into atomic persistence;
+        # if rejected (session deleted or mid-request utterance revocation), return '空白摘录' so Android never saves local copy!
+        post_model_active = await asyncio.to_thread(
+            vault.filter_non_revoked_utterances,
+            session_id,
+            active_recent,
+        )
+        if not post_model_active:
+            return KnowledgeNoteResponse(
+                session_id=session_id,
+                vault_id=vault.vault_id,
+                memory_id="",
+                title="空白摘录",
+                summary="所选语句已撤销或当前会话已删除。",
+                key_points=[],
+                tags=["待补充"],
+                source_excerpt="",
+                channel="rejected",
+            )
+        if parsed is None or len(post_model_active) != len(active_recent):
+            post_texts = [u.text.strip() for u in post_model_active if u.text.strip()]
+            post_excerpt = " ".join(post_texts[-4:])[:140]
+            if not post_excerpt:
+                return KnowledgeNoteResponse(
+                    session_id=session_id,
+                    vault_id=vault.vault_id,
+                    memory_id="",
+                    title="空白摘录",
+                    summary="所选语句已撤销或当前会话已删除。",
+                    key_points=[],
+                    tags=["待补充"],
+                    source_excerpt="",
+                    channel="rejected",
+                )
+            fb_title = f"知识摘录：{post_excerpt[:16]}"
+            fb_pts = post_texts[-3:]
             fb_tags = ["实时摘录"]
             saved_fb = await asyncio.to_thread(
                 vault.save_manual_knowledge_note,
                 session_id=session_id,
                 title=fb_title,
-                summary=joined_excerpt,
+                summary=post_excerpt,
                 key_points=fb_pts,
                 tags=fb_tags,
-                source_excerpt=joined_excerpt,
-                recent_utterances=active_recent,
+                source_excerpt=post_excerpt,
+                recent_utterances=post_model_active,
+                snapshot_utterances=snapshot_by_id,
             )
+            if saved_fb is None:
+                return KnowledgeNoteResponse(
+                    session_id=session_id,
+                    vault_id=vault.vault_id,
+                    memory_id="",
+                    title="空白摘录",
+                    summary="所选语句已撤销或当前会话已删除。",
+                    key_points=[],
+                    tags=["待补充"],
+                    source_excerpt="",
+                    channel="rejected",
+                )
             return KnowledgeNoteResponse(
                 session_id=session_id,
                 vault_id=vault.vault_id,
-                memory_id=saved_fb.memory_id if saved_fb is not None else "",
+                memory_id=saved_fb.memory_id,
                 title=fb_title,
-                summary=joined_excerpt,
+                summary=post_excerpt,
                 key_points=fb_pts,
                 tags=fb_tags,
-                source_excerpt=joined_excerpt,
+                source_excerpt=post_excerpt,
                 channel="fallback",
             )
         title = str(parsed.get("title") or f"知识摘录：{joined_excerpt[:16]}").strip()[:80]
@@ -386,13 +434,26 @@ def create_app(
             key_points=key_points,
             tags=tags,
             source_excerpt=source_excerpt,
-            recent_utterances=active_recent,
+            recent_utterances=post_model_active,
+            snapshot_utterances=snapshot_by_id,
         )
+        if saved_note is None:
+            return KnowledgeNoteResponse(
+                session_id=session_id,
+                vault_id=vault.vault_id,
+                memory_id="",
+                title="空白摘录",
+                summary="所选语句已撤销或当前会话已删除。",
+                key_points=[],
+                tags=["待补充"],
+                source_excerpt="",
+                channel="rejected",
+            )
         safe_logger.log("knowledge_note_captured", session_id=session_id, channel=channel)
         return KnowledgeNoteResponse(
             session_id=session_id,
             vault_id=vault.vault_id,
-            memory_id=saved_note.memory_id if saved_note is not None else "",
+            memory_id=saved_note.memory_id,
             title=title,
             summary=summary,
             key_points=key_points,

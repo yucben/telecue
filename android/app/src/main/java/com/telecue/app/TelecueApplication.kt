@@ -206,6 +206,11 @@ class TelecueAppContainer(private val appContext: Context) {
             sessionRuntime.recoverAfterProcessRestart()
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val validSids = database.sessionDao().observeAll().first().map { it.sessionId }.toSet()
+            syncCursorStore.bindUnboundSessionsToOrigin(
+                validSids,
+                syncCursorStore.getVaultId(),
+                _endpointConfig.value.httpUrl,
+            )
             for (delSid in syncCursorStore.getLocallyDeletedSessions()) {
                 sessionController.purgeSessionCards(delSid)
             }
@@ -267,7 +272,28 @@ class TelecueAppContainer(private val appContext: Context) {
             onMemoriesRevoked = { revokedMemoryIds ->
                 revokedMemoryIds.forEach { mid -> sessionController.clearLatestAutoSavedMemory(mid) }
             },
+            onMemoriesUpdated = { updatedMems ->
+                sessionController.reconcileLatestAutoSavedMemory(updatedMems)
+            },
         )
+
+    suspend fun canUploadSessionToCurrentGateway(sessionId: String): Boolean =
+        dailyMemoryRepository.resolveSafeReviewTarget(
+            sessionId = sessionId,
+            gatewayApi = reviewApi,
+            currentEndpoint = _endpointConfig.value.httpUrl,
+        ).first != null
+
+    suspend fun loadSessionReviewSafely(
+        sessionId: String,
+        preferCachedOnline: Boolean = true,
+    ) = dailyMemoryRepository.loadSessionReviewWithOriginGuard(
+        sessionId = sessionId,
+        reviewRepository = reviewRepository,
+        gatewayApi = reviewApi,
+        currentEndpoint = _endpointConfig.value.httpUrl,
+        preferCachedOnline = preferCachedOnline,
+    )
 
     fun dismissSecondBrainCard(cardId: String) {
         sessionController.dismissInsightCard(cardId)
@@ -289,9 +315,35 @@ class TelecueAppContainer(private val appContext: Context) {
         )
     }
 
-    suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()
+    suspend fun startExclusiveSession(): Boolean {
+        val started = sessionRuntime.startSession()
+        if (started) {
+            val activeSid = sessionController.uiState.value.session.sessionId
+            if (!activeSid.isNullOrBlank()) {
+                syncCursorStore.recordReviewJobOrigin(
+                    activeSid,
+                    syncCursorStore.getVaultId(),
+                    _endpointConfig.value.httpUrl,
+                )
+            }
+        }
+        return started
+    }
 
-    suspend fun resumeExclusiveSession(): Boolean = sessionRuntime.resumeSession()
+    suspend fun resumeExclusiveSession(): Boolean {
+        val resumed = sessionRuntime.resumeSession()
+        if (resumed) {
+            val activeSid = sessionController.uiState.value.session.sessionId
+            if (!activeSid.isNullOrBlank()) {
+                syncCursorStore.recordReviewJobOrigin(
+                    activeSid,
+                    syncCursorStore.getVaultId(),
+                    _endpointConfig.value.httpUrl,
+                )
+            }
+        }
+        return resumed
+    }
 
     suspend fun pauseExclusiveSession() = sessionRuntime.pauseSession()
 
@@ -319,8 +371,17 @@ class TelecueAppContainer(private val appContext: Context) {
         val cleanHttp = httpUrl.trim().ifEmpty { deriveHttpUrl(cleanWs) }
         val cleanToken = authToken.trim()
         val prevHttp = _endpointConfig.value.httpUrl
+        val prevVid = syncCursorStore.getVaultId()
         if (prevHttp.trim().trimEnd('/') != cleanHttp.trim().trimEnd('/')) {
-            syncCursorStore.freezeUnboundReviewJobsToOrigin(syncCursorStore.getVaultId(), prevHttp)
+            val activeSid = sessionController.uiState.value.session.sessionId
+            if (!activeSid.isNullOrBlank()) {
+                syncCursorStore.recordReviewJobOrigin(activeSid, prevVid, prevHttp)
+            }
+            syncCursorStore.freezeUnboundReviewJobsToOrigin(prevVid, prevHttp)
+            appScope.launch {
+                val existingSids = database.sessionDao().observeAll().first().map { it.sessionId }
+                syncCursorStore.bindUnboundSessionsToOrigin(existingSids, prevVid, prevHttp)
+            }
         }
         prefs.edit()
             .putString(KEY_WS_URL, cleanWs)

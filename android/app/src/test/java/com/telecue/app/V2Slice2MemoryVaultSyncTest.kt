@@ -11,6 +11,8 @@ import com.telecue.app.data.db.CueEntity
 import com.telecue.app.data.db.SessionEntity
 import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.data.db.UtteranceEntity
+import com.telecue.app.domain.CommitmentCandidate
+import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.domain.SellerProfile
 import com.telecue.app.network.GatewayClient
 import com.telecue.app.network.GatewayConnectionHandle
@@ -1179,5 +1181,220 @@ class V2Slice2MemoryVaultSyncTest {
         )
         assertTrue(!leakedTranscriptToD)
         assertEquals("PENDING", db.reviewJobDao().getBySessionId("sess_secret_C")!!.status)
+    }
+
+    @Test
+    fun `r6 regressions ui review & mid-session endpoint switch enforce origin, delayed ws card respects revoked cursor, and in-flight review & commitment edit keep exact fingerprint`() = runTest {
+        val sellerReviewRepo = SellerReviewRepository(
+            reviewDao = db.sessionReviewDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            profileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            sessionDao = db.sessionDao(),
+        )
+
+        // 1) [R6-P1-1] & [R6-P1-2] Start active session on Vault A (stamping origin at session start),
+        // switch endpoint/vault to B mid-session, end session & open UI Review -> ZERO transcript uploaded to B!
+        cursorStore.setVaultId("vault_A")
+        db.sessionDao().upsert(SessionEntity("sess_mid_switch", "MidSwitch", "ACTIVE", "NONE", 1000L, null))
+        db.utteranceDao().upsert(UtteranceEntity("u_ms_1", "sess_mid_switch", "Vault A 绝密商业谈判", "OWNER", null, 0L, 1000L))
+        cursorStore.recordReviewJobOrigin("sess_mid_switch", "vault_A", "https://vault-a.example")
+
+        // Mid-session switch to Vault B!
+        cursorStore.resetActiveVaultMirror("vault_B")
+        db.sessionDao().upsert(SessionEntity("sess_mid_switch", "MidSwitch", "ENDED", "NONE", 1000L, 3000L))
+        // Ending session calls enqueueReviewJob with current endpoint B, which MUST NOT overwrite A's origin!
+        memoryRepo.enqueueReviewJob("sess_mid_switch", originEndpoint = "https://vault-b.example")
+        assertEquals("vault_A", cursorStore.getReviewJobOriginVault("sess_mid_switch"))
+        assertEquals("https://vault-a.example", cursorStore.getReviewJobOriginEndpoint("sess_mid_switch"))
+
+        var uploadedToB = false
+        val vaultBApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? {
+                uploadedToB = true
+                return null
+            }
+        }
+        val uiReviewOnB = memoryRepo.loadSessionReviewWithOriginGuard(
+            sessionId = "sess_mid_switch",
+            reviewRepository = sellerReviewRepo,
+            gatewayApi = vaultBApi,
+            currentEndpoint = "https://vault-b.example",
+            preferCachedOnline = true,
+        )
+        assertEquals("offline_local_fallback", uiReviewOnB.channel)
+        assertTrue(!uploadedToB)
+
+        // 2) [R6-P1-8] Remote card revocation at cursorSeq=10 permanently blocks delayed live WS card at cursorSeq=9!
+        val revokedDeltaApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(
+                    vaultId = "vault_B",
+                    cards = listOf(
+                        SyncedInsightCardDelta(
+                            card = SecondBrainInsightCard(
+                                cardId = "card_delayed_ws",
+                                traceId = "tr_d",
+                                sessionId = "sess_remote",
+                                triggerTurnId = "u_1",
+                                kind = "voice_answer",
+                                headline = "",
+                                summary = "",
+                                vaultId = "vault_B",
+                                cursorSeq = 10L,
+                            ),
+                            cursorSeq = 10L,
+                            status = "revoked",
+                            updatedAtMs = 2000L,
+                        ),
+                    ),
+                    nextCursor = 10L,
+                )
+        }
+        memoryRepo.syncFromGateway(revokedDeltaApi)
+        val delayedLiveCard = SecondBrainInsightCard(
+            cardId = "card_delayed_ws",
+            traceId = "tr_d",
+            sessionId = "sess_remote",
+            triggerTurnId = "u_1",
+            kind = "voice_answer",
+            headline = "不应复活的旧WS卡片",
+            summary = "游标9已被游标10撤销",
+            vaultId = "vault_B",
+            cursorSeq = 9L,
+        )
+        assertTrue(!memoryRepo.applyLiveInsightCard(delayedLiveCard))
+        assertTrue(memoryRepo.loadActiveInsightCards().none { it.cardId == "card_delayed_ws" })
+
+        // 3) [R6-P2-3] Remote scoped revocation of trigger session clears latestAutoSavedMemory banner!
+        val controller = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = MemoryPushFakeGateway(),
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+            onMemorySavedReceived = { mem -> memoryRepo.applyLiveSyncedMemory(mem) },
+        )
+        val fakeGw = MemoryPushFakeGateway()
+        val controller2 = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = fakeGw,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+            onMemorySavedReceived = { mem -> memoryRepo.applyLiveSyncedMemory(mem) },
+        )
+        controller2.startSession(this, "sess_B_live")
+        advanceUntilIdle()
+        fakeGw.eventsChannel.trySend(
+            GatewayEvent.MemorySavedReceived(
+                SyncedSecondBrainMemory(
+                    memoryId = "mem_scoped_banner",
+                    vaultId = "vault_B",
+                    cursorSeq = 15L,
+                    sessionId = "sess_A_prev",
+                    triggerSessionId = "sess_B_live",
+                    contributingSessionIds = listOf("sess_A_prev", "sess_B_live"),
+                    title = "合并记忆",
+                    summary = "A与B内容",
+                    status = "active",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertNotNull(controller2.uiState.value.latestAutoSavedMemory)
+        // Remote scoped undo removes sess_B_live while keeping sess_A_prev active -> banner clears!
+        controller2.reconcileLatestAutoSavedMemory(
+            listOf(
+                SyncedSecondBrainMemory(
+                    memoryId = "mem_scoped_banner",
+                    vaultId = "vault_B",
+                    cursorSeq = 16L,
+                    sessionId = "sess_A_prev",
+                    triggerSessionId = "sess_A_prev",
+                    contributingSessionIds = listOf("sess_A_prev"),
+                    title = "合并记忆",
+                    summary = "仅A内容",
+                    status = "active",
+                ),
+            ),
+        )
+        assertNull(controller2.uiState.value.latestAutoSavedMemory)
+        controller2.endSession()
+        assertNotNull(controller)
+
+        // 4) [R6-P2-1] & [R6-P2-4] In-flight 1-utterance review persists 1-utt fingerprint (regenerating when 2nd utt arrived mid-flight),
+        // and confirming a commitment preserves the fingerprint without triggering an extra online request!
+        db.sessionDao().upsert(SessionEntity("sess_fp_race", "FpRace", "ACTIVE", "NONE", 5000L, null))
+        db.utteranceDao().upsert(UtteranceEntity("u_fp_1", "sess_fp_race", "下周发方案", "OWNER", null, 0L, 1000L))
+        var fpCalls = 0
+        val fpGate = CompletableDeferred<Unit>()
+        val enteredFetch = CompletableDeferred<Unit>()
+        val fpApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData {
+                fpCalls += 1
+                if (fpCalls == 1) {
+                    enteredFetch.complete(Unit)
+                    fpGate.await()
+                }
+                return SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = listOf("count=${utterances.size}"),
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = listOf(
+                        CommitmentCandidate(
+                            commitmentId = "cm_1",
+                            summary = "下周发方案",
+                            sourceUtteranceId = "u_fp_1",
+                            sourceQuote = "下周发方案",
+                            confidence = 0.9f,
+                            status = CommitmentStatus.UNCONFIRMED,
+                        ),
+                    ),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow",
+                )
+            }
+        }
+        val firstCall = async { sellerReviewRepo.loadOfflineOrRefresh("sess_fp_race", fpApi, preferCachedOnline = true) }
+        enteredFetch.await()
+        // Insert 2nd utterance & end session WHILE 1st request is in flight!
+        db.utteranceDao().upsert(UtteranceEntity("u_fp_2", "sess_fp_race", "周五对报价", "OWNER", null, 1100L, 2000L))
+        db.sessionDao().upsert(SessionEntity("sess_fp_race", "FpRace", "ENDED", "NONE", 5000L, 7000L))
+        fpGate.complete(Unit)
+        assertEquals(listOf("count=1"), firstCall.await().newKnowledgeAndBlindSpots)
+
+        // Next preferCachedOnline call MUST detect that 1st review only covered 1 utterance and regenerate!
+        val secondCall = sellerReviewRepo.loadOfflineOrRefresh("sess_fp_race", fpApi, preferCachedOnline = true)
+        assertEquals(listOf("count=2"), secondCall.newKnowledgeAndBlindSpots)
+        assertEquals(2, fpCalls)
+
+        // Confirm commitment -> reopening with preferCachedOnline MUST NOT make a 3rd online call!
+        val cid = secondCall.commitmentCandidates.first().commitmentId
+        sellerReviewRepo.updateCommitmentStatus("sess_fp_race", cid, CommitmentStatus.CONFIRMED)
+        val thirdCall = sellerReviewRepo.loadOfflineOrRefresh("sess_fp_race", fpApi, preferCachedOnline = true)
+        assertEquals(CommitmentStatus.CONFIRMED, thirdCall.commitmentCandidates.first().status)
+        assertEquals(2, fpCalls)
     }
 }

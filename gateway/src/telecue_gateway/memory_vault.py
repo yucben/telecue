@@ -153,14 +153,16 @@ def build_cjk_fts_grams(text: str) -> list[str]:
     return deduped
 
 
-_PROSE_PUNCT_ONLY_RE = re.compile(r"[，、；！？“”‘’（）【】《》()\[\]\"'!;?…]+")
+_PROSE_STRIP_CHARS = r"\s，、；！？“”‘’（）【】《》()\[\]\"'!;?…"
+_PROSE_BETWEEN_DIGITS_RE = re.compile(rf"(?<=\d)[{_PROSE_STRIP_CHARS}。]+(?=\d)")
+_PROSE_PUNCT_ONLY_RE = re.compile(rf"[{_PROSE_STRIP_CHARS}]+")
+_SIGNED_NUMERIC_RE = re.compile(r"[+\-±¥$€]?\d+(?:[.,:/\-~]\d+)*%?")
 
 
 def _strip_prose_punctuation_preserving_numbers(text: str) -> str:
-    """Strip prose punctuation while preserving all arithmetic/decimal/unit operators ('12 - 34' != '12 + 34', '12、34' != '1234', '12.5' != '125')."""
+    """Strip prose punctuation while preserving all arithmetic/decimal/unit operators and never fusing separated digits ('12（34）' != '1234', '12 - 34' != '12 + 34', '12.5' != '125')."""
     norm = unicodedata.normalize("NFKC", text).lower()
-    norm = re.sub(r"(?<=\d)[\s，、；;]+(?=\d)", "_", norm)
-    norm = re.sub(r"\s+", "", norm)
+    norm = _PROSE_BETWEEN_DIGITS_RE.sub("_", norm)
     norm = _PROSE_PUNCT_ONLY_RE.sub("", norm)
     norm = re.sub(r"(?<!\d)[。.,:]+(?!\d)", "", norm)
     return norm
@@ -743,18 +745,14 @@ class MemoryVault:
         else:
             if all_pb_grams:
                 pb_exclusive_overlap = len((mem_grams & all_pb_grams) - all_mic_grams)
-                mic_overlap = len(mem_grams & all_mic_grams)
                 has_pb_exclusive_tag = any(
                     bool((_extract_firewall_tokens(t) & all_pb_grams) - all_mic_grams)
                     for t in clean_tags
                 )
                 has_pb_exclusive_num = bool((mem_nums & pb_nums) - mic_nums)
-                if (
-                    pb_exclusive_overlap >= 2
-                    or (pb_exclusive_overlap > 0 and pb_exclusive_overlap >= mic_overlap)
-                    or has_pb_exclusive_tag
-                    or has_pb_exclusive_num
-                ):
+                # R6-P1-5: ANY playback-exclusive token (>=1 bigram or number/tag) spoken on playback and never
+                # spoken on mic is strictly isolated from trusted mic project/preference/todo memories!
+                if pb_exclusive_overlap >= 1 or has_pb_exclusive_tag or has_pb_exclusive_num:
                     if norm_cat in ("client_project", "preference_fact", "action_todo"):
                         return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
                     norm_cat = "media_insight"
@@ -777,6 +775,7 @@ class MemoryVault:
             source_quote=clean_quote,
             trust_level=trust_level,
             allow_cross_session_merge=True,
+            snapshot_utterances=episode_utterances,
             now_ms=now_ms,
         )
 
@@ -790,6 +789,7 @@ class MemoryVault:
         tags: list[str],
         source_excerpt: str,
         recent_utterances: list[Utterance],
+        snapshot_utterances: dict[str, Utterance] | None = None,
         now_ms: int | None = None,
     ) -> MemoryItem | None:
         """Persist explicit Owner-tapped '记为知识' card isolated to its session with strict media tagging (P2-1/P2-3)."""
@@ -833,8 +833,7 @@ class MemoryVault:
         has_pb_exclusive_num = bool((note_nums & pb_nums) - mic_nums)
         pb_dominated = bool(pb_utts) and (
             not substantive_mic_utts
-            or pb_exclusive >= 2
-            or (pb_exclusive > 0 and pb_exclusive >= len(note_grams & mic_grams))
+            or pb_exclusive >= 1
             or has_pb_exclusive_tag
             or has_pb_exclusive_num
         )
@@ -845,23 +844,23 @@ class MemoryVault:
         if pb_dominated and not clean_title.startswith(_MEDIA_PREFIX.strip()):
             clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
 
-        # R3-P1 / R4-P1 / R5-P1-2: Match clean_excerpt across ALL non-empty utterances (both tracks!)
-        # so mixed-track notes attribute and scrub BOTH mic and playback quoted utterances on revoke!
+        # R3-P1 / R4-P1 / R5-P1-2 / R6-P1-6: Match clean_excerpt across ALL non-empty utterances (including
+        # 2-character substantive claims like '九折'!) so mixed-track notes attribute & scrub every quoted utterance!
         track_pool = pb_utts if pb_dominated else (substantive_mic_utts or non_empty_utts)
         matched_utt_ids: list[str] = []
         if clean_excerpt and non_empty_utts:
             excerpt_clauses = [
                 seg.strip()
-                for seg in re.split(r"[\n/|；;，,。]+", clean_excerpt)
-                if len(re.sub(r"[^\w\u4e00-\u9fff]+", "", seg)) >= 3
+                for seg in re.split(r"[\s\n/|；;，,。]+", clean_excerpt)
+                if len(re.sub(r"[^\w\u4e00-\u9fff]+", "", seg)) >= 2
             ]
             for u in non_empty_utts:
                 if (
                     verify_utterance_quote(clean_excerpt, u.text, min_substantive_chars=2)
-                    or verify_utterance_quote(u.text, clean_excerpt, min_substantive_chars=3)
+                    or verify_utterance_quote(u.text, clean_excerpt, min_substantive_chars=2)
                     or any(
-                        verify_utterance_quote(seg, u.text, min_substantive_chars=3)
-                        or verify_utterance_quote(u.text, seg, min_substantive_chars=3)
+                        verify_utterance_quote(seg, u.text, min_substantive_chars=2)
+                        or verify_utterance_quote(u.text, seg, min_substantive_chars=2)
                         for seg in excerpt_clauses
                     )
                 ):
@@ -887,6 +886,10 @@ class MemoryVault:
             matched_utt_ids = [fallback_id]
         # P2-3: Manual knowledge cards only deduplicate within the SAME session_id so per-session
         # undo/delete on Android never revokes or orphans another session's memory!
+        full_snapshot = dict(snapshot_utterances or {})
+        for u in recent_utterances:
+            if u.utterance_id and u.utterance_id not in full_snapshot:
+                full_snapshot[u.utterance_id] = u
         outcome = self._persist_validated_memory(
             session_id=clean_sid,
             category=category,
@@ -899,6 +902,7 @@ class MemoryVault:
             source_quote=clean_excerpt,
             trust_level=trust_level,
             allow_cross_session_merge=False,
+            snapshot_utterances=full_snapshot,
             now_ms=now_ms,
         )
         return outcome.item
@@ -917,6 +921,7 @@ class MemoryVault:
         source_quote: str,
         trust_level: MemoryTrustLevel,
         allow_cross_session_merge: bool,
+        snapshot_utterances: dict[str, Utterance] | None = None,
         now_ms: int | None,
     ) -> MemoryUpsertOutcome:
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -936,6 +941,17 @@ class MemoryVault:
             revoked_utts = self._get_revoked_utterance_ids_locked(session_id)
             if any(uid != "manual_note" and uid in revoked_utts for uid in effective_utt_ids):
                 return MemoryUpsertOutcome(action="rejected_revoked_utterance")
+            # R6-P1-3 / R6-P1-4: Atomically re-check snapshot revocation INSIDE self._lock right before write!
+            if snapshot_utterances:
+                revoked_in_snap = set(snapshot_utterances.keys()) & revoked_utts
+                if revoked_in_snap:
+                    rev_text = " ".join(snapshot_utterances[rid].text for rid in revoked_in_snap)
+                    surv_text = " ".join(
+                        u.text for uid, u in snapshot_utterances.items() if uid not in revoked_utts
+                    )
+                    check_grams = _extract_firewall_tokens(f"{title} {summary} {source_quote} {' '.join(tags)}")
+                    if (check_grams & _extract_firewall_tokens(rev_text)) - _extract_firewall_tokens(surv_text):
+                        return MemoryUpsertOutcome(action="rejected_revoked_utterance")
 
             if allow_cross_session_merge:
                 candidates, _dt = self.search(f"{title} {summary}", limit=6, category=category)
@@ -952,8 +968,8 @@ class MemoryVault:
                 ).fetchall()
                 candidates = [self._row_to_memory_item(r) for r in same_sess_rows]
             new_gram_set = set(build_cjk_fts_grams(f"{title} {summary}"))
-            norm_new_title = re.sub(r"[^\w\u4e00-\u9fff]+", "", title.lower())
-            norm_new_summary = re.sub(r"[^\w\u4e00-\u9fff]+", "", summary.lower())
+            norm_new_title = _strip_prose_punctuation_preserving_numbers(title)
+            norm_new_summary = _strip_prose_punctuation_preserving_numbers(summary)
 
             matched_outcome: MemoryUpsertOutcome | None = None
             for cand in candidates:
@@ -963,8 +979,8 @@ class MemoryVault:
                     continue
                 cand_gram_set = set(build_cjk_fts_grams(f"{cand.title} {cand.summary}"))
                 jaccard = len(new_gram_set & cand_gram_set) / max(1, len(new_gram_set | cand_gram_set))
-                norm_cand_title = re.sub(r"[^\w\u4e00-\u9fff]+", "", cand.title.lower())
-                norm_cand_summary = re.sub(r"[^\w\u4e00-\u9fff]+", "", cand.summary.lower())
+                norm_cand_title = _strip_prose_punctuation_preserving_numbers(cand.title)
+                norm_cand_summary = _strip_prose_punctuation_preserving_numbers(cand.summary)
 
                 is_duplicate_text = bool(norm_new_summary) and (
                     norm_new_summary in norm_cand_summary or jaccard >= 0.84
@@ -981,17 +997,17 @@ class MemoryVault:
                     rowid = int(row["rowid"])
                     contribs = list(json.loads(row["contributions_json"] or "[]"))
 
-                    # P1-2 / R3-P2: Only return zero-write noop_duplicate when THIS session's OWN existing
-                    # contribution already covers the new summary and its numeric facts (never cross-session!).
+                    # P1-2 / R3-P2 / R6-P2-2: Only return zero-write noop_duplicate when THIS session's OWN existing
+                    # contribution covers the new summary AND exact signed/percent numeric expressions ('+3%' != '-3%')!
                     new_sum_grams = set(build_cjk_fts_grams(summary))
-                    new_numbers = set(re.findall(r"\d+(?:\.\d+)?", summary))
+                    new_numbers = set(_SIGNED_NUMERIC_RE.findall(unicodedata.normalize("NFKC", summary).lower()))
                     is_own_dup = False
                     for prev_c in contribs:
                         if str(prev_c.get("session_id") or "") != session_id:
                             continue
                         prev_s = str(prev_c.get("summary") or "")
-                        norm_prev_s = re.sub(r"[^\w\u4e00-\u9fff]+", "", prev_s.lower())
-                        prev_numbers = set(re.findall(r"\d+(?:\.\d+)?", prev_s))
+                        norm_prev_s = _strip_prose_punctuation_preserving_numbers(prev_s)
+                        prev_numbers = set(_SIGNED_NUMERIC_RE.findall(unicodedata.normalize("NFKC", prev_s).lower()))
                         if not new_numbers.issubset(prev_numbers):
                             continue
                         if norm_new_summary and norm_new_summary in norm_prev_s:

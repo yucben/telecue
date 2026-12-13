@@ -61,6 +61,7 @@ class Utterance(BaseModel):
 class InsightCardEnvelope(BaseModel):
     card_id: str
     vault_id: str = ""
+    cursor_seq: int = 0
     trace_id: str
     session_id: str
     trigger_turn_id: str

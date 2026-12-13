@@ -467,6 +467,7 @@ class OkHttpReviewGatewayApi(
             val sessionId = c["session_id"]?.jsonPrimitive?.content.orEmpty()
             if (cardId.isBlank() || sessionId.isBlank()) return@mapNotNull null
             val pts = c["key_points"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList()
+            val cSeq = c["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L
             SyncedInsightCardDelta(
                 card = SecondBrainInsightCard(
                     cardId = cardId,
@@ -483,8 +484,9 @@ class OkHttpReviewGatewayApi(
                     channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
                     vaultId = c["vault_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                         ?: root["vault_id"]?.jsonPrimitive?.content.orEmpty(),
+                    cursorSeq = cSeq,
                 ),
-                cursorSeq = c["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                cursorSeq = cSeq,
                 status = c["status"]?.jsonPrimitive?.content ?: "active",
                 updatedAtMs = c["updated_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
             )
@@ -696,7 +698,8 @@ class SellerReviewRepository(
                 if (refreshed != null) {
                     val merged = mergePreservingDecisions(latestCached, refreshed)
                     if (!sessionDeleted) {
-                        persist(merged, latestFp)
+                        // R6-P2-1: Tag online review strictly with the fingerprint of the inputs it actually processed!
+                        persist(merged, inputFp)
                     }
                     return@withLock merged
                 }
@@ -720,13 +723,15 @@ class SellerReviewRepository(
         commitmentId: String,
         status: CommitmentStatus,
     ): SessionReviewData? = reviewMutex.withLock {
-        val current = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) } ?: return@withLock null
+        val existingRow = reviewDao.getBySessionId(sessionId) ?: return@withLock null
+        val preservedFp = existingRow.channel.substringAfter("#fp_", "")
+        val current = entityToDomain(existingRow)
         val updated = current.copy(
             commitmentCandidates = current.commitmentCandidates.map { item ->
                 if (item.commitmentId == commitmentId) item.copy(status = status) else item
             },
         )
-        persist(updated)
+        persist(updated, preservedFp)
         updated
     }
 

@@ -221,9 +221,8 @@ fun TelecueShellScreen(
             container.syncSecondBrainWithGateway()
             val targetId = selectedReviewSessionId ?: liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId
             if (targetId != null) {
-                reviewData = container.reviewRepository.loadOfflineOrRefresh(
-                    targetId,
-                    container.reviewApi,
+                reviewData = container.loadSessionReviewSafely(
+                    sessionId = targetId,
                     preferCachedOnline = true,
                 )
                 dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(targetId)
@@ -451,18 +450,29 @@ fun TelecueShellScreen(
                                             is CueSlotState.Showing -> listOfNotNull(s.cue.line1, s.cue.line2)
                                             else -> emptyList()
                                         }
-                                        deepAssistResult = container.reviewApi.fetchDeepAssist(
-                                            sessionId = sid,
-                                            utterances = fallbackUtts,
-                                            profile = sellerProfile,
-                                            currentCueLines = cueLines,
-                                        ) ?: DeepAssistResult(
-                                            headline = "未能获取深度解答",
-                                            conceptBreakdown = "请确认网关在线且已转写出几句内容后再试。",
-                                            keyPoints = emptyList(),
-                                            suggestedReply = "",
-                                            channel = "fallback",
-                                        )
+                                        val allowed = container.canUploadSessionToCurrentGateway(sid)
+                                        deepAssistResult = if (!allowed) {
+                                            DeepAssistResult(
+                                                headline = "已隔离原网关会话",
+                                                conceptBreakdown = "该会话录自另一网关，请切回原网关或开启新会话后再请求深度解答。",
+                                                keyPoints = emptyList(),
+                                                suggestedReply = "",
+                                                channel = "fallback",
+                                            )
+                                        } else {
+                                            container.reviewApi.fetchDeepAssist(
+                                                sessionId = sid,
+                                                utterances = fallbackUtts,
+                                                profile = sellerProfile,
+                                                currentCueLines = cueLines,
+                                            ) ?: DeepAssistResult(
+                                                headline = "未能获取深度解答",
+                                                conceptBreakdown = "请确认网关在线且已转写出几句内容后再试。",
+                                                keyPoints = emptyList(),
+                                                suggestedReply = "",
+                                                channel = "fallback",
+                                            )
+                                        }
                                         deepAssistLoading = false
                                     }
                                 },
@@ -497,11 +507,15 @@ fun TelecueShellScreen(
                                         } else {
                                             dbUtts
                                         }
-                                        val note = container.reviewApi.captureKnowledgeNote(
-                                            sessionId = sid,
-                                            utterances = fallbackUtts,
-                                            profile = sellerProfile,
-                                        )
+                                        val note = if (container.canUploadSessionToCurrentGateway(sid)) {
+                                            container.reviewApi.captureKnowledgeNote(
+                                                sessionId = sid,
+                                                utterances = fallbackUtts,
+                                                profile = sellerProfile,
+                                            )
+                                        } else {
+                                            null
+                                        }
                                         if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
                                             val syncedToGateway = note.memoryId.startsWith("mem_")
                                             val resolvedFactId = note.memoryId.ifBlank {

@@ -69,6 +69,7 @@ private data class StoredSyncedCardPayload(
     val createdAtMs: Long = 0L,
     val channel: String = "slow",
     val vaultId: String = "",
+    val cursorSeq: Long = 0L,
 )
 
 interface MemorySyncCursorStore {
@@ -115,6 +116,15 @@ interface MemorySyncCursorStore {
     fun getReviewJobOriginVault(sessionId: String): String = ""
     fun getReviewJobOriginEndpoint(sessionId: String): String = ""
     fun freezeUnboundReviewJobsToOrigin(originVaultId: String, originEndpoint: String = "") {}
+    fun getAppliedCardCursor(cardId: String): Long = getAppliedMemoryCursor("card::$cardId")
+    fun setAppliedCardCursor(cardId: String, cursorSeq: Long) {
+        setAppliedMemoryCursor("card::$cardId", cursorSeq)
+    }
+    fun bindUnboundSessionsToOrigin(sessionIds: Collection<String>, originVaultId: String, originEndpoint: String = "") {
+        for (sid in sessionIds) {
+            recordReviewJobOrigin(sid, originVaultId, originEndpoint)
+        }
+    }
     fun recordMemoryContributors(memoryId: String, sessionIds: List<String>) {}
     fun removeMemoryContributors(memoryId: String) {}
     fun getMemoriesContributingFrom(sessionId: String): Set<String> = emptySet()
@@ -341,10 +351,11 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         if (cleanSid.isEmpty()) return
         val cleanVid = originVaultId.trim()
         val cleanEp = originEndpoint.trim().trimEnd('/')
-        if (cleanVid.isNotEmpty() || cleanSid !in reviewJobVaultMap) {
+        // R6-P1-2: First-non-empty-write-wins so mid-session endpoint switches never overwrite the session's true origin!
+        if (reviewJobVaultMap[cleanSid].isNullOrEmpty()) {
             reviewJobVaultMap[cleanSid] = cleanVid
         }
-        if (cleanEp.isNotEmpty() || cleanSid !in reviewJobEndpointMap) {
+        if (reviewJobEndpointMap[cleanSid].isNullOrEmpty()) {
             reviewJobEndpointMap[cleanSid] = cleanEp
         }
     }
@@ -709,10 +720,10 @@ class SharedPrefsMemorySyncCursorStore(
         val cleanEp = originEndpoint.trim().trimEnd('/')
         val vMap = readStringMap(KEY_REVIEW_JOB_VAULTS).toMutableMap()
         val epMap = readStringMap(KEY_REVIEW_JOB_ENDPOINTS).toMutableMap()
-        if (cleanVid.isNotEmpty() || cleanSid !in vMap) {
+        if (vMap[cleanSid].isNullOrEmpty()) {
             vMap[cleanSid] = cleanVid
         }
-        if (cleanEp.isNotEmpty() || cleanSid !in epMap) {
+        if (epMap[cleanSid].isNullOrEmpty()) {
             epMap[cleanSid] = cleanEp
         }
         prefs.edit()
@@ -1050,6 +1061,49 @@ class DailyMemoryRepository(
     suspend fun reclaimInterruptedJobsOnStartup(nowMs: Long = System.currentTimeMillis()): Int =
         reviewJobDao.reclaimInterruptedRunningJobs(nowMs)
 
+    suspend fun resolveSafeReviewTarget(
+        sessionId: String,
+        gatewayApi: ReviewGatewayApi?,
+        currentEndpoint: String = "",
+    ): Pair<ReviewGatewayApi?, String?> {
+        if (gatewayApi == null) return null to null
+        val cleanSid = sessionId.trim()
+        val cleanCurrentEp = currentEndpoint.trim().trimEnd('/')
+        val jobOriginVid = syncCursorStore.getReviewJobOriginVault(cleanSid)
+        val jobOriginEp = syncCursorStore.getReviewJobOriginEndpoint(cleanSid)
+        val activeVid = syncCursorStore.getVaultId()
+        if (jobOriginEp.isNotBlank() && cleanCurrentEp.isNotBlank() && jobOriginEp != cleanCurrentEp) {
+            return null to null
+        }
+        if (jobOriginVid.isNotBlank() && activeVid.isNotBlank() && jobOriginVid != activeVid) {
+            return null to null
+        }
+        if (jobOriginVid.isNotBlank()) {
+            val probe = gatewayApi.fetchMemorySync(afterCursor = syncCursorStore.getCursor(), limit = 1)
+            if (probe != null && probe.vaultId.isNotBlank() && probe.vaultId.trim() != jobOriginVid) {
+                return null to null
+            }
+            return gatewayApi to jobOriginVid
+        }
+        return gatewayApi to activeVid.ifEmpty { null }
+    }
+
+    suspend fun loadSessionReviewWithOriginGuard(
+        sessionId: String,
+        reviewRepository: SellerReviewRepository,
+        gatewayApi: ReviewGatewayApi?,
+        currentEndpoint: String = "",
+        preferCachedOnline: Boolean = true,
+    ): SessionReviewData {
+        val (safeApi, expectedVid) = resolveSafeReviewTarget(sessionId, gatewayApi, currentEndpoint)
+        return reviewRepository.loadOfflineOrRefresh(
+            sessionId = sessionId,
+            onlineApi = safeApi,
+            preferCachedOnline = preferCachedOnline,
+            expectedVaultId = expectedVid,
+        )
+    }
+
     suspend fun processPendingReviewJobs(
         reviewRepository: SellerReviewRepository,
         gatewayApi: ReviewGatewayApi? = null,
@@ -1058,30 +1112,13 @@ class DailyMemoryRepository(
     ): Int {
         val pending = reviewJobDao.listPendingOrFailed()
         var succeeded = 0
-        val cleanCurrentEp = currentEndpoint.trim().trimEnd('/')
         for (job in pending) {
             if (sessionDao.getById(job.sessionId) == null) {
                 reviewJobDao.deleteForSession(job.sessionId)
                 continue
             }
-            // R5-P1-11: Never upload a session's transcript to a different vault or different configured endpoint!
-            val jobOriginVid = syncCursorStore.getReviewJobOriginVault(job.sessionId)
-            val jobOriginEp = syncCursorStore.getReviewJobOriginEndpoint(job.sessionId)
-            val activeVid = syncCursorStore.getVaultId()
-            var allowOnlineUpload = gatewayApi != null
-            if (allowOnlineUpload && jobOriginEp.isNotBlank() && cleanCurrentEp.isNotBlank() && jobOriginEp != cleanCurrentEp) {
-                allowOnlineUpload = false
-            }
-            if (allowOnlineUpload && jobOriginVid.isNotBlank() && activeVid.isNotBlank() && jobOriginVid != activeVid) {
-                allowOnlineUpload = false
-            }
-            if (allowOnlineUpload && gatewayApi != null && jobOriginVid.isNotBlank()) {
-                val probe = gatewayApi.fetchMemorySync(afterCursor = syncCursorStore.getCursor(), limit = 1)
-                if (probe != null && probe.vaultId.isNotBlank() && probe.vaultId.trim() != jobOriginVid) {
-                    allowOnlineUpload = false
-                }
-            }
-            if (!allowOnlineUpload && gatewayApi != null) {
+            val (safeApi, expectedVid) = resolveSafeReviewTarget(job.sessionId, gatewayApi, currentEndpoint)
+            if (safeApi == null && gatewayApi != null) {
                 // Ensure offline local fallback exists on device without uploading transcript to the mismatched Gateway,
                 // while keeping the job PENDING for its originating vault/endpoint!
                 val offlineOnly = runCatching {
@@ -1104,9 +1141,9 @@ class DailyMemoryRepository(
             val result = runCatching {
                 reviewRepository.loadOfflineOrRefresh(
                     job.sessionId,
-                    gatewayApi,
+                    safeApi,
                     preferCachedOnline = true,
-                    expectedVaultId = jobOriginVid.ifEmpty { null },
+                    expectedVaultId = expectedVid,
                 )
             }
             // Re-check session existence & revision atomically under ledgerMutex (P0-12 / P1-11).
@@ -1361,8 +1398,17 @@ class DailyMemoryRepository(
                 return@withLock false
             }
         }
+        val incomingSeq = card.cursorSeq
+        val appliedSeq = syncCursorStore.getAppliedCardCursor(cleanCid)
+        // R6-P1-8: Reject delayed WebSocket cards whose cursorSeq is older than a remotely synced revocation!
+        if (appliedSeq > 0L && (incomingSeq <= 0L || incomingSeq < appliedSeq)) {
+            return@withLock false
+        }
         if (cleanSid in syncCursorStore.getLocallyDeletedSessions() || cleanCid in syncCursorStore.getDismissedCardIds()) {
             return@withLock false
+        }
+        if (incomingSeq > appliedSeq) {
+            syncCursorStore.setAppliedCardCursor(cleanCid, incomingSeq)
         }
         persistSyncedInsightCardLocked(card)
         syncCursorStore.recordSyncedGatewayCardIds(listOf(cleanCid))
@@ -1399,6 +1445,7 @@ class DailyMemoryRepository(
             createdAtMs = card.createdAtMs,
             channel = card.channel,
             vaultId = card.vaultId,
+            cursorSeq = card.cursorSeq,
         )
         memoryFactDao.upsert(
             MemoryFactEntity(
@@ -1440,6 +1487,7 @@ class DailyMemoryRepository(
                     createdAtMs = dto.createdAtMs,
                     channel = dto.channel,
                     vaultId = dto.vaultId,
+                    cursorSeq = dto.cursorSeq,
                 ),
             )
             if (decoded.size >= limit.coerceAtLeast(1)) break
@@ -1538,6 +1586,7 @@ class DailyMemoryRepository(
         onCardsSynced: ((List<SecondBrainInsightCard>, Set<String>) -> Unit)? = null,
         onVaultReset: ((Set<String>) -> Unit)? = null,
         onMemoriesRevoked: ((Set<String>) -> Unit)? = null,
+        onMemoriesUpdated: ((List<SyncedSecondBrainMemory>) -> Unit)? = null,
     ): Int = syncMutex.withLock {
         var vaultResetCount = 0
         val maxVaultResets = 3
@@ -1644,6 +1693,7 @@ class DailyMemoryRepository(
             val activeCards = mutableListOf<SecondBrainInsightCard>()
             val revokedCardIds = linkedSetOf<String>()
             val revokedMemoryIds = linkedSetOf<String>()
+            val appliedMemories = mutableListOf<SyncedSecondBrainMemory>()
             var topRoomCards: List<SecondBrainInsightCard> = emptyList()
 
             ledgerMutex.withLock {
@@ -1655,14 +1705,23 @@ class DailyMemoryRepository(
                     }
                     if (applySyncedMemoryLocked(mem)) {
                         appliedCount += 1
+                        appliedMemories.add(mem)
                     }
                 }
                 for (delta in batch.cards) {
                     val card = delta.card
+                    val appliedCardSeq = syncCursorStore.getAppliedCardCursor(card.cardId)
+                    if (appliedCardSeq > 0L && delta.cursorSeq > 0L && delta.cursorSeq < appliedCardSeq) {
+                        continue
+                    }
+                    if (delta.cursorSeq > appliedCardSeq) {
+                        syncCursorStore.setAppliedCardCursor(card.cardId, delta.cursorSeq)
+                    }
                     if (delta.status == "revoked" || card.sessionId in deletedSessions) {
                         revokedCardIds.add(card.cardId)
+                        syncCursorStore.recordDismissedCardId(card.cardId)
                         memoryFactDao.deleteById("ic_${card.cardId}")
-                    } else if (card.cardId !in dismissedCards) {
+                    } else if (card.cardId !in dismissedCards && card.cardId !in syncCursorStore.getDismissedCardIds()) {
                         activeCards.add(card)
                         persistSyncedInsightCardLocked(card)
                     }
@@ -1680,6 +1739,9 @@ class DailyMemoryRepository(
 
             if (revokedMemoryIds.isNotEmpty()) {
                 onMemoriesRevoked?.invoke(revokedMemoryIds)
+            }
+            if (appliedMemories.isNotEmpty()) {
+                onMemoriesUpdated?.invoke(appliedMemories)
             }
             // R4-P2-2 / R5-P2-4: Persist Room-backed InsightCard inbox synchronously BEFORE committing durable sync cursor!
             if (activeCards.isNotEmpty() || revokedCardIds.isNotEmpty()) {

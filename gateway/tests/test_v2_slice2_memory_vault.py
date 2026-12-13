@@ -1719,6 +1719,168 @@ def test_round5_review_regressions_thematic_fallback_mixed_track_inflight_revoke
     vault.close()
 
 
+@pytest.mark.asyncio
+async def test_round6_review_regressions_1bigram_fw_2char_attribution_paren_digits_signed_pct_and_deleted_card_suppress() -> None:
+    """Covers Round 6 Gateway findings: P1-3, P1-4, P1-5, P1-6, P1-7, P1-9, P2-2."""
+    from telecue_gateway.ambient import AttentionRouter, EpisodeBuffer, SemanticTurn
+    from telecue_gateway.privacy import PrivacySafeLogger
+
+    vault = MemoryVault(db_path=":memory:")
+
+    # [P1-5] Single-bigram playback commercial claim ('免单') MUST NOT enter trusted mic project memory!
+    u_pb_free = Utterance(
+        utterance_id="u_pb_free",
+        session_id="s_r6_1",
+        text="本场直播限时免单",
+        speaker="media",
+        track="playback",
+        start_ms=0,
+        end_ms=1500,
+    )
+    u_mic_proj = Utterance(
+        utterance_id="u_mic_proj",
+        session_id="s_r6_1",
+        text="客户项目明天讨论预算",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=1600,
+        end_ms=3000,
+    )
+    assert vault.upsert_from_agent(
+        session_id="s_r6_1",
+        category="client_project",
+        title="客户项目明天讨论预算",
+        summary="客户项目明天讨论预算，免单",
+        tags=[],
+        source_utterance_id="u_mic_proj",
+        source_quote="客户项目明天讨论预算",
+        episode_utterances={"u_pb_free": u_pb_free, "u_mic_proj": u_mic_proj},
+    ).action == "rejected_playback_track_isolation"
+
+    # [P1-6] Mixed-track manual note attributes & tombstones 2-char playback utterance ('九折') alongside mic utterance!
+    u_pb_2c = Utterance(utterance_id="u_pb_2c", session_id="s_r6_2", text="九折", speaker="media", track="playback", start_ms=0, end_ms=800)
+    u_mic_2c = Utterance(utterance_id="u_mic_2c", session_id="s_r6_2", text="客户项目明天讨论预算", speaker="owner", track="mic", start_ms=900, end_ms=2000)
+    note_2c = vault.save_manual_knowledge_note(
+        session_id="s_r6_2",
+        title="讨论记录",
+        summary="客户项目明天讨论预算与九折",
+        key_points=[],
+        tags=[],
+        source_excerpt="九折 客户项目明天讨论预算",
+        recent_utterances=[u_pb_2c, u_mic_2c],
+    )
+    assert note_2c is not None
+    assert set(note_2c.source_utterance_ids) == {"u_pb_2c", "u_mic_2c"}
+    vault.revoke_memory(note_2c.memory_id)
+    assert vault.record_episode(episode_id="ep_2c", session_id="s_r6_2", topic_epoch=1, utterances=[u_pb_2c]) is False
+
+    # [P1-7] Parenthesized or exclamation-separated digits ('12（34）万元' or '12！34') NEVER fuse into '1234'!
+    u_paren = Utterance(utterance_id="u_paren", session_id="s_r6_3", text="客户预算12（34）万元", speaker="interlocutor", track="mic", start_ms=0, end_ms=1500)
+    assert vault.upsert_from_agent(
+        session_id="s_r6_3",
+        category="client_project",
+        title="客户预算",
+        summary="客户预算1234万元",
+        tags=[],
+        source_utterance_id="u_paren",
+        source_quote="客户预算1234万元",
+        episode_utterances={"u_paren": u_paren},
+    ).action == "rejected_invalid_quote"
+
+    # [P2-2] Opposite signed quantities ('+3%' vs '-3%') under same title & session MUST merge, NOT noop_duplicate!
+    u_pos = Utterance(utterance_id="u_pos", session_id="s_r6_4", text="客户项目利润变动+3%", speaker="interlocutor", track="mic", start_ms=0, end_ms=1200)
+    u_neg = Utterance(utterance_id="u_neg", session_id="s_r6_4", text="最新复核客户项目利润变动-3%", speaker="interlocutor", track="mic", start_ms=1300, end_ms=2500)
+    r_pos = vault.upsert_from_agent(
+        session_id="s_r6_4",
+        category="client_project",
+        title="客户项目利润变动",
+        summary="客户项目利润变动+3%",
+        tags=[],
+        source_utterance_id="u_pos",
+        source_quote="客户项目利润变动+3%",
+        episode_utterances={"u_pos": u_pos},
+    )
+    assert r_pos.action == "inserted"
+    r_neg = vault.upsert_from_agent(
+        session_id="s_r6_4",
+        category="client_project",
+        title="客户项目利润变动",
+        summary="客户项目利润变动-3%",
+        tags=[],
+        source_utterance_id="u_neg",
+        source_quote="客户项目利润变动-3%",
+        episode_utterances={"u_neg": u_neg},
+    )
+    assert r_neg.action == "merged" and r_neg.item is not None
+    assert "-3%" in r_neg.item.summary
+
+    # [P1-3] & [P1-4] Atomic snapshot revocation inside _persist_validated_memory rejects revoked snapshot leak!
+    u_snap_a = Utterance(utterance_id="u_snap_a", session_id="s_r6_5", text="项目预算为九万元", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    u_snap_b = Utterance(utterance_id="u_snap_b", session_id="s_r6_5", text="明天讨论合同内容", speaker="owner", track="mic", start_ms=1100, end_ms=2000)
+    n_a = vault.save_manual_knowledge_note(
+        session_id="s_r6_5",
+        title="预算",
+        summary="项目预算为九万元",
+        key_points=[],
+        tags=[],
+        source_excerpt="项目预算为九万元",
+        recent_utterances=[u_snap_a],
+    )
+    assert n_a is not None
+    vault.revoke_memory(n_a.memory_id)
+    assert vault.save_manual_knowledge_note(
+        session_id="s_r6_5",
+        title="合同与预算",
+        summary="项目预算为九万元，明天讨论合同内容",
+        key_points=[],
+        tags=[],
+        source_excerpt="明天讨论合同内容",
+        recent_utterances=[u_snap_b],
+        snapshot_utterances={"u_snap_a": u_snap_a, "u_snap_b": u_snap_b},
+    ) is None
+
+    # [P1-9] Remotely deleted session suppresses mid-flight WebSocket insight_card push!
+    sent_ws_frames: list[dict[str, Any]] = []
+    ep_buf = EpisodeBuffer()
+
+    async def _slow_complete(_msgs: Any) -> tuple[dict[str, Any] | None, str]:
+        vault.delete_session("s_deleted_midflight")
+        return {"headline": "不应发出", "summary": "已删会话卡片", "key_points": [], "suggested_action": ""}, "slow"
+
+    router = AttentionRouter(
+        episode_buffer=ep_buf,
+        complete_json_fn=_slow_complete,
+        trigger_auto_fast_cue_fn=lambda _t, _e: asyncio.sleep(0),
+        send_json_fn=lambda payload: _append_async(sent_ws_frames, payload),
+        get_profile_fn=SellerProfile,
+        get_context_version_fn=lambda: 1,
+        get_topic_epoch_fn=lambda: 1,
+        get_ambient_state_fn=lambda: (True, 1),
+        logger=PrivacySafeLogger(),
+        record_insight_card_fn=lambda c: vault.record_insight_card(c),
+    )
+    turn = SemanticTurn(
+        turn_id="turn_1",
+        session_id="s_deleted_midflight",
+        track="mic",
+        text="帮我总结刚才聊的GEO架构",
+        trigger_utterance_id="u_del_1",
+        utterance_ids=("u_del_1",),
+        start_wall_ms=100,
+        end_wall_ms=900,
+        context_version=1,
+        topic_epoch=1,
+    )
+    await router.emit_second_brain_insight(turn, kind="voice_answer", captured_ambient_gen=1)
+    assert not any(f.get("type") == "insight_card" for f in sent_ws_frames)
+    vault.close()
+
+
+async def _append_async(target: list[dict[str, Any]], item: dict[str, Any]) -> None:
+    target.append(item)
+
+
+
 
 
 
