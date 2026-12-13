@@ -197,10 +197,11 @@ fun TelecueShellScreen(
     val gatewayOnline by container.gatewayHealthOnline.collectAsState()
     val enrollment by container.enrollmentState.collectAsState()
     val sessions by container.database.sessionDao().observeAll().collectAsState(initial = emptyList())
-    val knowledgeNotes by container.database.memoryFactDao().observeForScope("knowledge_note").collectAsState(initial = emptyList())
+    val secondBrainMemories by container.database.memoryFactDao().observeSecondBrainFeed().collectAsState(initial = emptyList())
 
     var activeTab by remember { mutableStateOf(TelecueTab.LIVE) }
     var showKnowledgeSubTab by remember { mutableStateOf(false) }
+    var memorySyncing by remember { mutableStateOf(false) }
     var sellerProfile by remember { mutableStateOf(SellerProfile()) }
     var lastApprovedTopicForUndo by remember { mutableStateOf<String?>(null) }
     var selectedReviewSessionId by remember { mutableStateOf<String?>(null) }
@@ -217,6 +218,7 @@ fun TelecueShellScreen(
 
     LaunchedEffect(activeTab, selectedReviewSessionId, sessions) {
         if (activeTab == TelecueTab.REVIEW) {
+            container.syncSecondBrainWithGateway()
             val targetId = selectedReviewSessionId ?: liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId
             if (targetId != null) {
                 reviewData = container.reviewRepository.loadOfflineOrRefresh(targetId, container.reviewApi)
@@ -497,9 +499,12 @@ fun TelecueShellScreen(
                                             profile = sellerProfile,
                                         )
                                         if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
+                                            val resolvedFactId = note.memoryId.ifBlank {
+                                                "kn_${UUID.randomUUID().toString().take(8)}"
+                                            }
                                             val saved = container.dailyMemoryRepository.saveKnowledgeNoteFact(
                                                 sessionId = sid,
-                                                factId = "kn_${UUID.randomUUID().toString().take(8)}",
+                                                factId = resolvedFactId,
                                                 title = note.title,
                                                 summary = note.summary,
                                                 keyPoints = note.keyPoints,
@@ -507,7 +512,7 @@ fun TelecueShellScreen(
                                                 sourceExcerpt = note.sourceExcerpt,
                                             )
                                             if (saved) {
-                                                noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
+                                                noteBanner = "已存入第二大脑：${note.title}（已同步电脑记忆库，可在「复盘」页查看）"
                                             } else {
                                                 noteBanner = "请先开启或选择一个有效会话再保存知识卡片"
                                             }
@@ -521,6 +526,54 @@ fun TelecueShellScreen(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text(if (noteSaving) "提炼中…" else "记为知识")
+                            }
+                        }
+                        liveUi.latestAutoSavedMemory?.let { autoMem ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceElevated, RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "已自动记入第二大脑：${autoMem.title}",
+                                        color = AccentCyan,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                uiScope.launch {
+                                                    container.revokeSecondBrainMemory(autoMem.memoryId)
+                                                    noteBanner = "已撤销记忆：${autoMem.title}"
+                                                }
+                                            },
+                                        ) {
+                                            Text("撤销", fontSize = 11.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                container.sessionController.clearLatestAutoSavedMemory(autoMem.memoryId)
+                                            },
+                                        ) {
+                                            Text("收起", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                if (autoMem.summary.isNotBlank()) {
+                                    Text(
+                                        text = autoMem.summary,
+                                        color = TextMuted,
+                                        fontSize = 12.sp,
+                                    )
+                                }
                             }
                         }
                         liveUi.insightLoadingMessage?.let { loadingMsg ->
@@ -764,17 +817,39 @@ fun TelecueShellScreen(
                             ) {
                                 Text(
                                     if (showKnowledgeSubTab) {
-                                        "• 知识卡片 (${knowledgeNotes.size})"
+                                        "• 第二大脑 (${secondBrainMemories.size})"
                                     } else {
-                                        "知识卡片 (${knowledgeNotes.size})"
+                                        "第二大脑 (${secondBrainMemories.size})"
                                     },
                                 )
                             }
                         }
                         if (showKnowledgeSubTab) {
-                            if (knowledgeNotes.isEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
                                 Text(
-                                    text = "还没有知识卡片。听抖音、播客或开会时，在「实时」页点「记为知识」即可自动提炼保存。",
+                                    text = "电脑端统一记忆库（自动提炼 + 手动知识卡）",
+                                    color = TextMuted,
+                                    fontSize = 12.sp,
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        uiScope.launch {
+                                            memorySyncing = true
+                                            container.syncSecondBrainWithGateway()
+                                            memorySyncing = false
+                                        }
+                                    },
+                                    enabled = !memorySyncing,
+                                ) {
+                                    Text(if (memorySyncing) "同步中…" else "同步记忆", fontSize = 11.sp)
+                                }
+                            }
+                            if (secondBrainMemories.isEmpty()) {
+                                Text(
+                                    text = "还没有第二大脑记忆。开启常驻思考进行客户沟通、语音发问或点「记为知识」后，会自动去重归档并同步至电脑 Markdown 知识库。",
                                     color = TextMuted,
                                     fontSize = 14.sp,
                                 )
@@ -786,7 +861,7 @@ fun TelecueShellScreen(
                                         .verticalScroll(rememberScrollState()),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    knowledgeNotes.forEach { note ->
+                                    secondBrainMemories.forEach { note ->
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -794,6 +869,26 @@ fun TelecueShellScreen(
                                                 .padding(12.dp),
                                             verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(
+                                                    text = if (note.scopeId == "second_brain") "自动沉淀记忆" else "手动知识卡片",
+                                                    color = AccentCyan,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        uiScope.launch {
+                                                            container.revokeSecondBrainMemory(note.factId)
+                                                        }
+                                                    },
+                                                ) {
+                                                    Text("撤销", fontSize = 11.sp)
+                                                }
+                                            }
                                             Text(
                                                 text = note.summary,
                                                 color = TextPrimary,
@@ -801,7 +896,7 @@ fun TelecueShellScreen(
                                             )
                                             if (note.sourceRefsJson.isNotBlank()) {
                                                 Text(
-                                                    text = "原文摘录：${note.sourceRefsJson}",
+                                                    text = "原文证据：${note.sourceRefsJson}",
                                                     color = TextMuted,
                                                     fontSize = 12.sp,
                                                 )

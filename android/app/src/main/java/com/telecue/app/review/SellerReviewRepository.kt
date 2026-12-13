@@ -11,7 +11,11 @@ import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CommitmentCandidate
 import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.domain.SellerProfile
+import com.telecue.app.network.GatewayMemorySyncBatch
+import com.telecue.app.network.SecondBrainInsightCard
+import com.telecue.app.network.SyncedInsightCardDelta
 import com.telecue.app.network.buildTunSafeOkHttpClient
+import com.telecue.app.network.parseSyncedMemoryJsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,12 +23,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -72,6 +79,7 @@ data class KnowledgeNoteResult(
     val tags: List<String>,
     val sourceExcerpt: String,
     val channel: String,
+    val memoryId: String = "",
 )
 
 interface ReviewGatewayApi {
@@ -94,6 +102,15 @@ interface ReviewGatewayApi {
         utterances: List<UtteranceEntity>,
         profile: SellerProfile,
     ): KnowledgeNoteResult? = null
+
+    suspend fun fetchMemorySync(
+        afterCursor: Long = 0L,
+        limit: Int = 100,
+    ): GatewayMemorySyncBatch? = null
+
+    suspend fun revokeMemory(memoryId: String): Boolean = false
+
+    suspend fun deleteGatewaySession(sessionId: String): Boolean = false
 }
 
 class OkHttpReviewGatewayApi(
@@ -276,9 +293,109 @@ class OkHttpReviewGatewayApi(
                     tags = root["tags"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
                     sourceExcerpt = root["source_excerpt"]?.jsonPrimitive?.content.orEmpty(),
                     channel = root["channel"]?.jsonPrimitive?.content ?: "slow",
+                    memoryId = root["memory_id"]?.jsonPrimitive?.content.orEmpty(),
                 )
             }
         }.getOrNull()
+    }
+
+    override suspend fun fetchMemorySync(
+        afterCursor: Long,
+        limit: Int,
+    ): GatewayMemorySyncBatch? = withContext(Dispatchers.IO) {
+        val base = baseHttpUrlProvider().trim().trimEnd('/')
+        if (base.isEmpty()) return@withContext null
+        val safeAfter = afterCursor.coerceAtLeast(0L)
+        val safeLimit = limit.coerceIn(1, 250)
+        val reqBuilder = Request.Builder()
+            .url("$base/api/v1/memories/sync?after_cursor=$safeAfter&limit=$safeLimit")
+            .get()
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                parseMemorySyncBatch(raw, safeAfter)
+            }
+        }.getOrNull()
+    }
+
+    override suspend fun revokeMemory(memoryId: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanId = memoryId.trim()
+        val base = baseHttpUrlProvider().trim().trimEnd('/')
+        if (cleanId.isEmpty() || base.isEmpty()) return@withContext false
+        val reqBuilder = Request.Builder()
+            .url("$base/api/v1/memories/$cleanId/revoke")
+            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    override suspend fun deleteGatewaySession(sessionId: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanSid = sessionId.trim()
+        val base = baseHttpUrlProvider().trim().trimEnd('/')
+        if (cleanSid.isEmpty() || base.isEmpty()) return@withContext false
+        val reqBuilder = Request.Builder()
+            .url("$base/api/v1/sessions/$cleanSid")
+            .delete()
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    internal fun parseMemorySyncBatch(raw: String, fallbackCursor: Long = 0L): GatewayMemorySyncBatch? {
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val memories = root["memories"]?.jsonArray?.mapNotNull { el ->
+            val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val parsed = parseSyncedMemoryJsonObject(obj)
+            if (parsed.memoryId.isBlank()) null else parsed
+        } ?: emptyList()
+
+        val cards = root["cards"]?.jsonArray?.mapNotNull { el ->
+            val c = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val cardId = c["card_id"]?.jsonPrimitive?.content.orEmpty()
+            val sessionId = c["session_id"]?.jsonPrimitive?.content.orEmpty()
+            if (cardId.isBlank() || sessionId.isBlank()) return@mapNotNull null
+            val pts = c["key_points"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList()
+            SyncedInsightCardDelta(
+                card = SecondBrainInsightCard(
+                    cardId = cardId,
+                    traceId = c["trace_id"]?.jsonPrimitive?.content.orEmpty(),
+                    sessionId = sessionId,
+                    triggerTurnId = c["trigger_turn_id"]?.jsonPrimitive?.content.orEmpty(),
+                    kind = c["kind"]?.jsonPrimitive?.content ?: "voice_answer",
+                    headline = c["headline"]?.jsonPrimitive?.content.orEmpty(),
+                    summary = c["summary"]?.jsonPrimitive?.content.orEmpty(),
+                    keyPoints = pts,
+                    suggestedAction = c["suggested_action"]?.jsonPrimitive?.content.orEmpty(),
+                    contextVersion = c["context_version"]?.jsonPrimitive?.intOrNull ?: 1,
+                    createdAtMs = c["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                ),
+                cursorSeq = c["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                status = c["status"]?.jsonPrimitive?.content ?: "active",
+                updatedAtMs = c["updated_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+            )
+        } ?: emptyList()
+
+        return GatewayMemorySyncBatch(
+            memories = memories,
+            cards = cards,
+            nextCursor = root["next_cursor"]?.jsonPrimitive?.longOrNull ?: fallbackCursor,
+            hasMore = root["has_more"]?.jsonPrimitive?.booleanOrNull ?: false,
+        )
     }
 
     internal fun buildReviewRequestJson(

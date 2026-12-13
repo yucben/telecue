@@ -65,11 +65,16 @@ _INTERROGATIVE_RE = re.compile(
     r"(?:\?|？|吗|呢|什么|怎么|为何|为什么|哪(?:个|里|一步|段)|多少|能不能|可不可以)"
 )
 
+_MEMORY_RECALL_RE = re.compile(
+    r"(?:上次|之前|前面|昨天|上周|以前)(?:聊|谈|说|记|提|问|那个|那家)"
+)
+
 _COMMERCIAL_RESCUE_RE = re.compile(
     r"(?:"
     r"多少钱|什么价|报价|太贵|便宜点|优惠|让利|预算|"
     r"私有化|竞品|对比|合规|soc\s*2|iso\s*27001|加急|交期|"
-    r"卡在|哪个环节|怎么切入|省多少|替代多少|人工|智能.?改造|poc|试点"
+    r"卡在|哪个环节|怎么切入|省多少|替代多少|人工|智能.?改造|poc|试点|"
+    r"独立站|geo|搜索可见度|转化率"
     r")",
     re.IGNORECASE,
 )
@@ -607,6 +612,8 @@ class AttentionRouter:
         get_topic_epoch_fn: Callable[[], int],
         get_ambient_state_fn: Callable[[], tuple[bool, int]],
         logger: PrivacySafeLogger,
+        prefetch_memories_fn: Callable[[str], list[dict[str, str]]] | None = None,
+        record_insight_card_fn: Callable[[InsightCardEnvelope], None] | None = None,
         rescue_cooldown_ms: int = 8_000,
         clock_ms: Callable[[], int] | None = None,
     ) -> None:
@@ -619,6 +626,8 @@ class AttentionRouter:
         self._get_topic_epoch = get_topic_epoch_fn
         self._get_ambient_state = get_ambient_state_fn
         self._logger = logger
+        self._prefetch_memories = prefetch_memories_fn or (lambda _q: [])
+        self._record_insight_card = record_insight_card_fn
         self._rescue_cooldown_ms = rescue_cooldown_ms
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._last_rescue_by_epoch: dict[int, int] = {}
@@ -641,7 +650,16 @@ class AttentionRouter:
         now_ms = self._clock_ms()
         profile = self._get_profile()
         has_media = self._episode.has_recent_playback(turn.end_wall_ms)
+        prefetched = self._prefetch_memories(turn.text)
         action = classify_turn_stage0(turn, profile=profile, has_recent_playback=has_media)
+
+        if (
+            action is None
+            and prefetched
+            and _MEMORY_RECALL_RE.search(turn.text)
+            and _INTERROGATIVE_RE.search(turn.text)
+        ):
+            action = "VOICE_QUERY"
 
         if action is None:
             cleaned = re.sub(r"[\s。，、！？,.!?…]+", "", turn.text)
@@ -652,6 +670,12 @@ class AttentionRouter:
                 topic_epoch=turn.topic_epoch,
                 now_wall_ms=turn.end_wall_ms,
             )
+            mem_ctx = (
+                "\n已预检索到的长期记忆:\n"
+                + "\n".join(f"- {m.get('summary', '')}" for m in prefetched[:3] if m.get("summary"))
+                if prefetched
+                else ""
+            )
             triage_msgs = [
                 {
                     "role": "system",
@@ -660,14 +684,14 @@ class AttentionRouter:
                         '{"action": "STAY_SILENT"|"FAST_RESCUE"|"VOICE_QUERY"|"PROACTIVE_INSIGHT"}\n'
                         "规则：\n"
                         "- 普通寒暄、过渡句、已提示过的重复话 -> STAY_SILENT\n"
-                        "- 机主向助手提问、点评刚听到的视频/播客 -> VOICE_QUERY\n"
+                        "- 机主向助手提问、回想历史记忆、点评刚听到的视频/播客 -> VOICE_QUERY\n"
                         "- 会议/谈判出现关键异议、需求痛点或盲区问题 -> FAST_RESCUE\n"
                         "- 出现高价值陌生专业概念值得拆解 -> PROACTIVE_INSIGHT"
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"近期历史语境:\n{episode_ctx or '(无)'}\n\n【最新一轮麦克风语音】: {turn.text}",
+                    "content": f"近期历史语境:\n{episode_ctx or '(无)'}{mem_ctx}\n\n【最新一轮麦克风语音】: {turn.text}",
                 },
             ]
             parsed, _ch = await self._complete_json(triage_msgs)
@@ -703,6 +727,7 @@ class AttentionRouter:
                 turn,
                 kind=kind,
                 captured_ambient_gen=captured_gen,
+                prefetched_memories=prefetched,
             )
             return action
 
@@ -714,6 +739,7 @@ class AttentionRouter:
         *,
         kind: InsightKind,
         captured_ambient_gen: int,
+        prefetched_memories: list[dict[str, str]] | None = None,
     ) -> None:
         if not self._still_valid(turn, captured_ambient_gen):
             return
@@ -732,12 +758,14 @@ class AttentionRouter:
             topic_epoch=turn.topic_epoch,
             now_wall_ms=turn.end_wall_ms,
         )
+        memories = prefetched_memories if prefetched_memories is not None else self._prefetch_memories(turn.text)
         profile = self._get_profile()
         msgs = build_second_brain_voice_answer_messages(
             episode_context=episode_ctx,
             query_text=turn.text,
             owner_name=profile.owner_name,
             kind=kind,
+            memory_evidence=memories,
         )
         parsed, channel = await self._complete_json(msgs)
         if not self._still_valid(turn, captured_ambient_gen):
@@ -788,6 +816,8 @@ class AttentionRouter:
                 created_at_ms=now_ms,
                 channel=channel,
             )
+        if self._record_insight_card is not None:
+            self._record_insight_card(card)
         self._logger.log(
             "insight_card_emitted",
             session_id=turn.session_id,

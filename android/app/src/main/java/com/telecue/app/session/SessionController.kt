@@ -42,6 +42,7 @@ import com.telecue.app.network.GatewayClient
 import com.telecue.app.network.GatewayConnectionHandle
 import com.telecue.app.network.GatewayEvent
 import com.telecue.app.network.SecondBrainInsightCard
+import com.telecue.app.network.SyncedSecondBrainMemory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -112,6 +113,7 @@ data class LiveSessionUiState(
     val livePartialText: String? = null,
     val insightLoadingMessage: String? = null,
     val insightCards: List<SecondBrainInsightCard> = emptyList(),
+    val latestAutoSavedMemory: SyncedSecondBrainMemory? = null,
     val lastError: String? = null,
 )
 
@@ -147,6 +149,7 @@ class SessionController(
     private val onProactiveAlert: ((String, String) -> Unit)? = null,
     initialInsightCards: List<SecondBrainInsightCard> = emptyList(),
     private val onInsightCardsChanged: ((List<SecondBrainInsightCard>) -> Unit)? = null,
+    private val onMemorySavedReceived: (suspend (SyncedSecondBrainMemory) -> Unit)? = null,
 ) {
     private val _uiState = MutableStateFlow(LiveSessionUiState(insightCards = initialInsightCards.take(30)))
     val uiState: StateFlow<LiveSessionUiState> = _uiState.asStateFlow()
@@ -442,8 +445,43 @@ class SessionController(
 
     fun purgeSessionCards(sessionId: String) {
         val updated = _uiState.value.insightCards.filterNot { it.sessionId == sessionId }
-        _uiState.value = _uiState.value.copy(insightCards = updated)
+        val clearedAutoMem = _uiState.value.latestAutoSavedMemory?.takeUnless { it.sessionId == sessionId }
+        _uiState.value = _uiState.value.copy(
+            insightCards = updated,
+            latestAutoSavedMemory = clearedAutoMem,
+        )
         onInsightCardsChanged?.invoke(updated)
+    }
+
+    fun clearLatestAutoSavedMemory(memoryId: String? = null) {
+        val cur = _uiState.value.latestAutoSavedMemory ?: return
+        if (memoryId == null || cur.memoryId == memoryId) {
+            _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
+        }
+    }
+
+    fun applySyncedInsightCards(
+        activeCards: List<SecondBrainInsightCard>,
+        revokedCardIds: Set<String>,
+    ) {
+        val mergedById = LinkedHashMap<String, SecondBrainInsightCard>()
+        for (card in activeCards) {
+            if (card.cardId !in revokedCardIds) {
+                mergedById[card.cardId] = card
+            }
+        }
+        for (existing in _uiState.value.insightCards) {
+            if (existing.cardId !in revokedCardIds && existing.cardId !in mergedById) {
+                mergedById[existing.cardId] = existing
+            }
+        }
+        val updated = mergedById.values
+            .sortedByDescending { it.createdAtMs }
+            .take(30)
+        if (updated != _uiState.value.insightCards) {
+            _uiState.value = _uiState.value.copy(insightCards = updated)
+            onInsightCardsChanged?.invoke(updated)
+        }
     }
 
     fun retainValidSessionCards(
@@ -1718,6 +1756,14 @@ class SessionController(
                         }.trim().ifEmpty { event.card.headline }
                         onProactiveAlert?.invoke("第二大脑：${event.card.headline}", alertBody)
                     }
+                }
+            }
+            is GatewayEvent.MemorySavedReceived -> {
+                onMemorySavedReceived?.invoke(event.memory)
+                if (event.memory.status == "active" && event.memory.title.isNotBlank()) {
+                    _uiState.value = _uiState.value.copy(latestAutoSavedMemory = event.memory)
+                } else if (_uiState.value.latestAutoSavedMemory?.memoryId == event.memory.memoryId) {
+                    _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
                 }
             }
             is GatewayEvent.CueCancelled -> {

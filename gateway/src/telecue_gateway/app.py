@@ -40,6 +40,18 @@ from telecue_gateway.domain import (
     Utterance,
 )
 from telecue_gateway.fast_cue import FastCueConfig, FastCueCoordinator
+from telecue_gateway.memory_agent import (
+    MemoryAgentModel,
+    MemoryArchivalService,
+    SessionEpisodeCollector,
+)
+from telecue_gateway.memory_vault import (
+    VALID_MEMORY_CATEGORIES,
+    MemoryCategory,
+    MemoryItem,
+    MemorySyncBatch,
+    MemoryVault,
+)
 from telecue_gateway.policy import validate_cue_commercial_safety
 from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
 from telecue_gateway.privacy import PrivacySafeLogger
@@ -105,12 +117,26 @@ def create_app(
     search_tool: SearchTool | None = None,
     deep_reasoner: DeepReasoner | None = None,
     ambient_settle_ms: int = 650,
+    memory_vault: MemoryVault | None = None,
+    memory_agent_model: MemoryAgentModel | None = None,
+    memory_archival_service: MemoryArchivalService | None = None,
+    episode_silence_archive_ms: int = 10_000,
 ) -> FastAPI:
+    safe_logger = logger or PrivacySafeLogger()
+    vault = memory_vault if memory_vault is not None else MemoryVault(":memory:", vault_dir=None)
+    archival_service = (
+        memory_archival_service
+        if memory_archival_service is not None
+        else MemoryArchivalService(vault=vault, model=memory_agent_model, logger=safe_logger)
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        archival_service.reopen()
         try:
             yield
         finally:
+            await archival_service.shutdown()
             aclose_fn = getattr(llm_provider, "aclose", None)
             if callable(aclose_fn):
                 await aclose_fn()
@@ -119,7 +145,8 @@ def create_app(
                 await slow_aclose()
 
     app = FastAPI(title="Telecue Gateway", version="0.2.0", lifespan=lifespan)
-    safe_logger = logger or PrivacySafeLogger()
+    app.state.memory_vault = vault
+    app.state.memory_archival_service = archival_service
     cue_cfg = fast_cue_config or FastCueConfig()
     breaker = slow_circuit_breaker or SlowChannelCircuitBreaker()
     auth_token = gateway_auth_token.strip()
@@ -217,11 +244,13 @@ def create_app(
                 suggested_reply="",
                 channel="fallback",
             )
+        mem_evidence = vault.prefetch_for_fast_loop(utterances_text[-280:], limit=3)
         messages = build_deep_assist_messages(
             utterances_text=utterances_text,
             profile=payload.seller_profile,
             current_cue_lines=payload.current_cue_lines,
             focus_question=payload.focus_question,
+            memory_evidence=mem_evidence,
         )
         parsed, channel = await _complete_structured_json(messages)
         if parsed is None:
@@ -300,12 +329,25 @@ def create_app(
         )
         parsed, channel = await _complete_structured_json(messages)
         if parsed is None:
+            fb_title = f"知识摘录：{joined_excerpt[:16]}"
+            fb_pts = recent_texts[-3:]
+            fb_tags = ["实时摘录"]
+            saved_fb = vault.save_manual_knowledge_note(
+                session_id=session_id,
+                title=fb_title,
+                summary=joined_excerpt,
+                key_points=fb_pts,
+                tags=fb_tags,
+                source_excerpt=joined_excerpt,
+                recent_utterances=payload.recent_utterances[-16:],
+            )
             return KnowledgeNoteResponse(
                 session_id=session_id,
-                title=f"知识摘录：{joined_excerpt[:16]}",
+                memory_id=saved_fb.memory_id if saved_fb is not None else "",
+                title=fb_title,
                 summary=joined_excerpt,
-                key_points=recent_texts[-3:],
-                tags=["实时摘录"],
+                key_points=fb_pts,
+                tags=fb_tags,
                 source_excerpt=joined_excerpt,
                 channel="fallback",
             )
@@ -324,9 +366,19 @@ def create_app(
             else ["知识卡片"]
         )
         source_excerpt = str(parsed.get("source_excerpt") or joined_excerpt).strip()[:180]
+        saved_note = vault.save_manual_knowledge_note(
+            session_id=session_id,
+            title=title,
+            summary=summary,
+            key_points=key_points,
+            tags=tags,
+            source_excerpt=source_excerpt,
+            recent_utterances=payload.recent_utterances[-16:],
+        )
         safe_logger.log("knowledge_note_captured", session_id=session_id, channel=channel)
         return KnowledgeNoteResponse(
             session_id=session_id,
+            memory_id=saved_note.memory_id if saved_note is not None else "",
             title=title,
             summary=summary,
             key_points=key_points,
@@ -334,6 +386,66 @@ def create_app(
             source_excerpt=source_excerpt,
             channel=channel,
         )
+
+    @app.get("/api/v1/memories/sync", response_model=MemorySyncBatch)
+    async def sync_memories(
+        after_cursor: int = 0,
+        limit: int = 100,
+        authorization: str | None = Header(default=None),
+    ) -> MemorySyncBatch:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return vault.sync_changes(after_cursor=max(0, after_cursor), limit=max(1, min(250, limit)))
+
+    @app.get("/api/v1/memories/search")
+    async def search_memories(
+        q: str = "",
+        limit: int = 10,
+        category: str | None = None,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        clean_cat: MemoryCategory | None = None
+        if category is not None and category.strip().lower() in VALID_MEMORY_CATEGORIES:
+            clean_cat = category.strip().lower()  # type: ignore[assignment]
+        safe_limit = max(1, min(50, limit))
+        if not q.strip():
+            t0 = time.perf_counter()
+            items = vault.list_active_memories(limit=safe_limit, category=clean_cat)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        else:
+            items, elapsed_ms = vault.search(q.strip(), limit=safe_limit, category=clean_cat)
+        return {
+            "items": [m.model_dump() for m in items],
+            "elapsed_ms": elapsed_ms,
+        }
+
+    @app.post("/api/v1/memories/{memory_id}/revoke")
+    async def revoke_memory(
+        memory_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        item = vault.revoke_memory(memory_id)
+        if item is not None:
+            safe_logger.log("memory_revoked", memory_id=memory_id, session_id=item.session_id)
+        return {
+            "status": "revoked" if item is not None else "not_found",
+            "memory": item.model_dump() if item is not None else None,
+        }
+
+    @app.delete("/api/v1/sessions/{session_id}")
+    async def delete_session_memories(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        stats = vault.delete_session(session_id)
+        safe_logger.log("session_memory_deleted", session_id=session_id, **stats)
+        return {"session_id": session_id, **stats}
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
@@ -386,6 +498,9 @@ def create_app(
         first_unfinalized_audio_ts_ms: int | None = None
         pending_tasks: set[asyncio.Task[None]] = set()
         session_end_requested = False
+        ws_closed = False
+        closing_ambient_enabled = False
+        closing_ambient_gen = 0
         handshake_completed = False
         protocol_version = 1
         ambient_auto_enabled = False
@@ -403,6 +518,40 @@ def create_app(
         playback_asr_stream: Any = None
         playback_asr_task: asyncio.Task[None] | None = None
         episode_buffer = EpisodeBuffer()
+
+        def _combine_evidence_with_memory_prefetch(
+            cached_ev: list[Any],
+            query_text: str,
+        ) -> list[dict[str, str]]:
+            merged: list[dict[str, str]] = [
+                {
+                    "trust_level": ev.trust_level,
+                    "summary": ev.summary,
+                    "source": ",".join(ev.source_refs),
+                }
+                for ev in cached_ev
+            ]
+            if query_text.strip():
+                merged.extend(vault.prefetch_for_fast_loop(query_text, limit=3))
+            return merged[:4]
+
+        async def _notify_memory_saved(item: MemoryItem) -> None:
+            if ws_closed or session_end_requested or asr_failed or protocol_version < 3:
+                return
+            await send_json(
+                {
+                    "type": "memory_saved",
+                    "memory": item.model_dump(),
+                }
+            )
+
+        episode_collector = SessionEpisodeCollector(
+            session_id=session_id,
+            archival_service=archival_service,
+            get_profile_fn=lambda: seller_profile,
+            on_memory_saved=_notify_memory_saved,
+            silence_archive_ms=episode_silence_archive_ms,
+        )
 
         async def _trigger_ambient_fast_cue(turn: SemanticTurn, episode_ctx: str) -> None:
             if not ambient_auto_enabled or turn.topic_epoch < topic_epoch:
@@ -422,14 +571,7 @@ def create_app(
                 manual_trigger=False,
                 cue_source="auto_live",
                 episode_context=episode_ctx,
-                verified_evidence=[
-                    {
-                        "trust_level": ev.trust_level,
-                        "summary": ev.summary,
-                        "source": ",".join(ev.source_refs),
-                    }
-                    for ev in cached_ev
-                ],
+                verified_evidence=_combine_evidence_with_memory_prefetch(cached_ev, turn.text),
             )
             task = await coordinator.trigger_cue(req, send_json=send_json)
             pending_tasks.add(task)
@@ -448,6 +590,8 @@ def create_app(
                 ambient_generation,
             ),
             logger=safe_logger,
+            prefetch_memories_fn=lambda q: vault.prefetch_for_fast_loop(q, limit=3),
+            record_insight_card_fn=lambda c: vault.record_insight_card(c),
         )
 
         async def _on_mic_turn(turn: SemanticTurn) -> None:
@@ -753,23 +897,39 @@ def create_app(
                     if event.ack_seq > 0:
                         safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                         await emit_audio_ack(safe_seq)
-                    if event.is_final and not is_historical_topic and not session_end_requested:
-                        # B21 / B29 / B30: Historical topics, muted audio, and closing sessions NEVER trigger automatic routing!
-                        if (
-                            ambient_auto_enabled
+                    if event.is_final and not is_historical_topic:
+                        if not session_end_requested:
+                            # B21 / B29 / B30: Historical topics, muted audio, and closing sessions NEVER trigger automatic routing!
+                            if (
+                                ambient_auto_enabled
+                                and orig_ambient_enabled
+                                and orig_ambient_gen == ambient_generation
+                            ):
+                                episode_collector.ingest_final_utterance(
+                                    utt,
+                                    topic_epoch=orig_topic_epoch,
+                                    ambient_enabled=True,
+                                )
+                                await turn_aggregator.ingest_final_utterance(
+                                    utt,
+                                    context_version=coordinator.current_context_version,
+                                    topic_epoch=orig_topic_epoch,
+                                )
+                            else:
+                                episode_buffer.append(
+                                    utt,
+                                    now_wall_ms=wall_end_ms,
+                                    topic_epoch=orig_topic_epoch,
+                                )
+                        elif (
+                            closing_ambient_enabled
                             and orig_ambient_enabled
-                            and orig_ambient_gen == ambient_generation
+                            and orig_ambient_gen == closing_ambient_gen
                         ):
-                            await turn_aggregator.ingest_final_utterance(
+                            episode_collector.ingest_final_utterance(
                                 utt,
-                                context_version=coordinator.current_context_version,
                                 topic_epoch=orig_topic_epoch,
-                            )
-                        else:
-                            episode_buffer.append(
-                                utt,
-                                now_wall_ms=wall_end_ms,
-                                topic_epoch=orig_topic_epoch,
+                                ambient_enabled=True,
                             )
                 # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
                 if not session_end_requested:
@@ -923,6 +1083,7 @@ def create_app(
                     protocol_version = parsed_proto
                     topic_epoch = parsed_topic_epoch
                     episode_buffer.advance_topic_epoch(topic_epoch)
+                    episode_collector.set_initial_topic_epoch(topic_epoch)
                     if "ambient_auto" in msg and isinstance(msg["ambient_auto"], bool):
                         ambient_auto_enabled = msg["ambient_auto"]
                         explicit_ambient_muted = not ambient_auto_enabled
@@ -979,7 +1140,14 @@ def create_app(
                             "reconnect_context",
                         ]
                         if protocol_version >= 3:
-                            caps.extend(["dual_track_audio", "ambient_triage", "insight_cards"])
+                            caps.extend(
+                                [
+                                    "dual_track_audio",
+                                    "ambient_triage",
+                                    "insight_cards",
+                                    "memory_vault_sync",
+                                ]
+                            )
                         ack_payload["capabilities"] = caps
                     await send_json(ack_payload)
 
@@ -992,6 +1160,7 @@ def create_app(
                         # R4-B02: Both muting AND explicit true->true generation barriers (offline mute+unmute replay)
                         # must fence in-flight turns and cancel prior-generation automatic LLM cues.
                         if (not ambient_auto_enabled) or was_enabled:
+                            episode_collector.on_ambient_muted()
                             turn_aggregator.clear_and_cancel_active()
                             await coordinator.cancel_auto_only(
                                 session_id=session_id,
@@ -1042,6 +1211,7 @@ def create_app(
                             if requested_topic_epoch is not None
                             else (topic_epoch + 1)
                         )
+                        episode_collector.on_topic_reset(topic_epoch)
                         turn_aggregator.clear_and_cancel_active()
                         episode_buffer.advance_topic_epoch(topic_epoch)
                         recent_utterances.clear()
@@ -1166,6 +1336,11 @@ def create_app(
                         context_version=ctx_ver,
                         profile_revision=seller_profile.profile_revision,
                     )
+                    prefetch_query = " ".join(
+                        u.text.strip()
+                        for u in context_utterances[-4:]
+                        if u.track == "mic" and u.text.strip()
+                    ) or " ".join(u.text.strip() for u in context_utterances[-3:] if u.text.strip())
                     req = CueGenerationRequest(
                         trace_id=trace_id,
                         session_id=session_id,
@@ -1179,14 +1354,10 @@ def create_app(
                             max_entries=24,
                             topic_epoch=topic_epoch,
                         ),
-                        verified_evidence=[
-                            {
-                                "trust_level": ev.trust_level,
-                                "summary": ev.summary,
-                                "source": ",".join(ev.source_refs),
-                            }
-                            for ev in cached_ev
-                        ],
+                        verified_evidence=_combine_evidence_with_memory_prefetch(
+                            cached_ev,
+                            prefetch_query,
+                        ),
                     )
                     task = await coordinator.trigger_cue(req, send_json=send_json)
                     pending_tasks.add(task)
@@ -1236,6 +1407,8 @@ def create_app(
                     )
 
                 elif msg_type == "session_end":
+                    closing_ambient_enabled = ambient_auto_enabled
+                    closing_ambient_gen = ambient_generation
                     session_end_requested = True
                     ambient_generation += 1
                     # B30: Immediately fence and cancel any pending or dispatched ambient routes BEFORE draining ASR!
@@ -1254,6 +1427,7 @@ def create_app(
                             pump_tasks.append(playback_asr_task)
                         await asyncio.gather(*finish_coros)
                         await asyncio.gather(*pump_tasks)
+                    episode_collector.close_and_flush(reason="session_end")
                     await turn_aggregator.shutdown()
                     if pending_tasks:
                         await asyncio.gather(*list(pending_tasks), return_exceptions=True)
@@ -1278,6 +1452,10 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            ws_closed = True
+            episode_collector.close_and_flush(
+                reason="session_end" if session_end_requested else "ws_disconnect"
+            )
             # Wait for in-flight terminal ASR error + 1011 close signalling before cancelling tasks (P1-R2-02).
             if asr_failed and not failure_signalled.is_set():
                 try:

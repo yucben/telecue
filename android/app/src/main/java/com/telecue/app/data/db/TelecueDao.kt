@@ -170,14 +170,32 @@ interface MemoryFactDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(fact: MemoryFactEntity)
 
+    @Query("SELECT * FROM memory_facts WHERE factId = :factId LIMIT 1")
+    suspend fun getById(factId: String): MemoryFactEntity?
+
     @Query("SELECT * FROM memory_facts WHERE scopeId = :scopeId ORDER BY createdAtMs DESC")
     suspend fun listForScope(scopeId: String): List<MemoryFactEntity>
 
     @Query("SELECT * FROM memory_facts WHERE scopeId = :scopeId ORDER BY createdAtMs DESC LIMIT 50")
     fun observeForScope(scopeId: String): Flow<List<MemoryFactEntity>>
 
+    @Query(
+        "SELECT * FROM memory_facts WHERE scopeId IN ('second_brain', 'knowledge_note') " +
+            "ORDER BY createdAtMs DESC LIMIT 80",
+    )
+    fun observeSecondBrainFeed(): Flow<List<MemoryFactEntity>>
+
+    @Query(
+        "SELECT * FROM memory_facts WHERE scopeId IN ('second_brain', 'knowledge_note') " +
+            "ORDER BY createdAtMs DESC LIMIT 80",
+    )
+    suspend fun listSecondBrainFeed(): List<MemoryFactEntity>
+
     @Query("SELECT * FROM memory_facts WHERE sessionId = :sessionId ORDER BY createdAtMs DESC")
     suspend fun listForSession(sessionId: String): List<MemoryFactEntity>
+
+    @Query("DELETE FROM memory_facts WHERE factId = :factId")
+    suspend fun deleteById(factId: String)
 
     @Query("DELETE FROM memory_facts WHERE sessionId = :sessionId")
     suspend fun deleteForSession(sessionId: String)

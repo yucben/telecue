@@ -1,0 +1,397 @@
+package com.telecue.app
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.telecue.app.audio.AudioCaptureConfig
+import com.telecue.app.audio.AudioFrame
+import com.telecue.app.audio.AudioStreamSource
+import com.telecue.app.data.SellerProfileRepository
+import com.telecue.app.data.db.CueEntity
+import com.telecue.app.data.db.SessionEntity
+import com.telecue.app.data.db.TelecueDatabase
+import com.telecue.app.data.db.UtteranceEntity
+import com.telecue.app.domain.SellerProfile
+import com.telecue.app.network.GatewayClient
+import com.telecue.app.network.GatewayConnectionHandle
+import com.telecue.app.network.GatewayEvent
+import com.telecue.app.network.GatewayMemorySyncBatch
+import com.telecue.app.network.OkHttpGatewayClient
+import com.telecue.app.network.SecondBrainInsightCard
+import com.telecue.app.network.SyncedInsightCardDelta
+import com.telecue.app.network.SyncedSecondBrainMemory
+import com.telecue.app.review.DailyMemoryRepository
+import com.telecue.app.review.OkHttpReviewGatewayApi
+import com.telecue.app.review.ReviewGatewayApi
+import com.telecue.app.review.SessionReviewData
+import com.telecue.app.review.SharedPrefsMemorySyncCursorStore
+import com.telecue.app.session.SessionController
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+private class SilentAudioSource : AudioStreamSource {
+    override val sourceName: String = "silent"
+    override fun capture(config: AudioCaptureConfig): Flow<AudioFrame> = emptyFlow()
+    override fun stop() = Unit
+}
+
+private class MemoryPushFakeGateway : GatewayClient {
+    val eventsChannel = Channel<GatewayEvent>(Channel.UNLIMITED)
+
+    override suspend fun connect(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+    ): GatewayConnectionHandle = GatewayConnectionHandle(sessionId, 1L, eventsChannel.receiveAsFlow())
+
+    override suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+    ): GatewayConnectionHandle {
+        eventsChannel.trySend(GatewayEvent.Connected)
+        eventsChannel.trySend(GatewayEvent.SessionAck(sessionId, contextVersion, protocolVersion, streamEpoch))
+        return GatewayConnectionHandle(sessionId, 1L, eventsChannel.receiveAsFlow())
+    }
+
+    override suspend fun sendAudio(pcm16: ByteArray): Boolean = true
+    override suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int) = Unit
+    override suspend fun updateContextVersion(contextVersion: Int) = Unit
+    override suspend fun endSession() {
+        eventsChannel.trySend(GatewayEvent.SessionEnded("sess_live", 0L, 0))
+    }
+    override fun disconnect() = Unit
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+class V2Slice2MemoryVaultSyncTest {
+    private lateinit var db: TelecueDatabase
+    private lateinit var cursorStore: SharedPrefsMemorySyncCursorStore
+    private lateinit var memoryRepo: DailyMemoryRepository
+
+    @Before
+    fun setUp() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("telecue_slice2_sync_test", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        cursorStore = SharedPrefsMemorySyncCursorStore(prefs)
+        db = Room.inMemoryDatabaseBuilder(ctx, TelecueDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(Runnable::run)
+            .setTransactionExecutor(Runnable::run)
+            .build()
+        memoryRepo = DailyMemoryRepository(
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            shadowLogDao = db.shadowLogDao(),
+            sessionReviewDao = db.sessionReviewDao(),
+            reviewJobDao = db.reviewJobDao(),
+            commitmentLedgerDao = db.commitmentLedgerDao(),
+            memoryFactDao = db.memoryFactDao(),
+            dailyReviewDao = db.dailyReviewDao(),
+            database = db,
+            syncCursorStore = cursorStore,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    @Test
+    fun `ws memory_saved parses and persists into Room with live banner and one-tap revoke`() = runTest {
+        val wsClient = OkHttpGatewayClient("ws://127.0.0.1:8000")
+        val rawWs = """
+            {
+              "type": "memory_saved",
+              "memory": {
+                "memory_id": "mem_ai_geo_01",
+                "cursor_seq": 5,
+                "session_id": "sess_live",
+                "contributing_session_ids": ["sess_live"],
+                "category": "client_project",
+                "title": "出海B2B机械客户AI改造与GEO诉求",
+                "summary": "客户计划升级外贸销售线索AI清洗流并重建独立站GEO权威内容",
+                "tags": ["AI改造", "独立站", "GEO"],
+                "source_track": "mic",
+                "source_utterance_ids": ["utt_1"],
+                "source_quote": "外贸线索AI清洗和独立站GEO",
+                "trust_level": "session_memory",
+                "status": "active",
+                "created_at_ms": 1765600001000,
+                "updated_at_ms": 1765600001000
+              }
+            }
+        """.trimIndent()
+        val parsed = wsClient.parseGatewayMessage(rawWs) as? GatewayEvent.MemorySavedReceived
+        assertNotNull(parsed)
+        assertEquals("mem_ai_geo_01", parsed!!.memory.memoryId)
+        assertEquals("client_project", parsed.memory.category)
+
+        val fakeGw = MemoryPushFakeGateway()
+        val controller = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = fakeGw,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+            onMemorySavedReceived = { mem -> memoryRepo.applyLiveSyncedMemory(mem) },
+        )
+
+        controller.startSession(this, "sess_live")
+        advanceUntilIdle()
+        fakeGw.eventsChannel.trySend(parsed)
+        advanceUntilIdle()
+
+        assertEquals("出海B2B机械客户AI改造与GEO诉求", controller.uiState.value.latestAutoSavedMemory?.title)
+        val stored = db.memoryFactDao().getById("mem_ai_geo_01")
+        assertNotNull(stored)
+        assertEquals("second_brain", stored!!.scopeId)
+        assertTrue(stored.summary.contains("[客户/项目]"))
+        assertTrue(stored.summary.contains("#AI改造"))
+
+        // Offline one-tap revoke wipes Room row immediately and queues pending revoke outbox
+        memoryRepo.revokeMemoryFact("mem_ai_geo_01", gatewayApi = null)
+        controller.clearLatestAutoSavedMemory("mem_ai_geo_01")
+        assertNull(db.memoryFactDao().getById("mem_ai_geo_01"))
+        assertNull(controller.uiState.value.latestAutoSavedMemory)
+        assertTrue("mem_ai_geo_01" in cursorStore.getPendingRevokedMemories())
+
+        controller.endSession()
+    }
+
+    @Test
+    fun `incremental cursor sync paginates, flushes offline session deletes and revokes, and blocks zombie resurrection`() = runTest {
+        db.sessionDao().upsert(SessionEntity("sess_del", "Deleted", "ENDED", "NONE", 1000L, 2000L))
+        db.sessionDao().upsert(SessionEntity("sess_keep", "Kept", "ENDED", "NONE", 3000L, 4000L))
+
+        // Offline user deletes sess_del and revokes mem_revoked_offline
+        memoryRepo.deleteSessionCascade("sess_del", nowMs = 5000L)
+        memoryRepo.revokeMemoryFact("mem_revoked_offline", gatewayApi = null)
+
+        val flushedDeletedSessions = mutableListOf<String>()
+        val flushedRevokedMemories = mutableListOf<String>()
+        val httpParser = OkHttpReviewGatewayApi("http://127.0.0.1:8000")
+
+        val page1Json = """
+            {
+              "memories": [
+                {
+                  "memory_id": "mem_zombie_del",
+                  "cursor_seq": 1,
+                  "session_id": "sess_del",
+                  "contributing_session_ids": ["sess_del"],
+                  "category": "client_project",
+                  "title": "已删会话记忆",
+                  "summary": "绝不能复活",
+                  "tags": [],
+                  "source_quote": "quote",
+                  "status": "active",
+                  "created_at_ms": 1500,
+                  "updated_at_ms": 1500
+                },
+                {
+                  "memory_id": "mem_revoked_offline",
+                  "cursor_seq": 2,
+                  "session_id": "sess_keep",
+                  "contributing_session_ids": ["sess_keep"],
+                  "category": "knowledge_insight",
+                  "title": "离线已撤销记忆",
+                  "summary": "绝不能复活",
+                  "tags": [],
+                  "source_quote": "quote",
+                  "status": "active",
+                  "created_at_ms": 3100,
+                  "updated_at_ms": 3100
+                },
+                {
+                  "memory_id": "mem_merged_surviving",
+                  "cursor_seq": 3,
+                  "session_id": "sess_del",
+                  "contributing_session_ids": ["sess_del", "sess_keep"],
+                  "category": "client_project",
+                  "title": "跨会话合并独立站GEO客户",
+                  "summary": "保留存活会话贡献的GEO策略要点",
+                  "tags": ["独立站", "GEO"],
+                  "source_quote": "GEO策略要点",
+                  "status": "active",
+                  "created_at_ms": 3500,
+                  "updated_at_ms": 3600
+                }
+              ],
+              "cards": [
+                {
+                  "card_id": "card_del",
+                  "cursor_seq": 4,
+                  "session_id": "sess_del",
+                  "headline": "已删会话卡片",
+                  "summary": "不应进入收件箱",
+                  "status": "active",
+                  "created_at_ms": 1800,
+                  "updated_at_ms": 1800
+                },
+                {
+                  "card_id": "card_keep",
+                  "cursor_seq": 5,
+                  "session_id": "sess_keep",
+                  "headline": "GEO内容结构化洞察",
+                  "summary": "用权威问答与一手案例提升AI引用率",
+                  "key_points": ["一手数据锚点", "清晰实体关系"],
+                  "suggested_action": "整理3个AI改造标杆案例",
+                  "status": "active",
+                  "created_at_ms": 3800,
+                  "updated_at_ms": 3800
+                }
+              ],
+              "next_cursor": 5,
+              "has_more": true
+            }
+        """.trimIndent()
+
+        val page2Json = """
+            {
+              "memories": [
+                {
+                  "memory_id": "mem_to_be_revoked_by_server",
+                  "cursor_seq": 6,
+                  "session_id": "sess_keep",
+                  "contributing_session_ids": ["sess_keep"],
+                  "category": "action_todo",
+                  "title": "临时待办",
+                  "summary": "稍后被服务端撤销",
+                  "tags": [],
+                  "status": "active",
+                  "created_at_ms": 3900,
+                  "updated_at_ms": 3900
+                }
+              ],
+              "cards": [],
+              "next_cursor": 6,
+              "has_more": false
+            }
+        """.trimIndent()
+
+        val page3TombstoneJson = """
+            {
+              "memories": [
+                {
+                  "memory_id": "mem_to_be_revoked_by_server",
+                  "cursor_seq": 7,
+                  "session_id": "sess_keep",
+                  "status": "revoked",
+                  "created_at_ms": 3900,
+                  "updated_at_ms": 4500
+                }
+              ],
+              "cards": [
+                {
+                  "card_id": "card_keep",
+                  "cursor_seq": 8,
+                  "session_id": "sess_keep",
+                  "status": "revoked",
+                  "created_at_ms": 3800,
+                  "updated_at_ms": 4600
+                }
+              ],
+              "next_cursor": 8,
+              "has_more": false
+            }
+        """.trimIndent()
+
+        var allowTombstoneWave = false
+        val fakeApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun deleteGatewaySession(sessionId: String): Boolean {
+                flushedDeletedSessions.add(sessionId)
+                return true
+            }
+
+            override suspend fun revokeMemory(memoryId: String): Boolean {
+                flushedRevokedMemories.add(memoryId)
+                return true
+            }
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch? =
+                when {
+                    afterCursor == 0L -> httpParser.parseMemorySyncBatch(page1Json, 0L)
+                    afterCursor == 5L -> httpParser.parseMemorySyncBatch(page2Json, 5L)
+                    afterCursor == 6L && allowTombstoneWave -> httpParser.parseMemorySyncBatch(page3TombstoneJson, 6L)
+                    else -> GatewayMemorySyncBatch(nextCursor = afterCursor, hasMore = false)
+                }
+        }
+
+        val controller = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = MemoryPushFakeGateway(),
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+        )
+
+        val applied = memoryRepo.syncFromGateway(
+            gatewayApi = fakeApi,
+            onCardsSynced = { active, revoked -> controller.applySyncedInsightCards(active, revoked) },
+        )
+        assertEquals(2, applied)
+        assertEquals(listOf("sess_del"), flushedDeletedSessions)
+        assertEquals(listOf("mem_revoked_offline"), flushedRevokedMemories)
+        assertTrue(cursorStore.getPendingDeletedSessions().isEmpty())
+        assertTrue(cursorStore.getPendingRevokedMemories().isEmpty())
+        assertEquals(6L, cursorStore.getCursor())
+
+        // Zombie items from deleted session or offline-revoked memory MUST NOT exist!
+        assertNull(db.memoryFactDao().getById("mem_zombie_del"))
+        assertNull(db.memoryFactDao().getById("mem_revoked_offline"))
+
+        // Cross-session merged memory rebound its primary sessionId to surviving "sess_keep"!
+        val surviving = db.memoryFactDao().getById("mem_merged_surviving")
+        assertNotNull(surviving)
+        assertEquals("sess_keep", surviving!!.sessionId)
+        assertNotNull(db.memoryFactDao().getById("mem_to_be_revoked_by_server"))
+
+        // Only card_keep (not card_del) entered SessionController insightCards!
+        assertEquals(listOf("card_keep"), controller.uiState.value.insightCards.map { it.cardId })
+
+        // Wave 2: Server revokes mem_to_be_revoked_by_server & card_keep
+        allowTombstoneWave = true
+        memoryRepo.syncFromGateway(
+            gatewayApi = fakeApi,
+            onCardsSynced = { active, revoked -> controller.applySyncedInsightCards(active, revoked) },
+        )
+        assertEquals(8L, cursorStore.getCursor())
+        assertNull(db.memoryFactDao().getById("mem_to_be_revoked_by_server"))
+        assertTrue(controller.uiState.value.insightCards.isEmpty())
+    }
+}

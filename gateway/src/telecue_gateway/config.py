@@ -91,6 +91,10 @@ class GatewaySettings(BaseSettings):
     fast_cue_deadline_ms: int = Field(default=3500, ge=100, le=15000)
     cue_ttl_ms: int = Field(default=15000, ge=1000, le=60000)
 
+    memory_db_path: str = ".data/gateway.db"
+    memory_vault_dir: str = ".data/vault"
+    episode_silence_archive_ms: int = Field(default=10000, ge=500, le=120000)
+
     @model_validator(mode="after")
     def _validate_routing_boundaries(self) -> GatewaySettings:
         if self.fast_llm_provider != "mock":

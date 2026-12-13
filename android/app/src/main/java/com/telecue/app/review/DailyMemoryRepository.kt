@@ -1,5 +1,6 @@
 package com.telecue.app.review
 
+import android.content.SharedPreferences
 import androidx.room.withTransaction
 import com.telecue.app.data.db.CommitmentLedgerDao
 import com.telecue.app.data.db.CommitmentLedgerEntity
@@ -18,6 +19,7 @@ import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.domain.CommitmentLifecycle
 import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.network.SecondBrainInsightCard
+import com.telecue.app.network.SyncedSecondBrainMemory
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -52,6 +54,156 @@ data class DailyReviewData(
     val sellerCommunicationUpgrades: List<String>,
 )
 
+interface MemorySyncCursorStore {
+    fun getCursor(): Long
+    fun setCursor(cursor: Long)
+    fun getLocallyDeletedSessions(): Set<String>
+    fun recordLocallyDeletedSession(sessionId: String)
+    fun getPendingDeletedSessions(): Set<String>
+    fun removePendingDeletedSession(sessionId: String)
+    fun getLocallyRevokedMemories(): Set<String>
+    fun recordLocallyRevokedMemory(memoryId: String)
+    fun getPendingRevokedMemories(): Set<String>
+    fun removePendingRevokedMemory(memoryId: String)
+}
+
+class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
+    private var cursor: Long = 0L
+    private val locallyDeletedSessions = LinkedHashSet<String>()
+    private val pendingDeletedSessions = LinkedHashSet<String>()
+    private val locallyRevokedMemories = LinkedHashSet<String>()
+    private val pendingRevokedMemories = LinkedHashSet<String>()
+
+    @Synchronized
+    override fun getCursor(): Long = cursor
+
+    @Synchronized
+    override fun setCursor(cursor: Long) {
+        this.cursor = maxOf(0L, cursor)
+    }
+
+    @Synchronized
+    override fun getLocallyDeletedSessions(): Set<String> = locallyDeletedSessions.toSet()
+
+    @Synchronized
+    override fun recordLocallyDeletedSession(sessionId: String) {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return
+        locallyDeletedSessions.add(clean)
+        while (locallyDeletedSessions.size > 250) {
+            val oldest = locallyDeletedSessions.first()
+            locallyDeletedSessions.remove(oldest)
+        }
+        pendingDeletedSessions.add(clean)
+    }
+
+    @Synchronized
+    override fun getPendingDeletedSessions(): Set<String> = pendingDeletedSessions.toSet()
+
+    @Synchronized
+    override fun removePendingDeletedSession(sessionId: String) {
+        pendingDeletedSessions.remove(sessionId.trim())
+    }
+
+    @Synchronized
+    override fun getLocallyRevokedMemories(): Set<String> = locallyRevokedMemories.toSet()
+
+    @Synchronized
+    override fun recordLocallyRevokedMemory(memoryId: String) {
+        val clean = memoryId.trim()
+        if (clean.isEmpty()) return
+        locallyRevokedMemories.add(clean)
+        while (locallyRevokedMemories.size > 500) {
+            val oldest = locallyRevokedMemories.first()
+            locallyRevokedMemories.remove(oldest)
+        }
+        pendingRevokedMemories.add(clean)
+    }
+
+    @Synchronized
+    override fun getPendingRevokedMemories(): Set<String> = pendingRevokedMemories.toSet()
+
+    @Synchronized
+    override fun removePendingRevokedMemory(memoryId: String) {
+        pendingRevokedMemories.remove(memoryId.trim())
+    }
+}
+
+class SharedPrefsMemorySyncCursorStore(
+    private val prefs: SharedPreferences,
+) : MemorySyncCursorStore {
+    @Synchronized
+    override fun getCursor(): Long = prefs.getLong(KEY_CURSOR, 0L).coerceAtLeast(0L)
+
+    @Synchronized
+    override fun setCursor(cursor: Long) {
+        prefs.edit().putLong(KEY_CURSOR, cursor.coerceAtLeast(0L)).apply()
+    }
+
+    @Synchronized
+    override fun getLocallyDeletedSessions(): Set<String> = readList(KEY_DELETED_SESSIONS).toSet()
+
+    @Synchronized
+    override fun recordLocallyDeletedSession(sessionId: String) {
+        val clean = sessionId.trim()
+        if (clean.isEmpty()) return
+        val deleted = (readList(KEY_DELETED_SESSIONS) + clean).distinct().takeLast(250)
+        val pending = (readList(KEY_PENDING_DELETE_SESSIONS) + clean).distinct().takeLast(250)
+        prefs.edit()
+            .putString(KEY_DELETED_SESSIONS, dailyJson.encodeToString(deleted))
+            .putString(KEY_PENDING_DELETE_SESSIONS, dailyJson.encodeToString(pending))
+            .apply()
+    }
+
+    @Synchronized
+    override fun getPendingDeletedSessions(): Set<String> = readList(KEY_PENDING_DELETE_SESSIONS).toSet()
+
+    @Synchronized
+    override fun removePendingDeletedSession(sessionId: String) {
+        val clean = sessionId.trim()
+        val pending = readList(KEY_PENDING_DELETE_SESSIONS).filterNot { it == clean }
+        prefs.edit().putString(KEY_PENDING_DELETE_SESSIONS, dailyJson.encodeToString(pending)).apply()
+    }
+
+    @Synchronized
+    override fun getLocallyRevokedMemories(): Set<String> = readList(KEY_REVOKED_MEMORIES).toSet()
+
+    @Synchronized
+    override fun recordLocallyRevokedMemory(memoryId: String) {
+        val clean = memoryId.trim()
+        if (clean.isEmpty()) return
+        val revoked = (readList(KEY_REVOKED_MEMORIES) + clean).distinct().takeLast(500)
+        val pending = (readList(KEY_PENDING_REVOKE_MEMORIES) + clean).distinct().takeLast(500)
+        prefs.edit()
+            .putString(KEY_REVOKED_MEMORIES, dailyJson.encodeToString(revoked))
+            .putString(KEY_PENDING_REVOKE_MEMORIES, dailyJson.encodeToString(pending))
+            .apply()
+    }
+
+    @Synchronized
+    override fun getPendingRevokedMemories(): Set<String> = readList(KEY_PENDING_REVOKE_MEMORIES).toSet()
+
+    @Synchronized
+    override fun removePendingRevokedMemory(memoryId: String) {
+        val clean = memoryId.trim()
+        val pending = readList(KEY_PENDING_REVOKE_MEMORIES).filterNot { it == clean }
+        prefs.edit().putString(KEY_PENDING_REVOKE_MEMORIES, dailyJson.encodeToString(pending)).apply()
+    }
+
+    private fun readList(key: String): List<String> {
+        val raw = prefs.getString(key, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching { dailyJson.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+    }
+
+    companion object {
+        private const val KEY_CURSOR = "gateway_memory_sync_cursor_v2"
+        private const val KEY_DELETED_SESSIONS = "gateway_locally_deleted_sessions_v2"
+        private const val KEY_PENDING_DELETE_SESSIONS = "gateway_pending_delete_sessions_v2"
+        private const val KEY_REVOKED_MEMORIES = "gateway_locally_revoked_memories_v2"
+        private const val KEY_PENDING_REVOKE_MEMORIES = "gateway_pending_revoke_memories_v2"
+    }
+}
+
 /**
  * Long-term structured memory repository (U7):
  * - Separates commitment approval status (UNCONFIRMED/CONFIRMED/REJECTED) from execution lifecycle
@@ -72,8 +224,10 @@ class DailyMemoryRepository(
     private val dailyReviewDao: DailyReviewDao,
     private val database: TelecueDatabase? = null,
     private val onSessionDeleted: ((String) -> Unit)? = null,
+    private val syncCursorStore: MemorySyncCursorStore = InMemoryMemorySyncCursorStore(),
 ) {
     private val ledgerMutex = Mutex()
+    private val syncMutex = Mutex()
 
     fun computeEffectiveLifecycle(
         entry: CommitmentLedgerEntity,
@@ -484,7 +638,154 @@ class DailyMemoryRepository(
                 generateOrLoadDailyReviewLocked(localDate, zoneId, nowMs)
             }
         }
+        syncCursorStore.recordLocallyDeletedSession(sessionId)
         onSessionDeleted?.invoke(sessionId)
+    }
+
+    /**
+     * Applies a real-time WebSocket `memory_saved` push into Room `memory_facts` unless the
+     * memory or its contributing sessions were already revoked/deleted locally.
+     */
+    suspend fun applyLiveSyncedMemory(item: SyncedSecondBrainMemory): Boolean = ledgerMutex.withLock {
+        applySyncedMemoryLocked(item)
+    }
+
+    /**
+     * One-tap undo/revoke for a Second Brain memory: removes locally immediately and queues
+     * Gateway revocation outbox so offline undo never resurrects on subsequent cursor sync.
+     */
+    suspend fun revokeMemoryFact(
+        factId: String,
+        gatewayApi: ReviewGatewayApi? = null,
+    ): Boolean {
+        val cleanId = factId.trim()
+        if (cleanId.isEmpty()) return false
+        ledgerMutex.withLock {
+            memoryFactDao.deleteById(cleanId)
+            syncCursorStore.recordLocallyRevokedMemory(cleanId)
+        }
+        if (!cleanId.startsWith("mem_")) {
+            syncCursorStore.removePendingRevokedMemory(cleanId)
+        } else if (gatewayApi != null && gatewayApi.revokeMemory(cleanId)) {
+            syncCursorStore.removePendingRevokedMemory(cleanId)
+        }
+        return true
+    }
+
+    /**
+     * Flushes pending offline session deletions & memory revocations to Gateway FIRST, then pulls
+     * incremental cursor pages (`/api/v1/memories/sync`) into Room `memory_facts` and InsightCards.
+     */
+    suspend fun syncFromGateway(
+        gatewayApi: ReviewGatewayApi,
+        maxPages: Int = 8,
+        onCardsSynced: ((List<SecondBrainInsightCard>, Set<String>) -> Unit)? = null,
+    ): Int = syncMutex.withLock {
+        for (pendingSid in syncCursorStore.getPendingDeletedSessions()) {
+            if (gatewayApi.deleteGatewaySession(pendingSid)) {
+                syncCursorStore.removePendingDeletedSession(pendingSid)
+            }
+        }
+        for (pendingMid in syncCursorStore.getPendingRevokedMemories()) {
+            if (gatewayApi.revokeMemory(pendingMid)) {
+                syncCursorStore.removePendingRevokedMemory(pendingMid)
+            }
+        }
+
+        var cursor = syncCursorStore.getCursor()
+        var appliedCount = 0
+        var pageCount = 0
+        while (pageCount < maxPages.coerceAtLeast(1)) {
+            pageCount += 1
+            val prevCursor = cursor
+            val batch = gatewayApi.fetchMemorySync(afterCursor = cursor, limit = 100) ?: break
+            val activeCards = mutableListOf<SecondBrainInsightCard>()
+            val revokedCardIds = linkedSetOf<String>()
+
+            ledgerMutex.withLock {
+                val deletedSessions = syncCursorStore.getLocallyDeletedSessions()
+                for (mem in batch.memories) {
+                    if (applySyncedMemoryLocked(mem)) {
+                        appliedCount += 1
+                    }
+                }
+                for (delta in batch.cards) {
+                    val card = delta.card
+                    if (delta.status == "revoked" || card.sessionId in deletedSessions) {
+                        revokedCardIds.add(card.cardId)
+                    } else {
+                        activeCards.add(card)
+                    }
+                }
+                if (batch.nextCursor > cursor) {
+                    cursor = batch.nextCursor
+                    syncCursorStore.setCursor(cursor)
+                }
+            }
+
+            if (activeCards.isNotEmpty() || revokedCardIds.isNotEmpty()) {
+                onCardsSynced?.invoke(activeCards, revokedCardIds)
+            }
+            if (!batch.hasMore || batch.nextCursor <= prevCursor) {
+                break
+            }
+        }
+        appliedCount
+    }
+
+    private suspend fun applySyncedMemoryLocked(item: SyncedSecondBrainMemory): Boolean {
+        val cleanId = item.memoryId.trim()
+        if (cleanId.isEmpty()) return false
+        val revokedIds = syncCursorStore.getLocallyRevokedMemories()
+        if (item.status == "revoked" || cleanId in revokedIds) {
+            memoryFactDao.deleteById(cleanId)
+            return false
+        }
+        val deletedSessions = syncCursorStore.getLocallyDeletedSessions()
+        val candidateSessions = item.contributingSessionIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .ifEmpty { listOf(item.sessionId.trim()).filter { it.isNotEmpty() } }
+        val survivingSessions = candidateSessions.filterNot { it in deletedSessions }
+        if (candidateSessions.isNotEmpty() && survivingSessions.isEmpty()) {
+            memoryFactDao.deleteById(cleanId)
+            return false
+        }
+        val primarySid = survivingSessions.firstOrNull() ?: item.sessionId.trim().ifEmpty { "second_brain" }
+        val formatted = formatSyncedMemorySummary(item)
+        if (formatted.isBlank()) return false
+        val tsMs = if (item.updatedAtMs > 0L) item.updatedAtMs else item.createdAtMs
+        memoryFactDao.upsert(
+            MemoryFactEntity(
+                factId = cleanId,
+                sessionId = primarySid,
+                scopeId = "second_brain",
+                summary = formatted,
+                trustLevel = item.trustLevel.ifBlank { "session_memory" },
+                sourceRefsJson = item.sourceQuote,
+                ownerApproved = false,
+                createdAtMs = tsMs,
+            ),
+        )
+        return true
+    }
+
+    private fun formatSyncedMemorySummary(item: SyncedSecondBrainMemory): String {
+        val badge = when (item.category) {
+            "client_project" -> "客户/项目"
+            "media_insight" -> "媒体启发"
+            "action_todo" -> "待跟进线索"
+            "preference_fact" -> "个人原则"
+            else -> "认知新知"
+        }
+        val headline = item.title.trim().ifEmpty { "第二大脑记忆" }
+        return buildString {
+            append("[").append(badge).append("] 【").append(headline).append("】\n")
+            append(item.summary.trim())
+            if (item.tags.isNotEmpty()) {
+                append("\n#").append(item.tags.joinToString(" #") { it.trim() })
+            }
+        }.trim()
     }
 
     /**

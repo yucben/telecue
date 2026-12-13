@@ -20,6 +20,7 @@ import com.telecue.app.network.SecondBrainInsightCard
 import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.SellerReviewRepository
+import com.telecue.app.review.SharedPrefsMemorySyncCursorStore
 import com.telecue.app.session.SessionController
 import com.telecue.app.session.SessionRuntime
 import com.telecue.app.shadow.OwnerVoiceprintEnroller
@@ -30,6 +31,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -100,6 +102,7 @@ class TelecueAppContainer(private val appContext: Context) {
         dailyReviewDao = database.dailyReviewDao(),
         database = database,
         onSessionDeleted = { sid -> purgeDeletedSessionUiState(sid) },
+        syncCursorStore = SharedPrefsMemorySyncCursorStore(prefs),
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
@@ -164,6 +167,7 @@ class TelecueAppContainer(private val appContext: Context) {
         },
         initialInsightCards = startupInsightInbox,
         onInsightCardsChanged = { cards -> savePersistedInsightInbox(cards) },
+        onMemorySavedReceived = { mem -> dailyMemoryRepository.applyLiveSyncedMemory(mem) },
     )
 
     val sessionRuntime: SessionRuntime = SessionRuntime(
@@ -201,6 +205,8 @@ class TelecueAppContainer(private val appContext: Context) {
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val validSids = database.sessionDao().observeAll().first().map { it.sessionId }.toSet()
             sessionController.retainValidSessionCards(validSids, onlyAmongCardIds = startupInsightCardIds)
+            syncSecondBrainWithGateway()
+            dailyMemoryRepository.processPendingReviewJobs(reviewRepository, reviewApi)
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(
@@ -220,6 +226,22 @@ class TelecueAppContainer(private val appContext: Context) {
     private fun purgeDeletedSessionUiState(sessionId: String) {
         sessionController.purgeSessionCards(sessionId)
         TelecueNotificationHelper.cancelSessionNotifications(appContext, sessionId)
+        appScope.launch {
+            syncSecondBrainWithGateway()
+        }
+    }
+
+    suspend fun syncSecondBrainWithGateway(): Int =
+        dailyMemoryRepository.syncFromGateway(
+            gatewayApi = reviewApi,
+            onCardsSynced = { activeCards, revokedIds ->
+                sessionController.applySyncedInsightCards(activeCards, revokedIds)
+            },
+        )
+
+    suspend fun revokeSecondBrainMemory(memoryId: String): Boolean {
+        sessionController.clearLatestAutoSavedMemory(memoryId)
+        return dailyMemoryRepository.revokeMemoryFact(memoryId, reviewApi)
     }
 
     suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()
@@ -228,7 +250,19 @@ class TelecueAppContainer(private val appContext: Context) {
 
     suspend fun pauseExclusiveSession() = sessionRuntime.pauseSession()
 
-    suspend fun endExclusiveSession() = sessionRuntime.endSession()
+    suspend fun endExclusiveSession() {
+        val endingSid = sessionController.uiState.value.session.sessionId
+        sessionRuntime.endSession()
+        appScope.launch {
+            if (!endingSid.isNullOrBlank()) {
+                dailyMemoryRepository.enqueueReviewJob(endingSid)
+                dailyMemoryRepository.processPendingReviewJobs(reviewRepository, reviewApi)
+            }
+            syncSecondBrainWithGateway()
+            delay(2_500L)
+            syncSecondBrainWithGateway()
+        }
+    }
 
     fun updateEndpointConfig(wsUrl: String, httpUrl: String, authToken: String) {
         val cleanWs = wsUrl.trim().ifEmpty { "ws://127.0.0.1:8000" }
@@ -247,7 +281,11 @@ class TelecueAppContainer(private val appContext: Context) {
     fun refreshGatewayHealth() {
         healthProbeJob?.cancel()
         healthProbeJob = appScope.launch {
-            _gatewayHealthOnline.value = reviewApi.checkHealth()
+            val online = reviewApi.checkHealth()
+            _gatewayHealthOnline.value = online
+            if (online) {
+                syncSecondBrainWithGateway()
+            }
         }
     }
 

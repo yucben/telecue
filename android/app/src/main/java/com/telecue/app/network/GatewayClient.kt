@@ -93,6 +93,10 @@ sealed interface GatewayEvent {
         val card: SecondBrainInsightCard,
     ) : GatewayEvent
 
+    data class MemorySavedReceived(
+        val memory: SyncedSecondBrainMemory,
+    ) : GatewayEvent
+
     data class CueDelta(
         val traceId: String,
         val cueId: String,
@@ -130,6 +134,38 @@ data class SecondBrainInsightCard(
     val contextVersion: Int = 1,
     val createdAtMs: Long = 0L,
     val channel: String = "slow",
+)
+
+data class SyncedSecondBrainMemory(
+    val memoryId: String,
+    val cursorSeq: Long = 0L,
+    val sessionId: String,
+    val contributingSessionIds: List<String> = emptyList(),
+    val category: String = "knowledge_insight",
+    val title: String = "",
+    val summary: String = "",
+    val tags: List<String> = emptyList(),
+    val sourceTrack: String = "mic",
+    val sourceUtteranceIds: List<String> = emptyList(),
+    val sourceQuote: String = "",
+    val trustLevel: String = "session_memory",
+    val status: String = "active",
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+)
+
+data class SyncedInsightCardDelta(
+    val card: SecondBrainInsightCard,
+    val cursorSeq: Long = 0L,
+    val status: String = "active",
+    val updatedAtMs: Long = 0L,
+)
+
+data class GatewayMemorySyncBatch(
+    val memories: List<SyncedSecondBrainMemory> = emptyList(),
+    val cards: List<SyncedInsightCardDelta> = emptyList(),
+    val nextCursor: Long = 0L,
+    val hasMore: Boolean = false,
 )
 
 /**
@@ -849,6 +885,12 @@ class OkHttpGatewayClient(
                     ),
                 )
             }
+            "memory_saved" -> {
+                val m = obj["memory"]?.jsonObject ?: return null
+                val memoryId = m["memory_id"]?.jsonPrimitive?.content.orEmpty()
+                if (memoryId.isBlank()) return null
+                GatewayEvent.MemorySavedReceived(parseSyncedMemoryJsonObject(m))
+            }
             "cue_delta" -> GatewayEvent.CueDelta(
                 traceId = obj["trace_id"]?.jsonPrimitive?.content.orEmpty(),
                 cueId = obj["cue_id"]?.jsonPrimitive?.content.orEmpty(),
@@ -904,3 +946,24 @@ class OkHttpGatewayClient(
         return GatewayEvent.CueFinal(cue)
     }
 }
+
+internal fun parseSyncedMemoryJsonObject(m: JsonObject): SyncedSecondBrainMemory =
+    SyncedSecondBrainMemory(
+        memoryId = m["memory_id"]?.jsonPrimitive?.content.orEmpty(),
+        cursorSeq = m["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+        sessionId = m["session_id"]?.jsonPrimitive?.content.orEmpty(),
+        contributingSessionIds = m["contributing_session_ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
+            ?: emptyList(),
+        category = m["category"]?.jsonPrimitive?.content ?: "knowledge_insight",
+        title = m["title"]?.jsonPrimitive?.content.orEmpty(),
+        summary = m["summary"]?.jsonPrimitive?.content.orEmpty(),
+        tags = m["tags"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+        sourceTrack = m["source_track"]?.jsonPrimitive?.content ?: "mic",
+        sourceUtteranceIds = m["source_utterance_ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
+            ?: emptyList(),
+        sourceQuote = m["source_quote"]?.jsonPrimitive?.content.orEmpty(),
+        trustLevel = m["trust_level"]?.jsonPrimitive?.content ?: "session_memory",
+        status = m["status"]?.jsonPrimitive?.content ?: "active",
+        createdAtMs = m["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+        updatedAtMs = m["updated_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+    )

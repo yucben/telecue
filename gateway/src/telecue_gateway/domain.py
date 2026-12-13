@@ -140,6 +140,7 @@ class KnowledgeNoteRequest(BaseModel):
 
 class KnowledgeNoteResponse(BaseModel):
     session_id: str
+    memory_id: str = ""
     title: str
     summary: str
     key_points: list[str] = Field(default_factory=list)
