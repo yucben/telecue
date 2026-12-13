@@ -3,21 +3,28 @@ package com.telecue.app
 import android.app.Application
 import android.content.Context
 import com.telecue.app.audio.AndroidAudioInterruptionObserver
+import com.telecue.app.audio.AndroidListeningServiceController
 import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.BuiltInMicAudioStreamSource
+import com.telecue.app.audio.RmsEnergySpeechDetector
+import com.telecue.app.audio.VadConfig
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
+import com.telecue.app.data.SecureTokenStore
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.domain.SessionStatus
 import com.telecue.app.network.OkHttpGatewayClient
+import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.SellerReviewRepository
 import com.telecue.app.session.SessionController
+import com.telecue.app.session.SessionRuntime
 import com.telecue.app.shadow.OwnerVoiceprintEnroller
 import com.telecue.app.shadow.ShadowModeCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
@@ -25,8 +32,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 enum class MicOwner {
     NONE,
@@ -53,7 +58,11 @@ data class EnrollmentUiState(
  */
 class TelecueAppContainer(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("telecue_config", Context.MODE_PRIVATE)
+    private val tokenStore = SecureTokenStore(prefs)
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val computeDispatcher = Dispatchers.Default.limitedParallelism(2)
 
     val database: TelecueDatabase = TelecueDatabase.build(appContext)
     val profileRepository: SellerProfileRepository = SellerProfileRepository(database.sellerProfileDao())
@@ -62,6 +71,19 @@ class TelecueAppContainer(private val appContext: Context) {
         utteranceDao = database.utteranceDao(),
         cueDao = database.cueDao(),
         profileRepository = profileRepository,
+        sessionDao = database.sessionDao(),
+    )
+    val dailyMemoryRepository: DailyMemoryRepository = DailyMemoryRepository(
+        sessionDao = database.sessionDao(),
+        utteranceDao = database.utteranceDao(),
+        cueDao = database.cueDao(),
+        shadowLogDao = database.shadowLogDao(),
+        sessionReviewDao = database.sessionReviewDao(),
+        reviewJobDao = database.reviewJobDao(),
+        commitmentLedgerDao = database.commitmentLedgerDao(),
+        memoryFactDao = database.memoryFactDao(),
+        dailyReviewDao = database.dailyReviewDao(),
+        database = database,
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
@@ -91,11 +113,29 @@ class TelecueAppContainer(private val appContext: Context) {
         utteranceDao = database.utteranceDao(),
         cueDao = database.cueDao(),
         sellerProfileRepository = profileRepository,
-        vadSegmenter = VadSegmenter(),
+        vadSegmenter = VadSegmenter(
+            detector = RmsEnergySpeechDetector(normalizationFloor = 500f),
+            config = VadConfig(speechThreshold = 0.30f),
+        ),
         cueArbiter = CueArbiter(),
+        computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },
         onSpeechSegmentCaptured = { _, segment -> shadowCoordinator.recordSpeechSegment(segment) },
-        onUtterancePersisted = { utterance -> shadowCoordinator.processUtteranceInShadow(utterance) },
+        onAudioGapReported = { fromSeq, toSeq -> shadowCoordinator.reconcileAudioGap(fromSeq, toSeq) },
+        onUtterancePersisted = { utterance ->
+            val outcome = shadowCoordinator.processUtteranceInShadow(utterance)
+            appScope.launch {
+                sessionController.handleShadowOutcome(outcome)
+            }
+        },
+    )
+
+    val sessionRuntime: SessionRuntime = SessionRuntime(
+        sessionController = sessionController,
+        serviceController = AndroidListeningServiceController(appContext),
+        runtimeScope = appScope,
+        stopEnrollmentLocked = { stopEnrollmentLocked() },
+        onBeforeCaptureStart = { refreshInterruptionObserverAfterPermissions() },
     )
 
     val interruptionObserver: AndroidAudioInterruptionObserver = AndroidAudioInterruptionObserver(
@@ -103,23 +143,13 @@ class TelecueAppContainer(private val appContext: Context) {
         ownAudioSessionIdProvider = { audioSource.activeAudioSessionId },
         onSignal = { signal ->
             appScope.launch {
-                micMutex.withLock {
-                    sessionController.onInterruptionSignal(signal)
-                    if (sessionController.uiState.value.session.status != SessionStatus.ACTIVE &&
-                        micOwner == MicOwner.SESSION
-                    ) {
-                        micOwner = MicOwner.NONE
-                    }
-                }
+                sessionRuntime.handleInterruptionSignal(signal)
             }
         },
     )
 
-    private val micMutex = Mutex()
-
-    @Volatile
-    var micOwner: MicOwner = MicOwner.NONE
-        private set
+    val micOwner: MicOwner
+        get() = sessionRuntime.micOwner
 
     private val enroller = OwnerVoiceprintEnroller()
     private var enrollmentJob: Job? = null
@@ -129,6 +159,8 @@ class TelecueAppContainer(private val appContext: Context) {
     init {
         interruptionObserver.start()
         appScope.launch {
+            sessionRuntime.recoverAfterProcessRestart()
+            dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(
@@ -145,40 +177,13 @@ class TelecueAppContainer(private val appContext: Context) {
         interruptionObserver.refreshTelephonyRegistration()
     }
 
-    suspend fun startExclusiveSession(): Boolean = micMutex.withLock {
-        stopEnrollmentLocked()
-        micOwner = MicOwner.SESSION
-        refreshInterruptionObserverAfterPermissions()
-        sessionController.startSession(appScope)
-        val startedActive = sessionController.uiState.value.session.status == SessionStatus.ACTIVE
-        if (!startedActive) {
-            micOwner = MicOwner.NONE
-        }
-        startedActive
-    }
+    suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()
 
-    suspend fun resumeExclusiveSession(): Boolean = micMutex.withLock {
-        // Stop & await enrollment cleanup BEFORE resuming a paused Session so recorders never overlap (P1-1).
-        stopEnrollmentLocked()
-        refreshInterruptionObserverAfterPermissions()
-        val resumed = sessionController.resumeManual(appScope)
-        micOwner = if (resumed) MicOwner.SESSION else MicOwner.NONE
-        resumed
-    }
+    suspend fun resumeExclusiveSession(): Boolean = sessionRuntime.resumeSession()
 
-    suspend fun pauseExclusiveSession() = micMutex.withLock {
-        sessionController.pauseManual()
-        if (micOwner == MicOwner.SESSION) {
-            micOwner = MicOwner.NONE
-        }
-    }
+    suspend fun pauseExclusiveSession() = sessionRuntime.pauseSession()
 
-    suspend fun endExclusiveSession() = micMutex.withLock {
-        sessionController.endSession()
-        if (micOwner == MicOwner.SESSION) {
-            micOwner = MicOwner.NONE
-        }
-    }
+    suspend fun endExclusiveSession() = sessionRuntime.endSession()
 
     fun updateEndpointConfig(wsUrl: String, httpUrl: String, authToken: String) {
         val cleanWs = wsUrl.trim().ifEmpty { "ws://127.0.0.1:8000" }
@@ -187,23 +192,23 @@ class TelecueAppContainer(private val appContext: Context) {
         prefs.edit()
             .putString(KEY_WS_URL, cleanWs)
             .putString(KEY_HTTP_URL, cleanHttp)
-            .putString(KEY_AUTH_TOKEN, cleanToken)
             .apply()
+        tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
     }
 
     fun startVoiceprintEnrollment() {
         appScope.launch {
-            micMutex.withLock {
-                if (enrollmentJob?.isActive == true) return@withLock
+            sessionRuntime.withMicLock {
+                if (enrollmentJob?.isActive == true) return@withMicLock
                 if (micOwner == MicOwner.SESSION || sessionController.uiState.value.session.status == SessionStatus.ACTIVE) {
                     _enrollmentState.value = _enrollmentState.value.copy(
                         enrolling = false,
                         statusMessage = "请先暂停或结束当前监听 Session，再录入声纹",
                     )
-                    return@withLock
+                    return@withMicLock
                 }
-                micOwner = MicOwner.ENROLLMENT
+                sessionRuntime.setMicOwnerInternal(MicOwner.ENROLLMENT)
                 enroller.reset()
                 _enrollmentState.value = EnrollmentUiState(
                     enrolling = true,
@@ -247,7 +252,7 @@ class TelecueAppContainer(private val appContext: Context) {
                         )
                     } finally {
                         if (micOwner == MicOwner.ENROLLMENT) {
-                            micOwner = MicOwner.NONE
+                            sessionRuntime.setMicOwnerInternal(MicOwner.NONE)
                         }
                     }
                 }
@@ -257,7 +262,7 @@ class TelecueAppContainer(private val appContext: Context) {
 
     fun cancelVoiceprintEnrollment() {
         appScope.launch {
-            micMutex.withLock {
+            sessionRuntime.withMicLock {
                 stopEnrollmentLocked()
             }
         }
@@ -271,7 +276,7 @@ class TelecueAppContainer(private val appContext: Context) {
         }
         if (micOwner == MicOwner.ENROLLMENT) {
             audioSource.stop()
-            micOwner = MicOwner.NONE
+            sessionRuntime.setMicOwnerInternal(MicOwner.NONE)
         }
         enroller.reset()
         if (_enrollmentState.value.enrolling) {
@@ -286,7 +291,7 @@ class TelecueAppContainer(private val appContext: Context) {
     private fun loadEndpointConfig(): GatewayEndpointConfig {
         val ws = prefs.getString(KEY_WS_URL, "ws://127.0.0.1:8000") ?: "ws://127.0.0.1:8000"
         val http = prefs.getString(KEY_HTTP_URL, deriveHttpUrl(ws)) ?: deriveHttpUrl(ws)
-        val token = prefs.getString(KEY_AUTH_TOKEN, "") ?: ""
+        val token = tokenStore.loadToken()
         return GatewayEndpointConfig(ws, http, token)
     }
 

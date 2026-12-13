@@ -16,14 +16,28 @@ LatencyStageName = Literal[
 ]
 
 
+CommercialFactKind = Literal["pricing", "delivery", "capability", "sla"]
+
+
+class CommercialFact(BaseModel):
+    fact_id: str
+    kind: CommercialFactKind = "capability"
+    approved_value: str
+    conditions: str = ""
+    valid_until_ms: int | None = None
+    approved: bool = True
+
+
 class SellerProfile(BaseModel):
     owner_name: str = "Owner"
     product_summary: str = ""
+    profile_revision: int = Field(default=1, ge=1)
     capabilities: list[str] = Field(default_factory=list)
     pricing_boundaries: list[str] = Field(default_factory=list)
     delivery_boundaries: list[str] = Field(default_factory=list)
     known_topics: list[str] = Field(default_factory=list)
     blind_spots: list[str] = Field(default_factory=list)
+    commercial_facts: list[CommercialFact] = Field(default_factory=list)
 
 
 class Utterance(BaseModel):
@@ -34,6 +48,8 @@ class Utterance(BaseModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     is_final: bool = True
+    revision: int = Field(default=1, ge=1)
+    stability: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class CueEnvelope(BaseModel):
@@ -47,6 +63,8 @@ class CueEnvelope(BaseModel):
     expires_at_ms: int = Field(ge=0)
     lines: list[str] = Field(min_length=1, max_length=2)
     source: CueSource = "manual"
+    profile_revision: int = Field(default=1, ge=1)
+    policy_downgraded: bool = False
 
 
 class LatencyTelemetry(BaseModel):
@@ -65,3 +83,44 @@ class CueGenerationRequest(BaseModel):
     seller_profile: SellerProfile = Field(default_factory=SellerProfile)
     context_version: int = Field(ge=0)
     manual_trigger: bool = True
+    cue_source: CueSource | None = None
+    verified_evidence: list[dict[str, str]] = Field(default_factory=list)
+
+    def resolved_source(self) -> CueSource:
+        if self.cue_source is not None:
+            return self.cue_source
+        return "manual" if self.manual_trigger else "auto_shadow"
+
+
+class DeepAssistRequest(BaseModel):
+    session_id: str = ""
+    recent_utterances: list[Utterance] = Field(default_factory=list)
+    seller_profile: SellerProfile = Field(default_factory=SellerProfile)
+    current_cue_lines: list[str] = Field(default_factory=list)
+    focus_question: str = ""
+
+
+class DeepAssistResponse(BaseModel):
+    session_id: str
+    headline: str
+    concept_breakdown: str
+    key_points: list[str] = Field(default_factory=list)
+    suggested_reply: str = ""
+    channel: str = "slow"
+
+
+class KnowledgeNoteRequest(BaseModel):
+    session_id: str = ""
+    recent_utterances: list[Utterance] = Field(default_factory=list)
+    seller_profile: SellerProfile = Field(default_factory=SellerProfile)
+    user_hint: str = ""
+
+
+class KnowledgeNoteResponse(BaseModel):
+    session_id: str
+    title: str
+    summary: str
+    key_points: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    source_excerpt: str = ""
+    channel: str = "slow"

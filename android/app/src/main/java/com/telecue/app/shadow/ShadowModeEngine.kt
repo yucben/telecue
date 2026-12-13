@@ -7,9 +7,19 @@ import com.telecue.app.data.db.ShadowLogEntity
 import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.SellerProfile
+import com.telecue.app.domain.SpeakerDecision
+import com.telecue.app.domain.SpeakerObservation
 import com.telecue.app.domain.SpeakerRole
+import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
+
+data class ShadowProcessingOutcome(
+    val utteranceId: String,
+    val observation: SpeakerObservation,
+    val decision: SpeakerDecision,
+    val gate: ShadowGateDecision,
+)
 
 data class ShadowGateDecision(
     val wouldTrigger: Boolean,
@@ -62,30 +72,67 @@ class ShadowModeCoordinator(
     private val voiceprintConfig: VoiceprintConfig = VoiceprintConfig(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val segmentsLock = Any()
     private val recentSegments = ArrayDeque<SpeechSegment>()
 
     fun resetForNewSession() {
-        recentSegments.clear()
-    }
-
-    fun recordSpeechSegment(segment: SpeechSegment) {
-        recentSegments.addLast(segment)
-        while (recentSegments.size > 40) {
-            recentSegments.removeFirst()
+        synchronized(segmentsLock) {
+            recentSegments.clear()
         }
     }
 
-    suspend fun processUtteranceInShadow(utterance: UtteranceEntity) {
+    fun recordSpeechSegment(segment: SpeechSegment) {
+        synchronized(segmentsLock) {
+            // Retain up to 200 incremental chunks (~12-20s of active speech) for live attribution (P0-11/P1-06).
+            recentSegments.addLast(segment)
+            while (recentSegments.size > 200) {
+                recentSegments.removeFirst()
+            }
+        }
+    }
+
+    /**
+     * Reconciles Gateway-reported dropped audio sequences (P1-06): removes dropped chunks and
+     * shifts subsequent streamStartMs..streamEndMs offsets back so speaker alignment stays locked
+     * to the actual ASR-received audio timeline.
+     */
+    fun reconcileAudioGap(fromSeq: Long, toSeq: Long) {
+        if (fromSeq <= 0L || toSeq < fromSeq) return
+        synchronized(segmentsLock) {
+            if (recentSegments.isEmpty()) return
+            var removedDurationMs = 0L
+            val rebuilt = ArrayDeque<SpeechSegment>(recentSegments.size)
+            for (seg in recentSegments) {
+                if (seg.audioSeq in fromSeq..toSeq) {
+                    removedDurationMs += (seg.streamEndMs - seg.streamStartMs).coerceAtLeast(0L)
+                } else if (removedDurationMs > 0L && seg.audioSeq > toSeq) {
+                    rebuilt.addLast(
+                        seg.copy(
+                            streamStartMs = (seg.streamStartMs - removedDurationMs).coerceAtLeast(0L),
+                            streamEndMs = (seg.streamEndMs - removedDurationMs).coerceAtLeast(0L),
+                        ),
+                    )
+                } else {
+                    rebuilt.addLast(seg)
+                }
+            }
+            recentSegments.clear()
+            recentSegments.addAll(rebuilt)
+        }
+    }
+
+    suspend fun processUtteranceInShadow(utterance: UtteranceEntity): ShadowProcessingOutcome {
         val nowMs = clockMs()
         val profile = sellerProfileRepository.loadOrDefault()
         val enrolled = sellerProfileRepository.loadVoiceprintEmbedding()
 
-        // Align stream-relative ASR offsets against transmitted VAD stream offsets (P1-11).
-        val aligned = findBestOverlappingSegment(utterance.startMs, utterance.endMs)
+        // U5: Slice exact Utterance PCM range across overlapping transmitted VAD segments
+        // so multi-speaker VAD spans do not contaminate a single utterance's acoustic embedding.
+        val exactPcm = extractExactUtterancePcm(utterance.startMs, utterance.endMs)
         val durationMs = max(0L, utterance.endMs - utterance.startMs)
-        val match = if (aligned != null) {
+        val match = if (exactPcm != null && exactPcm.isNotEmpty()) {
             OnDeviceVoiceprintExtractor.classify(
-                pcm16 = aligned.pcm16,
+                pcm16 = exactPcm,
                 durationMs = durationMs,
                 enrolledEmbedding = enrolled,
                 config = voiceprintConfig,
@@ -98,10 +145,24 @@ class ShadowModeCoordinator(
             )
         }
 
+        val observation = SpeakerObservation(
+            utteranceId = utterance.utteranceId,
+            predictedRole = match.role,
+            similarity = match.confidence,
+            voicedDurationMs = durationMs,
+            reason = match.reason,
+        )
+        val decision = SpeakerDecision(
+            utteranceId = utterance.utteranceId,
+            effectiveRole = match.role,
+            decisionSource = if (match.role == SpeakerRole.UNCERTAIN) "guarded_uncertain" else "acoustic_auto",
+            confirmedByOwner = false,
+        )
+
         utteranceDao.updateAttribution(
             utteranceId = utterance.utteranceId,
-            speakerRole = match.role.name,
-            confidence = match.confidence,
+            speakerRole = decision.effectiveRole.name,
+            confidence = observation.similarity,
         )
         shadowLogDao.insert(
             ShadowLogEntity(
@@ -110,9 +171,9 @@ class ShadowModeCoordinator(
                 kind = "VOICEPRINT",
                 wouldTrigger = false,
                 topicKey = "",
-                predictedSpeaker = match.role.name,
-                confidence = match.confidence,
-                reason = match.reason,
+                predictedSpeaker = observation.predictedRole.name,
+                confidence = observation.similarity,
+                reason = observation.reason,
                 createdAtMs = nowMs,
             ),
         )
@@ -125,18 +186,57 @@ class ShadowModeCoordinator(
                 kind = "AUTO_GATE",
                 wouldTrigger = gate.wouldTrigger,
                 topicKey = gate.topicKey,
-                predictedSpeaker = match.role.name,
-                confidence = match.confidence,
+                predictedSpeaker = observation.predictedRole.name,
+                confidence = observation.similarity,
                 reason = gate.reason,
                 createdAtMs = nowMs,
             ),
         )
+        return ShadowProcessingOutcome(
+            utteranceId = utterance.utteranceId,
+            observation = observation,
+            decision = decision,
+            gate = gate,
+        )
     }
 
-    private fun findBestOverlappingSegment(asrStartMs: Long, asrEndMs: Long): SpeechSegment? {
+    internal fun extractExactUtterancePcm(asrStartMs: Long, asrEndMs: Long): ByteArray? {
+        if (asrEndMs <= asrStartMs) return null
+        val snapshot = synchronized(segmentsLock) { recentSegments.toList() }
+        if (snapshot.isEmpty()) return null
+        val stitched = ByteArrayOutputStream()
+        for (seg in snapshot) {
+            val useStream = seg.streamEndMs > seg.streamStartMs &&
+                min(seg.streamEndMs, asrEndMs) > max(seg.streamStartMs, asrStartMs)
+            val segStart = if (useStream) seg.streamStartMs else seg.startMs
+            val segEnd = if (useStream) seg.streamEndMs else seg.endMs
+            val overlapStart = max(segStart, asrStartMs)
+            val overlapEnd = min(segEnd, asrEndMs)
+            if (overlapEnd <= overlapStart) continue
+
+            val bytesPerMs = maxOf((seg.sampleRateHz * 2L) / 1000L, 1L)
+            val startByte = (((overlapStart - segStart) * bytesPerMs).toInt() and 0x7FFFFFFE)
+                .coerceIn(0, seg.pcm16.size)
+            val endByte = (((overlapEnd - segStart) * bytesPerMs).toInt() and 0x7FFFFFFE)
+                .coerceIn(startByte, seg.pcm16.size)
+            if (endByte > startByte) {
+                stitched.write(seg.pcm16, startByte, endByte - startByte)
+            }
+        }
+        if (stitched.size() > 0) {
+            return stitched.toByteArray()
+        }
+        return findBestOverlappingSegment(snapshot, asrStartMs, asrEndMs)?.pcm16
+    }
+
+    private fun findBestOverlappingSegment(
+        snapshot: List<SpeechSegment>,
+        asrStartMs: Long,
+        asrEndMs: Long,
+    ): SpeechSegment? {
         var best: SpeechSegment? = null
         var bestOverlap = 0L
-        for (seg in recentSegments) {
+        for (seg in snapshot) {
             // Prefer stream-relative overlap (compatible with DashScope & Mock ASR begin_time/end_time).
             val streamOverlap = min(seg.streamEndMs, asrEndMs) - max(seg.streamStartMs, asrStartMs)
             val wallOverlap = min(seg.endMs, asrEndMs) - max(seg.startMs, asrStartMs)

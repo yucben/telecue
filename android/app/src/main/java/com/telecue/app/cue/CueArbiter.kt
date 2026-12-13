@@ -16,6 +16,7 @@ data class LiveCue(
     val line1: String,
     val line2: String = "",
     val source: CueSource = CueSource.MANUAL,
+    val profileRevision: Int = 1,
     val bookmarked: Boolean = false,
     val feedback: CueFeedback = CueFeedback.NONE,
     val renderedAtMs: Long = 0L,

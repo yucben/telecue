@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import uuid
+import wave
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import websockets
 
-from telecue_gateway.config import validate_fast_channel_endpoint
+from telecue_gateway.config import should_trust_env_proxy, validate_fast_channel_endpoint
 from telecue_gateway.domain import CueCategory, CueGenerationRequest
 from telecue_gateway.ports import AsrEvent, AsrStream, LlmCueChunk
 from telecue_gateway.prompts import build_fast_cue_messages
@@ -164,7 +166,7 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
 
 
 class OpenAICompatibleLlmProvider:
-    """Thin OpenAI-compatible non-reasoning LLM adapter with true SSE token streaming."""
+    """Thin OpenAI-compatible non-reasoning LLM adapter with pooled HTTP client & SSE streaming."""
 
     def __init__(
         self,
@@ -173,6 +175,7 @@ class OpenAICompatibleLlmProvider:
         model: str,
         timeout_sec: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        http_client: httpx.AsyncClient | None = None,
         enforce_fast_channel_boundary: bool = True,
         is_tunneled: bool = False,
     ) -> None:
@@ -184,6 +187,25 @@ class OpenAICompatibleLlmProvider:
         self._model = model
         self._timeout_sec = timeout_sec
         self._transport = transport
+        self._external_client = http_client
+        self._pooled_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._pooled_client is None or self._pooled_client.is_closed:
+            self._pooled_client = httpx.AsyncClient(
+                timeout=self._timeout_sec,
+                transport=self._transport,
+                trust_env=should_trust_env_proxy(self._base_url),
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            )
+        return self._pooled_client
+
+    async def aclose(self) -> None:
+        if self._pooled_client is not None and not self._pooled_client.is_closed:
+            await self._pooled_client.aclose()
+        self._pooled_client = None
 
     async def stream_merged_gate_and_cue(
         self, request: CueGenerationRequest
@@ -206,46 +228,43 @@ class OpenAICompatibleLlmProvider:
 
         collected: list[str] = []
         emitted_display_chars = 0
-        async with httpx.AsyncClient(
-            timeout=self._timeout_sec,
-            transport=self._transport,
-        ) as client:
-            try:
-                async with client.stream(
-                    "POST",
-                    f"{self._base_url}/chat/completions",
-                    headers=headers,
-                    json=body,
-                ) as response:
-                    if response.status_code >= 400:
-                        raise ProviderRequestError(
-                            f"LLM endpoint returned HTTP {response.status_code}"
-                        )
-                    async for line in response.aiter_lines():
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            event = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = event.get("choices") or []
-                        if not choices:
-                            continue
-                        delta_obj = choices[0].get("delta") or {}
-                        token = delta_obj.get("content")
-                        if isinstance(token, str) and token:
-                            collected.append(token)
-                            # Extract only human-readable cue text inside `"lines":[...]` — never stream raw JSON syntax.
-                            display_so_far = extract_partial_cue_lines("".join(collected))
-                            if len(display_so_far) > emitted_display_chars:
-                                new_text = display_so_far[emitted_display_chars:]
-                                emitted_display_chars = len(display_so_far)
-                                yield LlmCueChunk(delta=new_text, done=False)
-            except httpx.HTTPError as exc:
-                raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
+        client = self._get_client()
+        try:
+            async with client.stream(
+                "POST",
+                f"{self._base_url}/chat/completions",
+                headers=headers,
+                json=body,
+            ) as response:
+                if response.status_code >= 400:
+                    raise ProviderRequestError(
+                        f"LLM endpoint returned HTTP {response.status_code}"
+                    )
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    delta_obj = choices[0].get("delta") or {}
+                    token = delta_obj.get("content")
+                    if isinstance(token, str) and token:
+                        collected.append(token)
+                        # Extract only human-readable cue text inside `"lines":[...]` — never stream raw JSON syntax.
+                        display_so_far = extract_partial_cue_lines("".join(collected))
+                        if len(display_so_far) > emitted_display_chars:
+                            new_text = display_so_far[emitted_display_chars:]
+                            emitted_display_chars = len(display_so_far)
+                            yield LlmCueChunk(delta=new_text, done=False)
+        except httpx.HTTPError as exc:
+            raise ProviderRequestError(f"LLM transport failure: {type(exc).__name__}") from exc
 
         yield parse_merged_cue_json("".join(collected))
 
@@ -267,21 +286,18 @@ class OpenAICompatibleLlmProvider:
             "max_tokens": max_tokens,
             "stream": False,
         }
-        async with httpx.AsyncClient(
-            timeout=self._timeout_sec,
-            transport=self._transport,
-        ) as client:
-            try:
-                resp = await client.post(
-                    f"{self._base_url}/chat/completions",
-                    headers=headers,
-                    json=body,
-                )
-                if resp.status_code >= 400:
-                    raise ProviderRequestError(f"LLM endpoint returned HTTP {resp.status_code}")
-                data = resp.json()
-            except (httpx.HTTPError, ValueError) as exc:
-                raise ProviderRequestError(f"LLM completion failure: {type(exc).__name__}") from exc
+        client = self._get_client()
+        try:
+            resp = await client.post(
+                f"{self._base_url}/chat/completions",
+                headers=headers,
+                json=body,
+            )
+            if resp.status_code >= 400:
+                raise ProviderRequestError(f"LLM endpoint returned HTTP {resp.status_code}")
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ProviderRequestError(f"LLM completion failure: {type(exc).__name__}") from exc
 
         choices = data.get("choices") or []
         if not choices:
@@ -317,6 +333,8 @@ class DashScopeParaformerAsrStream:
         self._ws: Any = None
         self._task_started = False
         self._seq = 0
+        self._active_utt_id: str | None = None
+        self._active_revision = 0
 
     async def connect(self) -> None:
         if not self._api_key:
@@ -410,13 +428,25 @@ class DashScopeParaformerAsrStream:
             text = str(sentence.get("text") or "").strip()
             if not text:
                 continue
-            self._seq += 1
+            is_final = bool(sentence.get("sentence_end", False))
+            if self._active_utt_id is None:
+                self._seq += 1
+                self._active_utt_id = f"utt_{self._session_id}_{self._stream_id}_{self._seq}"
+                self._active_revision = 0
+            self._active_revision += 1
+            utt_id = self._active_utt_id
+            rev = self._active_revision
+            if is_final:
+                self._active_utt_id = None
+                self._active_revision = 0
             yield AsrEvent(
-                utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
+                utterance_id=utt_id,
                 text=text,
-                is_final=bool(sentence.get("sentence_end", False)),
+                is_final=is_final,
                 start_ms=int(sentence.get("begin_time") or 0),
                 end_ms=int(sentence.get("end_time") or 0),
+                revision=rev,
+                stability=1.0 if is_final else 0.75,
             )
         if not saw_task_finished:
             raise ProviderRequestError("DashScope ASR closed without task-finished acknowledgment")
@@ -447,6 +477,380 @@ class DashScopeParaformerAsrProvider:
             ws_factory=self._ws_factory,
         )
         await stream.connect()
+        return stream
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate_hz: int = 16000) -> bytes:
+    """Wrap raw 16-bit little-endian mono PCM in a standard WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate_hz)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def normalize_transcriptions_url(base_or_endpoint: str) -> str:
+    url = base_or_endpoint.strip().rstrip("/")
+    if not url:
+        raise ProviderConfigError("TELECUE_ASR_HTTP_URL is required for openai_transcriptions ASR")
+    if not url.startswith(("http://", "https://")):
+        raise ProviderConfigError("TELECUE_ASR_HTTP_URL must start with http:// or https://")
+    if url.endswith("/audio/transcriptions"):
+        return url
+    return f"{url}/audio/transcriptions"
+
+
+def _pcm16_rms(pcm: bytes) -> float:
+    """Compute RMS amplitude of 16-bit little-endian mono PCM bytes."""
+    sample_count = len(pcm) // 2
+    if sample_count <= 0:
+        return 0.0
+    total = 0.0
+    for idx in range(0, sample_count * 2, 2):
+        sample = int.from_bytes(pcm[idx : idx + 2], byteorder="little", signed=True)
+        total += sample * sample
+    return (total / sample_count) ** 0.5
+
+
+def _find_smart_split_offset(
+    pcm: bytes,
+    min_bytes: int,
+    max_bytes: int,
+    bytes_per_ms: float,
+    pause_rms_threshold: float = 350.0,
+) -> int | None:
+    """Find a low-energy pause split point between min_bytes and max_bytes to avoid chopping words."""
+    buf_len = len(pcm)
+    if buf_len < min_bytes:
+        return None
+    window = max(int(bytes_per_ms * 100), 2) & ~1
+    step = max(int(bytes_per_ms * 50), 2) & ~1
+    # Check if the boundary right at min_bytes is already quiet (preserves exact fixed splits for silence/tests).
+    edge_start = max(0, (min_bytes - window) & ~1)
+    if _pcm16_rms(pcm[edge_start:min_bytes]) <= pause_rms_threshold:
+        return min_bytes & ~1
+
+    # Scan forward from min_bytes up to min(buf_len, max_bytes) for a natural speech pause.
+    limit = min(buf_len, max_bytes) & ~1
+    best_offset = limit
+    best_rms = float("inf")
+    pos = max(min_bytes, window) & ~1
+    while pos <= limit:
+        win_rms = _pcm16_rms(pcm[pos - window : pos])
+        if win_rms <= pause_rms_threshold:
+            return pos
+        if win_rms < best_rms:
+            best_rms = win_rms
+            best_offset = pos
+        pos += step
+
+    # Only force-split at the quietest valley once max_bytes is reached.
+    if buf_len >= max_bytes:
+        return max(min_bytes & ~1, best_offset & ~1)
+    return None
+
+
+class OpenAITranscriptionsAsrStream:
+    """Chunked HTTP ASR stream backed by OpenAI-compatible POST /v1/audio/transcriptions."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        api_key: str,
+        model: str,
+        session_id: str,
+        sample_rate_hz: int = 16000,
+        chunk_ms: int = 2000,
+        idle_flush_ms: int = 650,
+        language: str = "zh",
+        timeout_sec: float = 12.0,
+        http_client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._endpoint_url = normalize_transcriptions_url(endpoint_url)
+        self._api_key = api_key.strip()
+        self._model = model.strip() or "whisper-1"
+        self._session_id = session_id
+        self._sample_rate_hz = sample_rate_hz
+        self._bytes_per_ms = (sample_rate_hz * 2) / 1000.0
+        self._chunk_bytes = max(int(self._bytes_per_ms * 400), int(self._bytes_per_ms * chunk_ms))
+        self._max_chunk_bytes = max(self._chunk_bytes * 2, self._chunk_bytes + int(self._bytes_per_ms * 500))
+        self._idle_flush_sec = max(0.0, idle_flush_ms / 1000.0)
+        self._min_idle_flush_bytes = max(int(self._bytes_per_ms * 250), 2)
+        self._language = language.strip()
+        self._last_transcript_tail = ""
+        self._timeout_sec = timeout_sec
+        self._external_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
+        self._transport = transport
+        self._stream_id = uuid.uuid4().hex[:8]
+        self._seq = 0
+        self._total_bytes = 0
+        self._buffer = bytearray()
+        self._buffer_start_ms = 0
+        self._buffer_max_seq = 0
+        self._chunk_queue: asyncio.Queue[tuple[bytes, int, int, int] | None] = asyncio.Queue(maxsize=16)
+        self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
+        self._worker_task: asyncio.Task[None] | None = None
+        self._idle_flush_task: asyncio.Task[None] | None = None
+        self._worker_failed = False
+        self._closed = False
+
+    @property
+    def uses_deferred_ack(self) -> bool:
+        return True
+
+    async def start(self) -> None:
+        if not self._api_key:
+            raise ProviderConfigError("TELECUE_ASR_API_KEY is required for openai_transcriptions ASR")
+        if self._external_client is None:
+            self._owned_client = httpx.AsyncClient(
+                timeout=self._timeout_sec,
+                transport=self._transport,
+                trust_env=should_trust_env_proxy(self._endpoint_url),
+            )
+        self._worker_task = asyncio.create_task(self._worker_loop())
+
+    def _client(self) -> httpx.AsyncClient:
+        client = self._external_client or self._owned_client
+        if client is None:
+            raise ProviderRequestError("HTTP ASR client is not initialized")
+        return client
+
+    async def _worker_loop(self) -> None:
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        try:
+            while True:
+                item = await self._chunk_queue.get()
+                if item is None:
+                    break
+                pcm_chunk, start_ms, end_ms, ack_seq = item
+                wav_bytes = pcm16_to_wav_bytes(pcm_chunk, sample_rate_hz=self._sample_rate_hz)
+                data: dict[str, str] = {"model": self._model}
+                if self._language:
+                    data["language"] = self._language
+                if self._last_transcript_tail:
+                    data["prompt"] = self._last_transcript_tail[-80:]
+                try:
+                    resp = await self._client().post(
+                        self._endpoint_url,
+                        headers=headers,
+                        data=data,
+                        files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+                    )
+                except httpx.HTTPError as exc:
+                    self._worker_failed = True
+                    await self._event_queue.put(
+                        ProviderRequestError(f"HTTP ASR transport failure: {type(exc).__name__}")
+                    )
+                    return
+                if resp.status_code >= 400:
+                    self._worker_failed = True
+                    await self._event_queue.put(
+                        ProviderRequestError(f"HTTP ASR endpoint returned HTTP {resp.status_code}")
+                    )
+                    return
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    self._worker_failed = True
+                    await self._event_queue.put(
+                        ProviderRequestError("HTTP ASR endpoint returned invalid JSON")
+                    )
+                    return
+                # Strictly validate OpenAI transcription schema before acknowledging audio (P0-06).
+                if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+                    self._worker_failed = True
+                    await self._event_queue.put(
+                        ProviderRequestError("HTTP ASR response missing required string 'text' field")
+                    )
+                    return
+                text = payload["text"].strip()
+                if not text:
+                    # Valid empty silence response: emit ACK-only marker so gateway ACKs in event order.
+                    if ack_seq > 0:
+                        await self._event_queue.put(
+                            AsrEvent(
+                                utterance_id="",
+                                text="",
+                                is_final=False,
+                                start_ms=start_ms,
+                                end_ms=end_ms,
+                                ack_seq=ack_seq,
+                            )
+                        )
+                    continue
+                self._seq += 1
+                self._last_transcript_tail = (self._last_transcript_tail + text)[-120:]
+                await self._event_queue.put(
+                    AsrEvent(
+                        utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
+                        text=text,
+                        is_final=True,
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        ack_seq=ack_seq,
+                    )
+                )
+            await self._event_queue.put(None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._worker_failed = True
+            await self._event_queue.put(ProviderRequestError(f"HTTP ASR worker failed: {type(exc).__name__}"))
+
+    async def _enqueue_chunk_safe(self, item: tuple[bytes, int, int, int] | None) -> None:
+        """Enqueue without deadlocking if the worker task has already terminated (P0-09)."""
+        while True:
+            if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
+                if item is None:
+                    return
+                raise ProviderRequestError("HTTP ASR worker terminated before accepting chunk")
+            try:
+                self._chunk_queue.put_nowait(item)
+                return
+            except asyncio.QueueFull:
+                await asyncio.sleep(0.01)
+
+    def _cancel_idle_flush_timer(self) -> None:
+        task = self._idle_flush_task
+        self._idle_flush_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_idle_flush_timer(self) -> None:
+        self._cancel_idle_flush_timer()
+        if self._closed or self._idle_flush_sec <= 0.0 or len(self._buffer) < self._min_idle_flush_bytes:
+            return
+        self._idle_flush_task = asyncio.create_task(self._idle_flush_after_delay())
+
+    async def _idle_flush_after_delay(self) -> None:
+        try:
+            await asyncio.sleep(self._idle_flush_sec)
+            if self._closed or self._worker_failed or len(self._buffer) < self._min_idle_flush_bytes:
+                return
+            chunk = bytes(self._buffer)
+            self._buffer.clear()
+            start_ms = self._buffer_start_ms
+            end_ms = max(start_ms, int(self._total_bytes / self._bytes_per_ms))
+            self._buffer_start_ms = end_ms
+            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, self._buffer_max_seq))
+        except asyncio.CancelledError:
+            return
+        except ProviderRequestError:
+            return
+
+    async def send_audio(self, pcm_bytes: bytes, *, audio_seq: int = 0) -> None:
+        if self._closed or not pcm_bytes:
+            return
+        if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
+            raise ProviderRequestError("HTTP ASR worker already failed")
+        self._cancel_idle_flush_timer()
+        if not self._buffer:
+            self._buffer_start_ms = int(self._total_bytes / self._bytes_per_ms)
+        self._buffer.extend(pcm_bytes)
+        self._total_bytes += len(pcm_bytes)
+        if audio_seq > self._buffer_max_seq:
+            self._buffer_max_seq = audio_seq
+        while len(self._buffer) >= self._chunk_bytes:
+            split_at = _find_smart_split_offset(
+                self._buffer,
+                min_bytes=self._chunk_bytes,
+                max_bytes=self._max_chunk_bytes,
+                bytes_per_ms=self._bytes_per_ms,
+            )
+            if split_at is None or split_at <= 0:
+                break
+            chunk = bytes(self._buffer[:split_at])
+            del self._buffer[:split_at]
+            chunk_dur_ms = int(len(chunk) / self._bytes_per_ms)
+            start_ms = self._buffer_start_ms
+            end_ms = start_ms + chunk_dur_ms
+            self._buffer_start_ms = end_ms
+            # Only attribute the highest sequence to the chunk that finishes draining the buffer.
+            seq_for_chunk = self._buffer_max_seq if len(self._buffer) == 0 else max(0, self._buffer_max_seq - 1)
+            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, seq_for_chunk))
+        if len(self._buffer) >= self._min_idle_flush_bytes:
+            self._schedule_idle_flush_timer()
+
+    async def finish(self) -> None:
+        if self._closed:
+            return
+        self._cancel_idle_flush_timer()
+        # Never silently discard short trailing audio (P0-06): transcribe any non-empty tail.
+        if len(self._buffer) > 0:
+            chunk = bytes(self._buffer)
+            self._buffer.clear()
+            end_ms = int(self._total_bytes / self._bytes_per_ms)
+            await self._enqueue_chunk_safe(
+                (chunk, self._buffer_start_ms, max(self._buffer_start_ms, end_ms), self._buffer_max_seq)
+            )
+        await self._enqueue_chunk_safe(None)
+
+    async def events(self) -> AsyncIterator[AsrEvent]:
+        while True:
+            item = await self._event_queue.get()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    async def close(self) -> None:
+        self._closed = True
+        self._cancel_idle_flush_timer()
+        if self._worker_task and not self._worker_task.done():
+            self._worker_task.cancel()
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
+        self._worker_task = None
+        if self._owned_client is not None:
+            await self._owned_client.aclose()
+            self._owned_client = None
+        await self._event_queue.put(None)
+
+
+class OpenAITranscriptionsAsrProvider:
+    def __init__(
+        self,
+        http_url: str,
+        api_key: str,
+        model: str,
+        chunk_ms: int = 2000,
+        idle_flush_ms: int = 650,
+        language: str = "zh",
+        http_client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._endpoint_url = normalize_transcriptions_url(http_url)
+        self._api_key = api_key.strip()
+        self._model = model
+        self._chunk_ms = chunk_ms
+        self._idle_flush_ms = idle_flush_ms
+        self._language = language
+        self._http_client = http_client
+        self._transport = transport
+
+    async def open_stream(
+        self, session_id: str, sample_rate_hz: int = 16000
+    ) -> AsrStream:
+        stream = OpenAITranscriptionsAsrStream(
+            endpoint_url=self._endpoint_url,
+            api_key=self._api_key,
+            model=self._model,
+            session_id=session_id,
+            sample_rate_hz=sample_rate_hz,
+            chunk_ms=self._chunk_ms,
+            idle_flush_ms=self._idle_flush_ms,
+            language=self._language,
+            http_client=self._http_client,
+            transport=self._transport,
+        )
+        await stream.start()
         return stream
 
 

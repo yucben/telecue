@@ -15,6 +15,26 @@ enum class PauseReason {
     SYSTEM_INTERRUPTED,
 }
 
+enum class CapturePipelineState {
+    STOPPED,
+    STARTING,
+    CAPTURING,
+    SILENCED,
+}
+
+enum class TransportLinkState {
+    OFFLINE,
+    CONNECTING,
+    ASR_READY,
+    DEGRADED,
+}
+
+enum class PowerMode {
+    ACTIVE_SPEECH,
+    QUIET,
+    LONG_IDLE,
+}
+
 enum class SpeakerRole {
     OWNER,
     INTERLOCUTOR,
@@ -33,6 +53,35 @@ enum class CueSource {
     AUTO_LIVE,
 }
 
+enum class AutoGateMode {
+    SHADOW,
+    ASSISTED,
+    AUTO_LIVE,
+}
+
+data class SpeakerObservation(
+    val utteranceId: String,
+    val predictedRole: SpeakerRole,
+    val similarity: Float,
+    val voicedDurationMs: Long,
+    val modelVersion: String = "spectral-v1",
+    val reason: String,
+)
+
+data class SpeakerDecision(
+    val utteranceId: String,
+    val effectiveRole: SpeakerRole,
+    val decisionSource: String = "acoustic_auto",
+    val confirmedByOwner: Boolean = false,
+)
+
+data class AssistedSuggestion(
+    val utteranceId: String,
+    val topicKey: String,
+    val reason: String,
+    val detectedAtMs: Long,
+)
+
 enum class CueFeedback {
     NONE,
     UP,
@@ -45,15 +94,34 @@ enum class CommitmentStatus {
     REJECTED,
 }
 
+enum class CommitmentLifecycle {
+    OPEN,
+    DONE,
+    CANCELLED,
+    OVERDUE,
+}
+
+@Serializable
+data class CommercialFact(
+    val factId: String,
+    val kind: String = "capability",
+    val approvedValue: String,
+    val conditions: String = "",
+    val validUntilMs: Long? = null,
+    val approved: Boolean = true,
+)
+
 @Serializable
 data class SellerProfile(
     val ownerName: String = "Owner",
     val productSummary: String = "",
+    val profileRevision: Int = 1,
     val capabilities: List<String> = emptyList(),
     val pricingBoundaries: List<String> = emptyList(),
     val deliveryBoundaries: List<String> = emptyList(),
     val knownTopics: List<String> = emptyList(),
     val blindSpots: List<String> = emptyList(),
+    val commercialFacts: List<CommercialFact> = emptyList(),
 )
 
 @Serializable

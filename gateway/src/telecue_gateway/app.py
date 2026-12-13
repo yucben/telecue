@@ -5,21 +5,36 @@ import hmac
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from telecue_gateway.config import SlowChannelCircuitBreaker
+from telecue_gateway.deep_pipeline import (
+    AsyncDeepPipeline,
+    DeepReasoner,
+    EvidenceRetriever,
+    SearchTool,
+)
 from telecue_gateway.domain import (
     CueGenerationRequest,
+    DeepAssistRequest,
+    DeepAssistResponse,
+    KnowledgeNoteRequest,
+    KnowledgeNoteResponse,
     LatencyTelemetry,
     SellerProfile,
     Utterance,
 )
 from telecue_gateway.fast_cue import FastCueConfig, FastCueCoordinator
+from telecue_gateway.policy import validate_cue_commercial_safety
 from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
 from telecue_gateway.privacy import PrivacySafeLogger
+from telecue_gateway.prompts import build_deep_assist_messages, build_knowledge_note_messages
+from telecue_gateway.protocol import DecodedAudioFrame, parse_binary_audio_frame
 from telecue_gateway.review import (
     MarkdownExportRequest,
     SellerReviewRequest,
@@ -47,6 +62,24 @@ def _extract_bearer(authorization: str | None) -> str | None:
     return None
 
 
+def _parse_bounded_int(value: Any, *, minimum: int = 0, maximum: int = 2_000_000_000) -> int:
+    """Strictly parse a bounded integer, rejecting bool, None, float/inf/nan, and overflow (P1-10)."""
+    if isinstance(value, bool) or value is None or isinstance(value, float):
+        raise ValueError("Expected finite bounded integer")
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or not (stripped.isdigit() or (stripped[0] == "-" and stripped[1:].isdigit())):
+            raise ValueError("Expected integer string")
+        parsed = int(stripped)
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        raise ValueError("Expected integer")
+    if parsed < minimum or parsed > maximum:
+        raise ValueError("Integer out of allowed bounds")
+    return parsed
+
+
 def create_app(
     asr_provider: StreamingAsrProvider,
     llm_provider: LlmProvider,
@@ -58,8 +91,23 @@ def create_app(
     slow_api_key: str = "",
     gateway_auth_token: str = "",
     logger: PrivacySafeLogger | None = None,
+    evidence_retriever: EvidenceRetriever | None = None,
+    search_tool: SearchTool | None = None,
+    deep_reasoner: DeepReasoner | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Telecue Gateway", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            aclose_fn = getattr(llm_provider, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+            slow_aclose = getattr(slow_summary_provider, "aclose", None)
+            if callable(slow_aclose):
+                await slow_aclose()
+
+    app = FastAPI(title="Telecue Gateway", version="0.2.0", lifespan=lifespan)
     safe_logger = logger or PrivacySafeLogger()
     cue_cfg = fast_cue_config or FastCueConfig()
     breaker = slow_circuit_breaker or SlowChannelCircuitBreaker()
@@ -101,6 +149,174 @@ def create_app(
         safe_logger.log("seller_review_exported", session_id=session_id)
         return {"session_id": session_id, "markdown": markdown}
 
+    async def _complete_structured_json(messages: list[dict[str, str]]) -> tuple[dict[str, Any] | None, str]:
+        raw_text: str | None = None
+        channel = "fallback"
+        if slow_summary_provider is not None and not breaker.is_open:
+            try:
+                raw_text = await asyncio.wait_for(
+                    slow_summary_provider.synthesize_review_json(messages),
+                    timeout=18.0,
+                )
+                breaker.record_success()
+                channel = "slow"
+            except Exception:
+                breaker.record_failure()
+                raw_text = None
+        if raw_text is None and hasattr(llm_provider, "complete_json"):
+            try:
+                raw_text = await asyncio.wait_for(
+                    llm_provider.complete_json(messages, max_tokens=700),  # type: ignore[attr-defined]
+                    timeout=10.0,
+                )
+                channel = "fast"
+            except Exception:
+                raw_text = None
+        if not raw_text:
+            return None, "fallback"
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+            cleaned = "\n".join(lines).strip()
+        try:
+            parsed = json.loads(cleaned)
+            return (parsed if isinstance(parsed, dict) else None), channel
+        except json.JSONDecodeError:
+            return None, "fallback"
+
+    @app.post("/api/v1/sessions/{session_id}/deep-assist", response_model=DeepAssistResponse)
+    async def deep_assist(
+        session_id: str,
+        payload: DeepAssistRequest,
+        authorization: str | None = Header(default=None),
+    ) -> DeepAssistResponse:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        utterances_text = "\n".join(
+            f"[{u.speaker}] {u.text.strip()}"
+            for u in payload.recent_utterances[-16:]
+            if u.text.strip()
+        )
+        if not utterances_text:
+            return DeepAssistResponse(
+                session_id=session_id,
+                headline="暂无足够的语音上下文",
+                concept_breakdown="请先让麦克风或耳机内录采集几句对话或播报内容，再点击深挖解答。",
+                key_points=[],
+                suggested_reply="",
+                channel="fallback",
+            )
+        messages = build_deep_assist_messages(
+            utterances_text=utterances_text,
+            profile=payload.seller_profile,
+            current_cue_lines=payload.current_cue_lines,
+            focus_question=payload.focus_question,
+        )
+        parsed, channel = await _complete_structured_json(messages)
+        if parsed is None:
+            excerpt = payload.recent_utterances[-1].text.strip()[:80]
+            return DeepAssistResponse(
+                session_id=session_id,
+                headline="深度通道暂不可用，已保留当前语境要点",
+                concept_breakdown=f"最近内容聚焦于：{excerpt}",
+                key_points=[
+                    "先直接复述你已确认的核心事实与背景判断",
+                    "涉及未确认的价格、折扣或交期，约定会后书面确认",
+                ],
+                suggested_reply="这块的核心逻辑我先同步结论，具体参数和排期我会后核对完发你。",
+                channel="fallback",
+            )
+        headline = str(parsed.get("headline") or "核心判断").strip()[:120]
+        breakdown = str(parsed.get("concept_breakdown") or "").strip()[:500]
+        raw_points = parsed.get("key_points")
+        key_points = (
+            [str(p).strip()[:160] for p in raw_points if str(p).strip()][:4]
+            if isinstance(raw_points, list)
+            else []
+        )
+        raw_reply = str(parsed.get("suggested_reply") or "").strip()[:240]
+        if raw_reply:
+            policy_res = validate_cue_commercial_safety(
+                [raw_reply],
+                profile=payload.seller_profile,
+                now_ms=int(time.time() * 1000),
+            )
+            safe_reply = " ".join(policy_res.safe_lines) if policy_res.downgraded else raw_reply
+        else:
+            safe_reply = ""
+        safe_logger.log("deep_assist_completed", session_id=session_id, channel=channel)
+        return DeepAssistResponse(
+            session_id=session_id,
+            headline=headline,
+            concept_breakdown=breakdown,
+            key_points=key_points,
+            suggested_reply=safe_reply,
+            channel=channel,
+        )
+
+    @app.post("/api/v1/sessions/{session_id}/knowledge-note", response_model=KnowledgeNoteResponse)
+    async def capture_knowledge_note(
+        session_id: str,
+        payload: KnowledgeNoteRequest,
+        authorization: str | None = Header(default=None),
+    ) -> KnowledgeNoteResponse:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        recent_texts = [u.text.strip() for u in payload.recent_utterances[-16:] if u.text.strip()]
+        utterances_text = "\n".join(recent_texts)
+        joined_excerpt = " ".join(recent_texts[-4:])[:140]
+        if not utterances_text:
+            return KnowledgeNoteResponse(
+                session_id=session_id,
+                title="空白摘录",
+                summary="当前还没有可记录的转写内容，请先收听几句话再点「记为知识」。",
+                key_points=[],
+                tags=["待补充"],
+                source_excerpt="",
+                channel="fallback",
+            )
+        messages = build_knowledge_note_messages(
+            utterances_text=utterances_text,
+            profile=payload.seller_profile,
+            user_hint=payload.user_hint,
+        )
+        parsed, channel = await _complete_structured_json(messages)
+        if parsed is None:
+            return KnowledgeNoteResponse(
+                session_id=session_id,
+                title=f"知识摘录：{joined_excerpt[:16]}",
+                summary=joined_excerpt,
+                key_points=recent_texts[-3:],
+                tags=["实时摘录"],
+                source_excerpt=joined_excerpt,
+                channel="fallback",
+            )
+        title = str(parsed.get("title") or f"知识摘录：{joined_excerpt[:16]}").strip()[:80]
+        summary = str(parsed.get("summary") or joined_excerpt).strip()[:300]
+        raw_points = parsed.get("key_points")
+        key_points = (
+            [str(p).strip()[:160] for p in raw_points if str(p).strip()][:5]
+            if isinstance(raw_points, list)
+            else []
+        )
+        raw_tags = parsed.get("tags")
+        tags = (
+            [str(t).strip()[:24] for t in raw_tags if str(t).strip()][:4]
+            if isinstance(raw_tags, list)
+            else ["知识卡片"]
+        )
+        source_excerpt = str(parsed.get("source_excerpt") or joined_excerpt).strip()[:180]
+        safe_logger.log("knowledge_note_captured", session_id=session_id, channel=channel)
+        return KnowledgeNoteResponse(
+            session_id=session_id,
+            title=title,
+            summary=summary,
+            key_points=key_points,
+            tags=tags,
+            source_excerpt=source_excerpt,
+            channel=channel,
+        )
+
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
         # Require Authorization Bearer header only (never query-string tokens that leak in access logs).
@@ -139,15 +355,47 @@ def create_app(
             logger=safe_logger,
             config=cue_cfg,
         )
+        deep_pipeline = AsyncDeepPipeline(
+            retriever=evidence_retriever,
+            search_tool=search_tool,
+            reasoner=deep_reasoner,
+            circuit_breaker=breaker,
+            logger=safe_logger,
+        )
         seller_profile = SellerProfile()
         recent_utterances: list[Utterance] = []
+        active_partial: Utterance | None = None
         first_unfinalized_audio_ts_ms: int | None = None
         pending_tasks: set[asyncio.Task[None]] = set()
         session_end_requested = False
+        handshake_completed = False
+        protocol_version = 1
+        stream_epoch = 0
+        last_forwarded_seq = 0
+        last_acked_seq = 0
+        audio_gap_count = 0
+        reported_gap_seqs: set[int] = set()
+        audio_write_queue: asyncio.Queue[DecodedAudioFrame | None] = asyncio.Queue(maxsize=32)
 
         safe_logger.log("ws_session_connected", session_id=session_id)
 
         asr_failed = False
+        failure_signalled = asyncio.Event()
+
+        async def emit_audio_ack(acked_seq: int) -> None:
+            nonlocal last_acked_seq
+            if protocol_version < 2 or acked_seq <= last_acked_seq or asr_failed:
+                return
+            last_acked_seq = acked_seq
+            await send_json(
+                {
+                    "type": "audio_ack",
+                    "stream_epoch": stream_epoch,
+                    "acked_seq": last_acked_seq,
+                }
+            )
+
+        uses_deferred_ack = bool(getattr(asr_stream, "uses_deferred_ack", False))
 
         async def fail_asr_session(event_name: str, error_code: str, message: str) -> None:
             nonlocal asr_failed
@@ -164,11 +412,98 @@ def create_app(
                 await websocket.close(code=1011, reason=event_name)
             except Exception:
                 pass
+            finally:
+                # Signal completion only AFTER error frame and 1011 close finish (P1-R2-02).
+                failure_signalled.set()
+
+        async def pump_audio_writes() -> None:
+            nonlocal last_forwarded_seq, audio_gap_count
+            try:
+                while True:
+                    frame = await audio_write_queue.get()
+                    if frame is None:
+                        break
+                    if frame.is_v2:
+                        # Enforce negotiated epoch & monotonic sequence integrity (P1-01).
+                        if frame.stream_epoch != stream_epoch:
+                            audio_gap_count += 1
+                            await send_json(
+                                {
+                                    "type": "audio_gap",
+                                    "stream_epoch": stream_epoch,
+                                    "from_seq": frame.audio_seq,
+                                    "to_seq": frame.audio_seq,
+                                    "reason": "epoch_mismatch",
+                                }
+                            )
+                            continue
+                        if frame.audio_seq <= last_forwarded_seq:
+                            if not uses_deferred_ack and last_acked_seq > 0:
+                                await send_json(
+                                    {
+                                        "type": "audio_ack",
+                                        "stream_epoch": stream_epoch,
+                                        "acked_seq": last_acked_seq,
+                                    }
+                                )
+                            continue
+                        if last_forwarded_seq > 0 and frame.audio_seq > last_forwarded_seq + 1:
+                            # Never double-count sequences already reported under gateway_backpressure (P1-05A).
+                            unreported = [
+                                s
+                                for s in range(last_forwarded_seq + 1, frame.audio_seq)
+                                if s not in reported_gap_seqs
+                            ]
+                            if unreported:
+                                reported_gap_seqs.update(unreported)
+                                audio_gap_count += len(unreported)
+                                await send_json(
+                                    {
+                                        "type": "audio_gap",
+                                        "stream_epoch": stream_epoch,
+                                        "from_seq": unreported[0],
+                                        "to_seq": unreported[-1],
+                                        "reason": "sequence_gap",
+                                    }
+                                )
+                        last_forwarded_seq = frame.audio_seq
+
+                    if frame.pcm_bytes:
+                        if uses_deferred_ack:
+                            await asr_stream.send_audio(frame.pcm_bytes, audio_seq=frame.audio_seq)  # type: ignore[call-arg]
+                        else:
+                            await asr_stream.send_audio(frame.pcm_bytes)
+                    if frame.is_v2 and not uses_deferred_ack:
+                        await emit_audio_ack(frame.audio_seq)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await fail_asr_session(
+                    "asr_send_failed",
+                    type(exc).__name__,
+                    "Failed to forward PCM frame to ASR",
+                )
+
+        async def enqueue_audio_or_sentinel(item: DecodedAudioFrame | None) -> bool:
+            """Wait for queue capacity without deadlocking if audio_writer_task exits (P0-08/P0-09)."""
+            while True:
+                if asr_failed or audio_writer_task.done():
+                    return False
+                try:
+                    audio_write_queue.put_nowait(item)
+                    return True
+                except asyncio.QueueFull:
+                    await asyncio.sleep(0.01)
 
         async def pump_asr() -> None:
-            nonlocal first_unfinalized_audio_ts_ms
+            nonlocal first_unfinalized_audio_ts_ms, active_partial
             try:
                 async for event in asr_stream.events():
+                    # ACK-only silence marker from deferred HTTP ASR (P0-06).
+                    if not event.utterance_id and not event.text:
+                        if event.ack_seq > 0:
+                            await emit_audio_ack(event.ack_seq)
+                        continue
                     now_ms = int(time.time() * 1000)
                     utt = Utterance(
                         utterance_id=event.utterance_id,
@@ -178,9 +513,21 @@ def create_app(
                         start_ms=event.start_ms,
                         end_ms=event.end_ms,
                         is_final=event.is_final,
+                        revision=event.revision,
+                        stability=event.stability,
                     )
                     if event.is_final:
-                        recent_utterances.append(utt)
+                        if active_partial is not None and active_partial.utterance_id == utt.utterance_id:
+                            active_partial = None
+                        # Deduplicate by utterance_id if final revision supersedes an earlier record.
+                        replaced = False
+                        for idx, existing in enumerate(recent_utterances):
+                            if existing.utterance_id == utt.utterance_id:
+                                recent_utterances[idx] = utt
+                                replaced = True
+                                break
+                        if not replaced:
+                            recent_utterances.append(utt)
                         if len(recent_utterances) > 30:
                             del recent_utterances[:-30]
                         elapsed = (
@@ -203,7 +550,12 @@ def create_app(
                             elapsed_ms=elapsed,
                         )
                         await send_json({"type": "telemetry", **telemetry.model_dump()})
+                    else:
+                        active_partial = utt
                     await send_json({"type": "utterance", "utterance": utt.model_dump()})
+                    # Deferred ACK strictly AFTER telemetry and utterance delivery succeed (P0-06).
+                    if event.ack_seq > 0:
+                        await emit_audio_ack(event.ack_seq)
                 # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
                 if not session_end_requested:
                     await fail_asr_session(
@@ -221,6 +573,7 @@ def create_app(
                 )
 
         asr_task = asyncio.create_task(pump_asr())
+        audio_writer_task = asyncio.create_task(pump_audio_writes())
 
         try:
             while not asr_failed:
@@ -229,23 +582,50 @@ def create_app(
                     break
 
                 if raw_message.get("bytes") is not None:
-                    pcm_bytes: bytes = raw_message["bytes"]
+                    try:
+                        decoded_frame = parse_binary_audio_frame(
+                            raw_message["bytes"],
+                            negotiated_v2=(protocol_version >= 2),
+                        )
+                    except ValueError as exc:
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_audio_frame",
+                                "message": str(exc),
+                            }
+                        )
+                        continue
                     if first_unfinalized_audio_ts_ms is None:
                         first_unfinalized_audio_ts_ms = int(time.time() * 1000)
                     safe_logger.log(
                         "audio_chunk_received",
                         session_id=session_id,
-                        byte_len=len(pcm_bytes),
+                        byte_len=len(decoded_frame.pcm_bytes),
                     )
-                    try:
-                        await asr_stream.send_audio(pcm_bytes)
-                    except Exception as exc:
-                        await fail_asr_session(
-                            "asr_send_failed",
-                            type(exc).__name__,
-                            "Failed to forward PCM frame to ASR",
-                        )
+                    if audio_writer_task.done() or asr_failed:
                         break
+                    if protocol_version >= 2:
+                        if audio_write_queue.full():
+                            if decoded_frame.audio_seq not in reported_gap_seqs:
+                                reported_gap_seqs.add(decoded_frame.audio_seq)
+                                audio_gap_count += 1
+                                await send_json(
+                                    {
+                                        "type": "audio_gap",
+                                        "stream_epoch": decoded_frame.stream_epoch if decoded_frame.is_v2 else stream_epoch,
+                                        "from_seq": decoded_frame.audio_seq,
+                                        "to_seq": decoded_frame.audio_seq,
+                                        "reason": "gateway_backpressure",
+                                    }
+                                )
+                            continue
+                        audio_write_queue.put_nowait(decoded_frame)
+                    else:
+                        # Legacy v1 clients have no audio_gap protocol: apply backpressure instead of silent loss (P0-08).
+                        ok = await enqueue_audio_or_sentinel(decoded_frame)
+                        if not ok:
+                            break
                     continue
 
                 text_payload = raw_message.get("text")
@@ -268,35 +648,85 @@ def create_app(
 
                 msg_type = msg.get("type")
                 if msg_type == "session_start":
+                    # Enforce a single validated handshake per WebSocket connection (P0-02C).
+                    if handshake_completed:
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "duplicate_session_start",
+                                "message": "session_start already completed on this connection",
+                            }
+                        )
+                        continue
                     try:
-                        if "seller_profile" in msg and msg["seller_profile"] is not None:
-                            seller_profile = SellerProfile.model_validate(msg["seller_profile"])
-                        if "context_version" in msg:
-                            await coordinator.update_context_version(
-                                int(msg["context_version"]),
-                                session_id=session_id,
-                                send_json=send_json,
-                            )
+                        parsed_proto = (
+                            max(1, min(2, _parse_bounded_int(msg["protocol_version"], minimum=1, maximum=2)))
+                            if "protocol_version" in msg
+                            else 1
+                        )
+                        parsed_epoch = (
+                            _parse_bounded_int(msg["stream_epoch"], minimum=0)
+                            if "stream_epoch" in msg
+                            else 0
+                        )
+                        parsed_profile = (
+                            SellerProfile.model_validate(msg["seller_profile"])
+                            if "seller_profile" in msg and msg["seller_profile"] is not None
+                            else seller_profile
+                        )
+                        parsed_restored: list[Utterance] = []
+                        if "recent_utterances" in msg and msg["recent_utterances"] is not None:
+                            parsed_restored = [
+                                Utterance.model_validate(item)
+                                for item in list(msg["recent_utterances"])[-12:]
+                            ]
+                        parsed_ctx = (
+                            _parse_bounded_int(msg["context_version"], minimum=0)
+                            if "context_version" in msg
+                            else None
+                        )
                     except (ValidationError, ValueError, TypeError):
                         await send_json(
                             {
                                 "type": "error",
                                 "code": "invalid_session_start",
-                                "message": "Invalid seller_profile or context_version",
+                                "message": "Invalid session_start payload",
                             }
                         )
                         continue
-                    await send_json(
-                        {
-                            "type": "session_ack",
-                            "session_id": session_id,
-                            "context_version": coordinator.current_context_version,
-                        }
-                    )
+
+                    protocol_version = parsed_proto
+                    stream_epoch = parsed_epoch
+                    seller_profile = parsed_profile
+                    coordinator.initialize_profile_revision(seller_profile.profile_revision)
+                    if parsed_restored and not recent_utterances:
+                        recent_utterances.extend(parsed_restored)
+                    if parsed_ctx is not None:
+                        await coordinator.update_context_version(
+                            parsed_ctx,
+                            session_id=session_id,
+                            send_json=send_json,
+                        )
+                    handshake_completed = True
+                    ack_payload: dict[str, Any] = {
+                        "type": "session_ack",
+                        "session_id": session_id,
+                        "context_version": coordinator.current_context_version,
+                    }
+                    if protocol_version >= 2:
+                        ack_payload["protocol_version"] = protocol_version
+                        ack_payload["stream_epoch"] = stream_epoch
+                        ack_payload["capabilities"] = [
+                            "audio_sequence",
+                            "cumulative_ack",
+                            "asr_revision",
+                            "reconnect_context",
+                        ]
+                    await send_json(ack_payload)
 
                 elif msg_type == "context_update":
                     try:
-                        new_ver = int(msg["context_version"])
+                        new_ver = _parse_bounded_int(msg["context_version"], minimum=0)
                     except (KeyError, ValueError, TypeError):
                         await send_json(
                             {
@@ -312,9 +742,65 @@ def create_app(
                         send_json=send_json,
                     )
 
+                elif msg_type == "profile_update":
+                    try:
+                        updated_profile = SellerProfile.model_validate(msg["seller_profile"])
+                    except (KeyError, ValidationError, ValueError, TypeError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_profile_update",
+                                "message": "Valid seller_profile object required",
+                            }
+                        )
+                        continue
+                    current_rev = max(seller_profile.profile_revision, coordinator.current_profile_revision)
+                    # Reject rollback AND reject conflicting same-revision content (P0-02A/B).
+                    if updated_profile.profile_revision < current_rev:
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "stale_profile_revision",
+                                "message": "Profile revision cannot roll back below current revision",
+                            }
+                        )
+                        continue
+                    if updated_profile.profile_revision == current_rev:
+                        if updated_profile != seller_profile:
+                            await send_json(
+                                {
+                                    "type": "error",
+                                    "code": "conflicting_profile_revision",
+                                    "message": "Same profile_revision with different content requires a higher revision",
+                                }
+                            )
+                            continue
+                        await send_json(
+                            {
+                                "type": "profile_ack",
+                                "session_id": session_id,
+                                "profile_revision": seller_profile.profile_revision,
+                            }
+                        )
+                        continue
+                    seller_profile = updated_profile
+                    await coordinator.update_profile_revision(
+                        updated_profile.profile_revision,
+                        session_id=session_id,
+                        send_json=send_json,
+                    )
+                    await send_json(
+                        {
+                            "type": "profile_ack",
+                            "session_id": session_id,
+                            "profile_revision": seller_profile.profile_revision,
+                        }
+                    )
+
                 elif msg_type in ("manual_cue", "auto_cue"):
                     try:
-                        ctx_ver = int(msg.get("context_version", coordinator.current_context_version))
+                        raw_ctx = msg.get("context_version", coordinator.current_context_version)
+                        ctx_ver = _parse_bounded_int(raw_ctx, minimum=0)
                     except (ValueError, TypeError):
                         await send_json(
                             {
@@ -324,32 +810,117 @@ def create_app(
                             }
                         )
                         continue
+                    is_manual = msg_type == "manual_cue"
+                    raw_mode = str(msg.get("mode") or "").strip().lower()
+                    cue_source = (
+                        "manual"
+                        if is_manual
+                        else ("auto_live" if raw_mode == "auto_live" else "auto_shadow")
+                    )
+                    context_utterances = list(recent_utterances)
+                    # Allow manual rescue to inspect the latest stable in-flight partial without polluting finals (U1).
+                    if (
+                        is_manual
+                        and active_partial is not None
+                        and active_partial.stability >= 0.5
+                        and all(u.utterance_id != active_partial.utterance_id for u in context_utterances)
+                    ):
+                        context_utterances.append(active_partial)
                     trace_id = str(msg.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}")
                     trigger_utt_id = str(
                         msg.get("trigger_utterance_id")
-                        or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
+                        or (context_utterances[-1].utterance_id if context_utterances else "utt_none")
+                    )
+                    cached_ev = deep_pipeline.active_context_evidence(
+                        context_version=ctx_ver,
+                        profile_revision=seller_profile.profile_revision,
                     )
                     req = CueGenerationRequest(
                         trace_id=trace_id,
                         session_id=session_id,
                         trigger_utterance_id=trigger_utt_id,
-                        recent_utterances=list(recent_utterances),
+                        recent_utterances=context_utterances,
                         seller_profile=seller_profile,
                         context_version=ctx_ver,
-                        manual_trigger=(msg_type == "manual_cue"),
+                        manual_trigger=is_manual,
+                        cue_source=cue_source,
+                        verified_evidence=[
+                            {
+                                "trust_level": ev.trust_level,
+                                "summary": ev.summary,
+                                "source": ",".join(ev.source_refs),
+                            }
+                            for ev in cached_ev
+                        ],
                     )
                     task = await coordinator.trigger_cue(req, send_json=send_json)
                     pending_tasks.add(task)
                     task.add_done_callback(pending_tasks.discard)
 
+                elif msg_type == "deep_research":
+                    query_text = str(msg.get("query") or "").strip()
+                    if not query_text:
+                        continue
+                    topic_key = str(msg.get("topic_key") or "research")[:64]
+                    try:
+                        raw_ctx = msg.get("context_version", coordinator.current_context_version)
+                        req_ctx = _parse_bounded_int(raw_ctx, minimum=0)
+                    except (ValueError, TypeError, OverflowError):
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_deep_research",
+                                "message": "context_version must be a finite bounded integer",
+                            }
+                        )
+                        continue
+                    # Strict boolean opt-in: never coerce string "false" to True (P0-05).
+                    allow_ext = msg.get("allow_external_search") is True
+                    trigger_utt_id = str(
+                        msg.get("trigger_utterance_id")
+                        or (recent_utterances[-1].utterance_id if recent_utterances else "utt_none")
+                    )
+                    deep_pipeline.submit_research(
+                        session_id=session_id,
+                        trigger_utterance_id=trigger_utt_id,
+                        topic_key=topic_key,
+                        query=query_text,
+                        profile=seller_profile,
+                        context_version=req_ctx,
+                        current_context_version_fn=lambda: coordinator.current_context_version,
+                        current_profile_revision_fn=lambda: coordinator.current_profile_revision,
+                        allow_external_search=allow_ext,
+                    )
+                    await send_json(
+                        {
+                            "type": "deep_research_accepted",
+                            "session_id": session_id,
+                            "topic_key": topic_key,
+                            "context_version": req_ctx,
+                        }
+                    )
+
                 elif msg_type == "session_end":
                     session_end_requested = True
-                    await asr_stream.finish()
-                    await asr_task
+                    # Explicitly emit cue_cancelled for any in-flight cue on session_end (P1-12).
+                    await coordinator.cancel_for_session_end(session_id=session_id, send_json=send_json)
+                    if not audio_writer_task.done() and not asr_failed:
+                        if await enqueue_audio_or_sentinel(None):
+                            await audio_writer_task
+                    if not asr_failed:
+                        await asr_stream.finish()
+                        await asr_task
                     if pending_tasks:
                         await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                     if not asr_failed:
-                        await send_json({"type": "session_ended", "session_id": session_id})
+                        ended_payload: dict[str, Any] = {
+                            "type": "session_ended",
+                            "session_id": session_id,
+                        }
+                        if protocol_version >= 2:
+                            ended_payload["last_acked_seq"] = last_acked_seq
+                            ended_payload["audio_gap_count"] = audio_gap_count
+                        await send_json(ended_payload)
                     break
                 else:
                     await send_json(
@@ -362,7 +933,20 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
+            # Wait for in-flight terminal ASR error + 1011 close signalling before cancelling tasks (P1-R2-02).
+            if asr_failed and not failure_signalled.is_set():
+                try:
+                    await asyncio.wait_for(failure_signalled.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass
             await coordinator.shutdown()
+            await deep_pipeline.shutdown()
+            if not audio_writer_task.done():
+                audio_writer_task.cancel()
+                try:
+                    await audio_writer_task
+                except asyncio.CancelledError:
+                    pass
             if not asr_task.done():
                 asr_task.cancel()
                 try:

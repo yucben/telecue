@@ -3,6 +3,7 @@ package com.telecue.app.review
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.CueDao
 import com.telecue.app.data.db.CueEntity
+import com.telecue.app.data.db.SessionDao
 import com.telecue.app.data.db.SessionReviewDao
 import com.telecue.app.data.db.SessionReviewEntity
 import com.telecue.app.data.db.UtteranceDao
@@ -29,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 private fun stableCommitmentId(
@@ -54,6 +56,23 @@ data class SessionReviewData(
     val channel: String,
 )
 
+data class DeepAssistResult(
+    val headline: String,
+    val conceptBreakdown: String,
+    val keyPoints: List<String>,
+    val suggestedReply: String,
+    val channel: String,
+)
+
+data class KnowledgeNoteResult(
+    val title: String,
+    val summary: String,
+    val keyPoints: List<String>,
+    val tags: List<String>,
+    val sourceExcerpt: String,
+    val channel: String,
+)
+
 interface ReviewGatewayApi {
     suspend fun fetchReview(
         sessionId: String,
@@ -61,12 +80,29 @@ interface ReviewGatewayApi {
         cues: List<CueEntity>,
         profile: SellerProfile,
     ): SessionReviewData?
+
+    suspend fun fetchDeepAssist(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+        currentCueLines: List<String> = emptyList(),
+    ): DeepAssistResult? = null
+
+    suspend fun captureKnowledgeNote(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+    ): KnowledgeNoteResult? = null
 }
 
 class OkHttpReviewGatewayApi(
     private val baseHttpUrlProvider: () -> String,
     private val authTokenProvider: () -> String = { "" },
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build(),
 ) : ReviewGatewayApi {
     constructor(
         baseHttpUrl: String,
@@ -96,6 +132,129 @@ class OkHttpReviewGatewayApi(
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string() ?: return@use null
                 parseReviewPayload(sessionId, raw)
+            }
+        }.getOrNull()
+    }
+
+    override suspend fun fetchDeepAssist(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+        currentCueLines: List<String>,
+    ): DeepAssistResult? = withContext(Dispatchers.IO) {
+        val bodyJson = buildJsonObject {
+            put("session_id", sessionId)
+            put(
+                "recent_utterances",
+                buildJsonArray {
+                    utterances.takeLast(16).forEach { u ->
+                        add(
+                            buildJsonObject {
+                                put("utterance_id", u.utteranceId)
+                                put("session_id", u.sessionId)
+                                put("text", u.text)
+                                put("speaker", u.speakerRole.lowercase())
+                                put("start_ms", u.startMs)
+                                put("end_ms", u.endMs)
+                                put("is_final", u.isFinal)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "current_cue_lines",
+                buildJsonArray { currentCueLines.forEach { add(it) } },
+            )
+            put(
+                "seller_profile",
+                buildJsonObject {
+                    put("owner_name", profile.ownerName)
+                    put("product_summary", profile.productSummary)
+                    put("pricing_boundaries", buildJsonArray { profile.pricingBoundaries.forEach { add(it) } })
+                    put("delivery_boundaries", buildJsonArray { profile.deliveryBoundaries.forEach { add(it) } })
+                    put("capabilities", buildJsonArray { profile.capabilities.forEach { add(it) } })
+                },
+            )
+        }.toString()
+
+        val reqBuilder = Request.Builder()
+            .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/deep-assist")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).jsonObject
+                DeepAssistResult(
+                    headline = root["headline"]?.jsonPrimitive?.content.orEmpty(),
+                    conceptBreakdown = root["concept_breakdown"]?.jsonPrimitive?.content.orEmpty(),
+                    keyPoints = root["key_points"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+                    suggestedReply = root["suggested_reply"]?.jsonPrimitive?.content.orEmpty(),
+                    channel = root["channel"]?.jsonPrimitive?.content ?: "slow",
+                )
+            }
+        }.getOrNull()
+    }
+
+    override suspend fun captureKnowledgeNote(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+    ): KnowledgeNoteResult? = withContext(Dispatchers.IO) {
+        val bodyJson = buildJsonObject {
+            put("session_id", sessionId)
+            put(
+                "recent_utterances",
+                buildJsonArray {
+                    utterances.takeLast(16).forEach { u ->
+                        add(
+                            buildJsonObject {
+                                put("utterance_id", u.utteranceId)
+                                put("session_id", u.sessionId)
+                                put("text", u.text)
+                                put("speaker", u.speakerRole.lowercase())
+                                put("start_ms", u.startMs)
+                                put("end_ms", u.endMs)
+                                put("is_final", u.isFinal)
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "seller_profile",
+                buildJsonObject {
+                    put("owner_name", profile.ownerName)
+                    put("product_summary", profile.productSummary)
+                },
+            )
+        }.toString()
+
+        val reqBuilder = Request.Builder()
+            .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/knowledge-note")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).jsonObject
+                KnowledgeNoteResult(
+                    title = root["title"]?.jsonPrimitive?.content.orEmpty(),
+                    summary = root["summary"]?.jsonPrimitive?.content.orEmpty(),
+                    keyPoints = root["key_points"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+                    tags = root["tags"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+                    sourceExcerpt = root["source_excerpt"]?.jsonPrimitive?.content.orEmpty(),
+                    channel = root["channel"]?.jsonPrimitive?.content ?: "slow",
+                )
             }
         }.getOrNull()
     }
@@ -217,6 +376,7 @@ class SellerReviewRepository(
     private val utteranceDao: UtteranceDao,
     private val cueDao: CueDao,
     private val profileRepository: SellerProfileRepository,
+    private val sessionDao: SessionDao? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -237,10 +397,14 @@ class SellerReviewRepository(
 
         // Re-read the latest persisted decisions atomically under mutex so clicks during network I/O are never lost (P1-5).
         return reviewMutex.withLock {
+            // Never recreate a review row for a session deleted while online fetch was in flight (P0-12A).
+            val sessionDeleted = sessionDao != null && sessionDao.getById(sessionId) == null
             val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
             if (refreshed != null) {
                 val merged = mergePreservingDecisions(latestCached, refreshed)
-                persist(merged)
+                if (!sessionDeleted) {
+                    persist(merged)
+                }
                 return@withLock merged
             }
             if (latestCached != null) return@withLock latestCached
@@ -250,7 +414,9 @@ class SellerReviewRepository(
                 utterances = utteranceDao.listForSession(sessionId),
                 cues = cueDao.listForSession(sessionId),
             )
-            persist(localFallback)
+            if (!sessionDeleted) {
+                persist(localFallback)
+            }
             localFallback
         }
     }

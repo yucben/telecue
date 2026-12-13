@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.telecue.app.cue.CueSlotState
 import com.telecue.app.cue.LiveCue
+import com.telecue.app.domain.AssistedSuggestion
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueFeedback
 import com.telecue.app.ui.theme.AccentAmber
@@ -51,6 +52,9 @@ fun GlanceableCueSection(
     onToggleBookmark: () -> Unit,
     onFeedback: (CueFeedback) -> Unit,
     onCueDisplayed: (String) -> Unit = {},
+    onAdvanceTopic: (() -> Unit)? = null,
+    assistedSuggestion: AssistedSuggestion? = null,
+    onExpandAssisted: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -118,21 +122,50 @@ fun GlanceableCueSection(
             }
         }
 
-        Button(
-            onClick = onManualRescue,
-            enabled = canTriggerRescue,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = AccentCyan),
+        if (assistedSuggestion != null && slotState == CueSlotState.Idle && onExpandAssisted != null) {
+            OutlinedButton(
+                onClick = onExpandAssisted,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(
+                    text = "检测到潜在盲区（${assistedSuggestion.topicKey}）· 点击展开提词",
+                    color = AccentAmber,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "帮我想 · 立即提词",
-                color = AmoledBlack,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Button(
+                onClick = onManualRescue,
+                enabled = canTriggerRescue,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(58.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AccentCyan),
+            ) {
+                Text(
+                    text = "帮我想 · 立即提词",
+                    color = AmoledBlack,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            if (onAdvanceTopic != null) {
+                OutlinedButton(
+                    onClick = onAdvanceTopic,
+                    enabled = canTriggerRescue,
+                    modifier = Modifier.height(58.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(text = "换话题", fontSize = 14.sp)
+                }
+            }
         }
     }
 }
@@ -188,20 +221,20 @@ private fun ActiveCueCard(
         Text(
             text = cue.line1,
             color = TextPrimary,
-            fontSize = 20.sp,
+            fontSize = 19.sp,
             fontWeight = FontWeight.Bold,
-            lineHeight = 28.sp,
-            maxLines = 2,
+            lineHeight = 26.sp,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
         if (cue.line2.isNotBlank()) {
             Text(
                 text = cue.line2,
                 color = AccentCyan,
-                fontSize = 17.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Medium,
-                lineHeight = 24.sp,
-                maxLines = 2,
+                lineHeight = 22.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import array
 import json
 import math
 import threading
@@ -22,6 +23,7 @@ from telecue_gateway.providers import (
     MockAsrProvider,
     MockLlmProvider,
     OpenAICompatibleLlmProvider,
+    OpenAITranscriptionsAsrProvider,
 )
 
 
@@ -51,6 +53,78 @@ class ReplayEvalSummary:
     llm_complete_p90_ms: float | None
     feedback_counts: dict[str, int]
     report_path: str
+    vad_streaming: bool = False
+    speech_frames_sent: int = 0
+
+
+def _rms_speech_prob(pcm16: bytes, norm_floor: float = 2000.0) -> float:
+    if len(pcm16) < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm16[: len(pcm16) - (len(pcm16) % 2)])
+    if not samples:
+        return 0.0
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+    return min(1.0, max(0.0, rms / norm_floor))
+
+
+def _filter_vad_streaming_frames(
+    frames: list[bytes],
+    *,
+    threshold: float = 0.25,
+    pre_frames: int = 3,
+    post_frames: int = 4,
+    emit_group_frames: int = 2,
+) -> list[bytes]:
+    """Emulate Android incremental VAD framing (32ms frames -> 64ms speech chunks)."""
+    pre_buf: list[bytes] = []
+    pending_emit = bytearray()
+    out_chunks: list[bytes] = []
+    in_speech = False
+    silence_streak = 0
+    chunk_frames = 0
+
+    for frame in frames:
+        is_speech = _rms_speech_prob(frame) >= threshold
+        if not in_speech:
+            if is_speech:
+                in_speech = True
+                silence_streak = 0
+                for pf in pre_buf:
+                    pending_emit.extend(pf)
+                pre_buf.clear()
+                pending_emit.extend(frame)
+                out_chunks.append(bytes(pending_emit))
+                pending_emit.clear()
+                chunk_frames = 0
+            else:
+                pre_buf.append(frame)
+                if len(pre_buf) > pre_frames:
+                    pre_buf.pop(0)
+            continue
+
+        pending_emit.extend(frame)
+        chunk_frames += 1
+        if chunk_frames >= emit_group_frames:
+            out_chunks.append(bytes(pending_emit))
+            pending_emit.clear()
+            chunk_frames = 0
+
+        if is_speech:
+            silence_streak = 0
+        else:
+            silence_streak += 1
+            if silence_streak >= post_frames:
+                if pending_emit:
+                    out_chunks.append(bytes(pending_emit))
+                    pending_emit.clear()
+                in_speech = False
+                silence_streak = 0
+                chunk_frames = 0
+
+    if pending_emit:
+        out_chunks.append(bytes(pending_emit))
+    return out_chunks
 
 
 def run_replay_eval(
@@ -63,6 +137,7 @@ def run_replay_eval(
     trigger_every_sec: float = 4.0,
     frame_ms: int = 100,
     pace_ms: int | None = None,
+    vad_streaming: bool = False,
     default_feedback: str = "unrated",
     cue_ratings: dict[str, str] | None = None,
     seller_profile: SellerProfile | None = None,
@@ -70,24 +145,42 @@ def run_replay_eval(
 ) -> ReplayEvalSummary:
     """Decode local .m4a audio slice and replay with decoupled concurrent send/receive loops."""
     cfg = settings or GatewaySettings()
-    effective_pace_ms = frame_ms if (pace_ms is None and mode == "live") else (pace_ms or 0)
+    effective_frame_ms = 32 if vad_streaming else frame_ms
+    effective_pace_ms = effective_frame_ms if (pace_ms is None and mode == "live") else (pace_ms or 0)
     frames, decoded = decode_audio_slice(
         audio_path,
         start_sec=start_sec,
         duration_sec=duration_sec,
-        frame_ms=frame_ms,
+        frame_ms=effective_frame_ms,
     )
+    if vad_streaming:
+        stream_chunks = _filter_vad_streaming_frames(frames)
+        # Fallback to raw frames when test fixture is ultra-quiet synthetic PCM.
+        tx_frames = stream_chunks if stream_chunks else frames
+        tx_frame_ms = 64 if stream_chunks else effective_frame_ms
+    else:
+        tx_frames = frames
+        tx_frame_ms = effective_frame_ms
 
     if mode == "live":
         validated_fast_url = validate_fast_channel_endpoint(
             cfg.fast_llm_base_url,
             is_tunneled=cfg.fast_llm_is_tunneled,
         )
-        asr_provider: Any = DashScopeParaformerAsrProvider(
-            ws_url=cfg.asr_ws_url,
-            api_key=cfg.asr_api_key,
-            model=cfg.asr_model,
-        )
+        if cfg.asr_provider == "openai_transcriptions":
+            asr_provider: Any = OpenAITranscriptionsAsrProvider(
+                http_url=cfg.asr_http_url,
+                api_key=cfg.asr_api_key,
+                model=cfg.asr_model,
+                chunk_ms=cfg.asr_chunk_ms,
+                language=cfg.asr_language,
+            )
+        else:
+            asr_provider = DashScopeParaformerAsrProvider(
+                ws_url=cfg.asr_ws_url,
+                api_key=cfg.asr_api_key,
+                model=cfg.asr_model,
+            )
         llm_provider: Any = OpenAICompatibleLlmProvider(
             base_url=validated_fast_url,
             api_key=cfg.fast_llm_api_key,
@@ -118,7 +211,7 @@ def run_replay_eval(
         delivery_boundaries=["按确认排期交付，不口头加急"],
     )
 
-    trigger_interval_frames = max(1, int((trigger_every_sec * 1000) / frame_ms))
+    trigger_interval_frames = max(1, int((trigger_every_sec * 1000) / tx_frame_ms))
     records: list[dict[str, Any]] = []
     stage_latencies: dict[str, list[float]] = {
         "asr_final": [],
@@ -189,21 +282,31 @@ def run_replay_eval(
             }
         )
         ack = ws.receive_json()
-        assert ack["type"] == "session_ack"
+        assert ack["type"] == "session_ack", f"Expected session_ack, got {ack}"
 
         # Decouple paced audio transmission from cue reception so slow cues never stall audio streaming (P1-4).
         receiver_done = threading.Event()
         receiver_error: list[BaseException] = []
+        last_trigger_settled = threading.Event()
+        last_trigger_trace_id: list[str] = []
 
         def receiver_loop() -> None:
             try:
                 while True:
-                    mtype = consume_message(ws.receive_json())
+                    msg = ws.receive_json()
+                    mtype = consume_message(msg)
+                    if last_trigger_trace_id:
+                        target_trace = last_trigger_trace_id[0]
+                        if mtype == "cue_final" and (msg.get("cue") or {}).get("trace_id") == target_trace:
+                            last_trigger_settled.set()
+                        elif mtype == "cue_cancelled" and msg.get("trace_id") == target_trace:
+                            last_trigger_settled.set()
                     if mtype == "session_ended":
                         break
             except BaseException as exc:
                 receiver_error.append(exc)
             finally:
+                last_trigger_settled.set()
                 receiver_done.set()
 
         recv_thread = threading.Thread(target=receiver_loop, daemon=True)
@@ -212,14 +315,16 @@ def run_replay_eval(
         triggers_sent = 0
         # Ensure at least minimal spacing between mock triggers when unpaced so they don't overwrite in 0.1ms.
         inter_trigger_yield_sec = 0.04 if (effective_pace_ms == 0 and mode == "mock") else 0.0
-        for idx, pcm_frame in enumerate(frames, start=1):
+        last_tid: str | None = None
+        for idx, pcm_frame in enumerate(tx_frames, start=1):
             ws.send_bytes(pcm_frame)
             if effective_pace_ms > 0:
-                time.sleep(effective_pace_ms / 1000.0)
+                time.sleep((tx_frame_ms if vad_streaming else effective_pace_ms) / 1000.0)
             if idx % trigger_interval_frames == 0:
                 triggers_sent += 1
                 context_version += 1
                 tid = f"tr_{uuid.uuid4().hex[:10]}"
+                last_tid = tid
                 trigger_index_by_trace[tid] = triggers_sent
                 ws.send_json(
                     {
@@ -233,6 +338,7 @@ def run_replay_eval(
 
         if triggers_sent == 0:
             tid = f"tr_{uuid.uuid4().hex[:10]}"
+            last_tid = tid
             trigger_index_by_trace[tid] = 1
             ws.send_json(
                 {
@@ -243,6 +349,16 @@ def run_replay_eval(
             )
             if inter_trigger_yield_sec > 0:
                 time.sleep(inter_trigger_yield_sec)
+
+        # Wait for the final triggered cue to settle before sending session_end (P1-12).
+        if last_tid is not None:
+            last_trigger_trace_id.append(last_tid)
+            if any(
+                (r.get("event") in ("cue_eval", "cue_cancelled") and r.get("trace_id") == last_tid)
+                for r in records
+            ):
+                last_trigger_settled.set()
+            last_trigger_settled.wait(timeout=(cfg.fast_cue_deadline_ms / 1000.0) + 1.0)
 
         ws.send_json({"type": "session_end"})
         recv_thread.join(timeout=15.0)
@@ -273,6 +389,8 @@ def run_replay_eval(
         llm_complete_p90_ms=percentile(stage_latencies["llm_complete"], 90),
         feedback_counts=feedback_counts,
         report_path=str(jsonl_path),
+        vad_streaming=vad_streaming,
+        speech_frames_sent=len(tx_frames),
     )
     summary_path = out_dir / f"{run_id}_summary.json"
     summary_path.write_text(json.dumps(summary.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -295,6 +413,7 @@ def main() -> None:
     parser.add_argument("--duration", type=float, default=12.0, help="Duration slice in seconds")
     parser.add_argument("--trigger-every-sec", type=float, default=4.0, help="Manual cue interval")
     parser.add_argument("--pace-ms", type=int, default=None, help="Optional inter-frame sleep in ms (defaults to real-time in live mode)")
+    parser.add_argument("--vad-streaming", action="store_true", help="Emulate Android 32ms VAD incremental chunk streaming")
     parser.add_argument("--mode", choices=("mock", "live"), default="mock")
     parser.add_argument("--feedback", choices=("up", "down", "unrated"), default="unrated")
     parser.add_argument("--ratings-file", type=Path, default=None, help="Optional JSON file mapping 1-based cue index to up/down rating")
@@ -309,6 +428,7 @@ def main() -> None:
         duration_sec=args.duration,
         trigger_every_sec=args.trigger_every_sec,
         pace_ms=args.pace_ms,
+        vad_streaming=args.vad_streaming,
         default_feedback=args.feedback,
         cue_ratings=load_ratings_file(args.ratings_file),
     )

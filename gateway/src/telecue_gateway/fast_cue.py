@@ -16,6 +16,10 @@ from telecue_gateway.domain import (
 )
 from telecue_gateway.ports import LlmProvider
 from telecue_gateway.privacy import PrivacySafeLogger
+from telecue_gateway.policy import (
+    contains_unverified_commercial_claim,
+    validate_cue_commercial_safety,
+)
 from telecue_gateway.prompts import clamp_cue_lines
 
 SendJsonFn = Callable[[dict[str, Any]], Awaitable[None]]
@@ -27,8 +31,15 @@ class FastCueConfig:
     cue_ttl_ms: int = 15000
 
 
+_SOURCE_PRIORITY: dict[CueSource, int] = {
+    "auto_shadow": 1,
+    "auto_live": 2,
+    "manual": 3,
+}
+
+
 class FastCueCoordinator:
-    """Single-flight fast-cue coordinator with hard deadlines and context-version cancellation."""
+    """Single-flight fast-cue coordinator with hard deadlines, priority guard, and context cancellation."""
 
     def __init__(
         self,
@@ -42,12 +53,38 @@ class FastCueCoordinator:
         self._config = config or FastCueConfig()
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._current_context_version: int = 0
+        self._current_profile_revision: int = 1
         self._active_task: asyncio.Task[None] | None = None
         self._active_trace_id: str | None = None
+        self._active_source: CueSource | None = None
 
     @property
     def current_context_version(self) -> int:
         return self._current_context_version
+
+    @property
+    def current_profile_revision(self) -> int:
+        return self._current_profile_revision
+
+    def initialize_profile_revision(self, revision: int) -> None:
+        """Initialize profile revision on session_start before any cue or research runs (P0-02/P1-08)."""
+        if revision > self._current_profile_revision:
+            self._current_profile_revision = revision
+
+    async def update_profile_revision(
+        self,
+        new_revision: int,
+        session_id: str,
+        send_json: SendJsonFn,
+    ) -> None:
+        if new_revision <= self._current_profile_revision:
+            return
+        self._current_profile_revision = new_revision
+        await self._cancel_active(
+            session_id=session_id,
+            reason="profile_revision_superseded",
+            send_json=send_json,
+        )
 
     async def update_context_version(
         self,
@@ -69,6 +106,38 @@ class FastCueCoordinator:
         request: CueGenerationRequest,
         send_json: SendJsonFn,
     ) -> asyncio.Task[None]:
+        incoming_source = request.resolved_source()
+        # Strict source priority BEFORE mutating context/profile versions (P1-07):
+        # An automatic request MUST NEVER cancel or mutate state for an in-flight manual rescue.
+        if (
+            self._active_task is not None
+            and not self._active_task.done()
+            and self._active_source is not None
+            and _SOURCE_PRIORITY[incoming_source] < _SOURCE_PRIORITY[self._active_source]
+        ):
+            await send_json(
+                {
+                    "type": "cue_cancelled",
+                    "trace_id": request.trace_id,
+                    "reason": "preempted_by_higher_priority_request",
+                    "context_version": self._current_context_version,
+                }
+            )
+            return asyncio.create_task(asyncio.sleep(0))
+
+        if request.seller_profile.profile_revision > self._current_profile_revision:
+            self._current_profile_revision = request.seller_profile.profile_revision
+        elif request.seller_profile.profile_revision < self._current_profile_revision:
+            await send_json(
+                {
+                    "type": "cue_cancelled",
+                    "trace_id": request.trace_id,
+                    "reason": "profile_revision_superseded",
+                    "context_version": self._current_context_version,
+                }
+            )
+            return asyncio.create_task(asyncio.sleep(0))
+
         if request.context_version > self._current_context_version:
             self._current_context_version = request.context_version
         elif request.context_version < self._current_context_version:
@@ -88,9 +157,21 @@ class FastCueCoordinator:
             send_json=send_json,
         )
         self._active_trace_id = request.trace_id
+        self._active_source = incoming_source
         task = asyncio.create_task(self._run_fast_cue(request, send_json))
         self._active_task = task
         return task
+
+    async def cancel_for_session_end(
+        self,
+        session_id: str,
+        send_json: SendJsonFn,
+    ) -> None:
+        await self._cancel_active(
+            session_id=session_id,
+            reason="session_ended",
+            send_json=send_json,
+        )
 
     async def shutdown(self) -> None:
         if self._active_task and not self._active_task.done():
@@ -101,6 +182,7 @@ class FastCueCoordinator:
                 pass
         self._active_task = None
         self._active_trace_id = None
+        self._active_source = None
 
     async def _cancel_active(
         self,
@@ -117,6 +199,7 @@ class FastCueCoordinator:
                 pass
             self._active_task = None
             self._active_trace_id = None
+            self._active_source = None
             now_ms = self._clock_ms()
             telemetry = LatencyTelemetry(
                 trace_id=stale_trace,
@@ -156,12 +239,15 @@ class FastCueCoordinator:
         topic_key = "general"
         category: CueCategory = "blind_spot_rescue"
         priority = 80 if request.manual_trigger else 50
-        source: CueSource = "manual" if request.manual_trigger else "auto_shadow"
+        source: CueSource = request.resolved_source()
 
         try:
             async with asyncio.timeout(self._config.deadline_ms / 1000.0):
                 async for chunk in self._llm.stream_merged_gate_and_cue(request):
-                    if request.context_version < self._current_context_version:
+                    if (
+                        request.context_version < self._current_context_version
+                        or request.seller_profile.profile_revision < self._current_profile_revision
+                    ):
                         raise asyncio.CancelledError()
 
                     if chunk.should_cue is not None:
@@ -217,21 +303,31 @@ class FastCueCoordinator:
 
                         if not (chunk.done and accumulated and chunk.topic_key is not None):
                             accumulated.append(chunk.delta)
-                            await send_json(
-                                {
-                                    "type": "cue_delta",
-                                    "trace_id": request.trace_id,
-                                    "cue_id": cue_id,
-                                    "context_version": request.context_version,
-                                    "delta": chunk.delta,
-                                }
-                            )
+                            # Gate streaming preview: never stream unverified commercial claims before final policy validation (U4).
+                            preview_so_far = "".join(accumulated)
+                            if not contains_unverified_commercial_claim(
+                                preview_so_far,
+                                request.seller_profile,
+                                now_ms=self._clock_ms(),
+                            ):
+                                await send_json(
+                                    {
+                                        "type": "cue_delta",
+                                        "trace_id": request.trace_id,
+                                        "cue_id": cue_id,
+                                        "context_version": request.context_version,
+                                        "delta": chunk.delta,
+                                    }
+                                )
 
                     if chunk.done:
                         break
 
-                # Finalize & send INSIDE the hard deadline so late cues are never transmitted.
-                if request.context_version < self._current_context_version:
+                # Finalize & send INSIDE the hard deadline so late or stale-profile cues are never transmitted.
+                if (
+                    request.context_version < self._current_context_version
+                    or request.seller_profile.profile_revision < self._current_profile_revision
+                ):
                     return
 
                 elapsed_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
@@ -260,6 +356,20 @@ class FastCueCoordinator:
                     return
 
                 now_ms = self._clock_ms()
+                raw_lines = clamp_cue_lines(final_text)
+                policy_res = validate_cue_commercial_safety(
+                    raw_lines,
+                    profile=request.seller_profile,
+                    now_ms=now_ms,
+                )
+                if policy_res.downgraded:
+                    self._logger.log(
+                        "cue_policy_downgraded",
+                        trace_id=request.trace_id,
+                        session_id=request.session_id,
+                        cue_id=cue_id,
+                        reason=policy_res.reason,
+                    )
                 envelope = CueEnvelope(
                     trace_id=request.trace_id,
                     cue_id=cue_id,
@@ -269,8 +379,10 @@ class FastCueCoordinator:
                     priority=priority,
                     context_version=request.context_version,
                     expires_at_ms=now_ms + self._config.cue_ttl_ms,
-                    lines=clamp_cue_lines(final_text),
+                    lines=policy_res.safe_lines,
                     source=source,
+                    profile_revision=request.seller_profile.profile_revision,
+                    policy_downgraded=policy_res.downgraded,
                 )
                 telemetry = LatencyTelemetry(
                     trace_id=request.trace_id,
