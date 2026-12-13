@@ -332,7 +332,8 @@ def create_app(
             fb_title = f"知识摘录：{joined_excerpt[:16]}"
             fb_pts = recent_texts[-3:]
             fb_tags = ["实时摘录"]
-            saved_fb = vault.save_manual_knowledge_note(
+            saved_fb = await asyncio.to_thread(
+                vault.save_manual_knowledge_note,
                 session_id=session_id,
                 title=fb_title,
                 summary=joined_excerpt,
@@ -366,7 +367,8 @@ def create_app(
             else ["知识卡片"]
         )
         source_excerpt = str(parsed.get("source_excerpt") or joined_excerpt).strip()[:180]
-        saved_note = vault.save_manual_knowledge_note(
+        saved_note = await asyncio.to_thread(
+            vault.save_manual_knowledge_note,
             session_id=session_id,
             title=title,
             summary=summary,
@@ -395,7 +397,11 @@ def create_app(
     ) -> MemorySyncBatch:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        return vault.sync_changes(after_cursor=max(0, after_cursor), limit=max(1, min(250, limit)))
+        return await asyncio.to_thread(
+            vault.sync_changes,
+            after_cursor=max(0, after_cursor),
+            limit=max(1, min(250, limit)),
+        )
 
     @app.get("/api/v1/memories/search")
     async def search_memories(
@@ -428,7 +434,7 @@ def create_app(
     ) -> dict[str, Any]:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        item = vault.revoke_memory(memory_id)
+        item = await asyncio.to_thread(vault.revoke_memory, memory_id)
         if item is not None:
             safe_logger.log("memory_revoked", memory_id=memory_id, session_id=item.session_id)
         return {
@@ -443,7 +449,7 @@ def create_app(
     ) -> dict[str, Any]:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        stats = vault.delete_session(session_id)
+        stats = await asyncio.to_thread(vault.delete_session, session_id)
         safe_logger.log("session_memory_deleted", session_id=session_id, **stats)
         return {"session_id": session_id, **stats}
 
@@ -591,7 +597,7 @@ def create_app(
             ),
             logger=safe_logger,
             prefetch_memories_fn=lambda q: vault.prefetch_for_fast_loop(q, limit=3),
-            record_insight_card_fn=lambda c: vault.record_insight_card(c),
+            record_insight_card_fn=lambda c: asyncio.to_thread(vault.record_insight_card, c),
         )
 
         async def _on_mic_turn(turn: SemanticTurn) -> None:

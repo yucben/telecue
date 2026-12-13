@@ -182,6 +182,12 @@ class V2Slice2MemoryVaultSyncTest {
         assertNull(controller.uiState.value.latestAutoSavedMemory)
         assertTrue("mem_ai_geo_01" in cursorStore.getPendingRevokedMemories())
 
+        // [P3-3] Late WS push for a locally revoked memory MUST NOT re-show the auto-saved banner!
+        fakeGw.eventsChannel.trySend(parsed)
+        advanceUntilIdle()
+        assertNull(controller.uiState.value.latestAutoSavedMemory)
+        assertNull(db.memoryFactDao().getById("mem_ai_geo_01"))
+
         controller.endSession()
     }
 
@@ -393,5 +399,75 @@ class V2Slice2MemoryVaultSyncTest {
         assertEquals(8L, cursorStore.getCursor())
         assertNull(db.memoryFactDao().getById("mem_to_be_revoked_by_server"))
         assertTrue(controller.uiState.value.insightCards.isEmpty())
+
+        // [P2-2] When a session delete fails to flush (offline/5xx), sync aborts pagination instead of pulling uncleaned merged rows!
+        memoryRepo.deleteSessionCascade("sess_keep", nowMs = 9000L)
+        val failingDeleteApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun deleteGatewaySession(sessionId: String): Boolean = false
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch? {
+                throw AssertionError("fetchMemorySync must not be called while pending session delete failed to flush")
+            }
+        }
+        assertEquals(0, memoryRepo.syncFromGateway(failingDeleteApi))
+
+        // [P2-6] If Gateway SQLite database is recreated with a new vault_id, Android resets cursor to 0 and pulls fresh items!
+        cursorStore.removePendingDeletedSession("sess_keep")
+        cursorStore.setVaultId("vault_old_instance")
+        cursorStore.setCursor(999L)
+        val requestedCursors = mutableListOf<Long>()
+        val recreatedVaultJson = """
+            {
+              "vault_id": "vault_new_instance",
+              "memories": [
+                {
+                  "memory_id": "mem_fresh_vault_1",
+                  "cursor_seq": 1,
+                  "session_id": "sess_fresh",
+                  "contributing_session_ids": ["sess_fresh"],
+                  "category": "knowledge_insight",
+                  "title": "重建库后的新记忆",
+                  "summary": "游标自动归零后成功同步",
+                  "tags": ["GEO"],
+                  "status": "active",
+                  "created_at_ms": 9500,
+                  "updated_at_ms": 9500
+                }
+              ],
+              "cards": [],
+              "next_cursor": 1,
+              "has_more": false
+            }
+        """.trimIndent()
+        val recreatedVaultApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch? {
+                requestedCursors.add(afterCursor)
+                return if (afterCursor > 0L) {
+                    GatewayMemorySyncBatch(vaultId = "vault_new_instance", nextCursor = 1L, hasMore = false)
+                } else {
+                    httpParser.parseMemorySyncBatch(recreatedVaultJson, 0L)
+                }
+            }
+        }
+        val pulledFresh = memoryRepo.syncFromGateway(recreatedVaultApi)
+        assertEquals(1, pulledFresh)
+        assertEquals(listOf(999L, 0L), requestedCursors)
+        assertEquals("vault_new_instance", cursorStore.getVaultId())
+        assertEquals(1L, cursorStore.getCursor())
+        assertNotNull(db.memoryFactDao().getById("mem_fresh_vault_1"))
     }
 }

@@ -149,7 +149,7 @@ class SessionController(
     private val onProactiveAlert: ((String, String) -> Unit)? = null,
     initialInsightCards: List<SecondBrainInsightCard> = emptyList(),
     private val onInsightCardsChanged: ((List<SecondBrainInsightCard>) -> Unit)? = null,
-    private val onMemorySavedReceived: (suspend (SyncedSecondBrainMemory) -> Unit)? = null,
+    private val onMemorySavedReceived: (suspend (SyncedSecondBrainMemory) -> Boolean)? = null,
 ) {
     private val _uiState = MutableStateFlow(LiveSessionUiState(insightCards = initialInsightCards.take(30)))
     val uiState: StateFlow<LiveSessionUiState> = _uiState.asStateFlow()
@@ -1759,8 +1759,9 @@ class SessionController(
                 }
             }
             is GatewayEvent.MemorySavedReceived -> {
-                onMemorySavedReceived?.invoke(event.memory)
-                if (event.memory.status == "active" && event.memory.title.isNotBlank()) {
+                // P3-3: Never display the auto-saved banner if DailyMemoryRepository rejected a locally revoked/deleted memory!
+                val accepted = onMemorySavedReceived?.invoke(event.memory) ?: true
+                if (accepted && event.memory.status == "active" && event.memory.title.isNotBlank()) {
                     _uiState.value = _uiState.value.copy(latestAutoSavedMemory = event.memory)
                 } else if (_uiState.value.latestAutoSavedMemory?.memoryId == event.memory.memoryId) {
                     _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)

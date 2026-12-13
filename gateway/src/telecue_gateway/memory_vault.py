@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from telecue_gateway.ambient import is_trivial_utterance
 from telecue_gateway.domain import AudioTrack, InsightCardEnvelope, Utterance
 
 MemoryCategory = Literal[
@@ -40,6 +42,7 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _MIXED_BOUNDARY_RE = re.compile(r"(?:[a-z0-9]+[\u4e00-\u9fff]|[\u4e00-\u9fff][a-z0-9]+)")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]{2,}")
 _SAFE_FTS_TOKEN_RE = re.compile(r"^[a-z0-9\u4e00-\u9fff]{2,32}$")
+_MAX_CONTRIBUTIONS_PER_MEMORY = 12
 
 
 class MemoryItem(BaseModel):
@@ -93,6 +96,7 @@ class MemoryUpsertOutcome(BaseModel):
 
 
 class MemorySyncBatch(BaseModel):
+    vault_id: str = ""
     memories: list[MemoryItem] = Field(default_factory=list)
     cards: list[SyncedInsightCard] = Field(default_factory=list)
     next_cursor: int = Field(default=0, ge=0)
@@ -121,19 +125,19 @@ def build_cjk_fts_grams(text: str) -> list[str]:
     return deduped
 
 
-def verify_utterance_quote(quote: str, utterance_text: str) -> bool:
-    """Deterministic anti-hallucination check: require verbatim or punctuation-normalized substring."""
+def verify_utterance_quote(quote: str, utterance_text: str, *, min_substantive_chars: int = 4) -> bool:
+    """Deterministic anti-hallucination check requiring substantive non-filler verbatim substring (P1-1)."""
     norm_quote = re.sub(r"\s+", " ", quote).strip().lower()
     norm_text = re.sub(r"\s+", " ", utterance_text).strip().lower()
-    if len(norm_quote) < 2 or not norm_text:
+    if not norm_quote or not norm_text or is_trivial_utterance(norm_quote):
+        return False
+    stripped_quote = re.sub(r"[^\w\u4e00-\u9fff]+", "", norm_quote)
+    stripped_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", norm_text)
+    if len(stripped_quote) < max(2, min_substantive_chars):
         return False
     if norm_quote in norm_text:
         return True
-    stripped_quote = re.sub(r"[^\w\u4e00-\u9fff]+", "", norm_quote)
-    stripped_text = re.sub(r"[^\w\u4e00-\u9fff]+", "", norm_text)
-    if len(stripped_quote) >= 4 and stripped_quote in stripped_text:
-        return True
-    return False
+    return stripped_quote in stripped_text
 
 
 def _single_line(text: str, max_len: int) -> str:
@@ -158,20 +162,28 @@ class MemoryVault:
         self._db_path = str(db_path)
         self._vault_dir = Path(vault_dir) if vault_dir else None
         self._lock = threading.RLock()
+        self._mirror_lock = threading.Lock()
+        self._mirror_hashes: dict[str, str] = {}
         if self._db_path != ":memory:":
             Path(self._db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._vault_id = ""
         self._init_schema()
         if self._vault_dir is not None:
             self._vault_dir.mkdir(parents=True, exist_ok=True)
-            self._sync_markdown_mirror_locked()
+            self.sync_markdown_mirror()
+
+    @property
+    def vault_id(self) -> str:
+        return self._vault_id
 
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA secure_delete=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(
                 """
@@ -180,6 +192,11 @@ class MemoryVault:
                     val INTEGER NOT NULL
                 );
                 INSERT OR IGNORE INTO meta_counters(key, val) VALUES ('sync_cursor', 0);
+
+                CREATE TABLE IF NOT EXISTS meta_kv (
+                    key TEXT PRIMARY KEY,
+                    val TEXT NOT NULL
+                );
 
                 CREATE TABLE IF NOT EXISTS deleted_sessions (
                     session_id TEXT PRIMARY KEY,
@@ -250,6 +267,13 @@ class MemoryVault:
                 CREATE INDEX IF NOT EXISTS idx_insight_cards_session ON insight_cards(session_id);
                 """
             )
+            generated_vid = f"vault_{uuid.uuid4().hex[:16]}"
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta_kv(key, val) VALUES ('vault_id', ?)",
+                (generated_vid,),
+            )
+            row = self._conn.execute("SELECT val FROM meta_kv WHERE key = 'vault_id'").fetchone()
+            self._vault_id = str(row["val"]) if row is not None else generated_vid
             self._conn.commit()
 
     def close(self) -> None:
@@ -260,6 +284,46 @@ class MemoryVault:
         self._conn.execute("UPDATE meta_counters SET val = val + 1 WHERE key = 'sync_cursor'")
         row = self._conn.execute("SELECT val FROM meta_counters WHERE key = 'sync_cursor'").fetchone()
         return int(row["val"]) if row is not None else 1
+
+    def _compact_deleted_storage_locked(self) -> None:
+        """Optimize FTS5 segments and checkpoint WAL so deleted/revoked text does not linger (P3-1)."""
+        try:
+            self._conn.execute("INSERT INTO memory_items_fts(memory_items_fts) VALUES('optimize')")
+        except sqlite3.DatabaseError:
+            pass
+        if self._db_path != ":memory:":
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.DatabaseError:
+                pass
+
+    def _scrub_episode_utterances_locked(
+        self,
+        *,
+        session_ids: set[str],
+        utterance_ids: set[str],
+        now_ms: int,
+    ) -> None:
+        if not session_ids or not utterance_ids:
+            return
+        placeholders = ",".join("?" for _ in session_ids)
+        rows = self._conn.execute(
+            f"SELECT episode_id, transcript_json FROM episodes WHERE session_id IN ({placeholders})",
+            tuple(session_ids),
+        ).fetchall()
+        for erow in rows:
+            ep_id = str(erow["episode_id"])
+            entries = json.loads(erow["transcript_json"] or "[]")
+            kept = [
+                e for e in entries if str(e.get("utterance_id") or "") not in utterance_ids
+            ]
+            if not kept:
+                self._conn.execute("DELETE FROM episodes WHERE episode_id = ?", (ep_id,))
+            elif len(kept) != len(entries):
+                self._conn.execute(
+                    "UPDATE episodes SET utterance_count = ?, transcript_json = ?, updated_at_ms = ? WHERE episode_id = ?",
+                    (len(kept), json.dumps(kept, ensure_ascii=False), now_ms, ep_id),
+                )
 
     def is_session_deleted(self, session_id: str) -> bool:
         clean_sid = session_id.strip()
@@ -437,26 +501,57 @@ class MemoryVault:
         clean_utt_id = source_utterance_id.strip()
         if not clean_sid or not clean_title or not clean_summary:
             return MemoryUpsertOutcome(action="rejected_empty")
+        if self.is_session_deleted(clean_sid):
+            return MemoryUpsertOutcome(action="rejected_deleted_session")
 
         src_utt = episode_utterances.get(clean_utt_id)
         if src_utt is None:
             return MemoryUpsertOutcome(action="rejected_missing_utterance")
 
-        if not verify_utterance_quote(clean_quote, src_utt.text):
+        if is_trivial_utterance(src_utt.text) or not verify_utterance_quote(
+            clean_quote,
+            src_utt.text,
+            min_substantive_chars=4,
+        ):
             return MemoryUpsertOutcome(action="rejected_invalid_quote")
 
         norm_cat = _normalize_category(category)
         is_playback_source = src_utt.track == "playback" or src_utt.speaker == "media"
+        has_owner_mic_engagement = any(
+            u.track == "mic"
+            and u.speaker != "media"
+            and not is_trivial_utterance(u.text)
+            and len(re.sub(r"[^\w\u4e00-\u9fff]+", "", u.text)) >= 4
+            for u in episode_utterances.values()
+        )
+
+        # P1-1: Content-level playback laundering firewall!
+        # Even if the LLM cites a real >=4-char mic utterance, verify that the memory's substantive terms
+        # are grounded in microphone speech rather than laundered from playback/headphone media!
+        mem_grams = set(build_cjk_fts_grams(f"{clean_title} {clean_summary}"))
+        src_grams = set(build_cjk_fts_grams(src_utt.text))
+        all_mic_grams = set(
+            build_cjk_fts_grams(
+                " ".join(
+                    u.text
+                    for u in episode_utterances.values()
+                    if u.track == "mic" and u.speaker != "media" and not is_trivial_utterance(u.text)
+                )
+            )
+        )
+        all_pb_grams = set(
+            build_cjk_fts_grams(
+                " ".join(
+                    u.text
+                    for u in episode_utterances.values()
+                    if u.track == "playback" or u.speaker == "media"
+                )
+            )
+        )
+
         if is_playback_source:
-            # Gate 1: Physical audio track firewall — PLAYBACK media NEVER writes client facts, preferences, or todos!
             if norm_cat in ("client_project", "preference_fact", "action_todo"):
                 return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
-            has_owner_mic_engagement = any(
-                u.track == "mic"
-                and u.speaker != "media"
-                and len(re.sub(r"[\s。，、！？,.!?…]+", "", u.text)) >= 4
-                for u in episode_utterances.values()
-            )
             if not has_owner_mic_engagement:
                 return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
             norm_cat = "media_insight"
@@ -465,7 +560,16 @@ class MemoryVault:
             if not clean_title.startswith(_MEDIA_PREFIX.strip()):
                 clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
         else:
-            effective_track = "mic"
+            if all_pb_grams:
+                pb_exclusive_overlap = len((mem_grams & all_pb_grams) - all_mic_grams)
+                mic_overlap = len(mem_grams & all_mic_grams)
+                if pb_exclusive_overlap > 0 and pb_exclusive_overlap >= mic_overlap:
+                    if norm_cat in ("client_project", "preference_fact", "action_todo"):
+                        return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
+                    norm_cat = "media_insight"
+            if norm_cat != "media_insight" and mem_grams and not (mem_grams & src_grams):
+                return MemoryUpsertOutcome(action="rejected_invalid_quote")
+            effective_track = "playback" if norm_cat == "media_insight" else "mic"
             trust_level = "external_unverified" if norm_cat == "media_insight" else "session_memory"
             if norm_cat == "media_insight" and not clean_title.startswith(_MEDIA_PREFIX.strip()):
                 clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
@@ -486,6 +590,7 @@ class MemoryVault:
             source_utterance_id=clean_utt_id,
             source_quote=clean_quote,
             trust_level=trust_level,
+            allow_cross_session_merge=True,
             now_ms=now_ms,
         )
 
@@ -501,7 +606,7 @@ class MemoryVault:
         recent_utterances: list[Utterance],
         now_ms: int | None = None,
     ) -> MemoryItem | None:
-        """Persist explicit Owner-tapped '记为知识' card into unified FTS5 store & Markdown vault."""
+        """Persist explicit Owner-tapped '记为知识' card isolated to its session with strict media tagging (P2-1/P2-3)."""
         clean_sid = session_id.strip() or "knowledge_inbox"
         clean_title = _single_line(title, 96)
         full_summary = summary.strip()
@@ -514,17 +619,36 @@ class MemoryVault:
             return None
 
         non_empty_utts = [u for u in recent_utterances if u.text.strip()]
-        all_playback = bool(non_empty_utts) and all(
-            u.track == "playback" or u.speaker == "media" for u in non_empty_utts
+        substantive_mic_utts = [
+            u
+            for u in non_empty_utts
+            if u.track == "mic" and u.speaker != "media" and not is_trivial_utterance(u.text)
+        ]
+        pb_utts = [u for u in non_empty_utts if u.track == "playback" or u.speaker == "media"]
+
+        # P2-1: Trivial mic fillers ("嗯") must NEVER launder playback media notes into session_memory!
+        note_grams = set(build_cjk_fts_grams(f"{clean_title} {clean_summary} {source_excerpt}"))
+        mic_grams = set(build_cjk_fts_grams(" ".join(u.text for u in substantive_mic_utts)))
+        pb_grams = set(build_cjk_fts_grams(" ".join(u.text for u in pb_utts)))
+        pb_dominated = bool(pb_utts) and (
+            not substantive_mic_utts
+            or len((note_grams & pb_grams) - mic_grams) > len(note_grams & mic_grams)
         )
-        effective_track: AudioTrack = "playback" if all_playback else "mic"
-        category: MemoryCategory = "media_insight" if all_playback else "knowledge_insight"
-        trust_level: MemoryTrustLevel = "external_unverified" if all_playback else "session_memory"
-        if all_playback and not clean_title.startswith(_MEDIA_PREFIX.strip()):
+
+        effective_track: AudioTrack = "playback" if pb_dominated else "mic"
+        category: MemoryCategory = "media_insight" if pb_dominated else "knowledge_insight"
+        trust_level: MemoryTrustLevel = "external_unverified" if pb_dominated else "session_memory"
+        if pb_dominated and not clean_title.startswith(_MEDIA_PREFIX.strip()):
             clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
 
-        last_utt_id = non_empty_utts[-1].utterance_id if non_empty_utts else "manual_note"
+        last_utt_id = (
+            (pb_utts[-1].utterance_id if pb_dominated and pb_utts else None)
+            or (substantive_mic_utts[-1].utterance_id if substantive_mic_utts else None)
+            or (non_empty_utts[-1].utterance_id if non_empty_utts else "manual_note")
+        )
         clean_tags = [_single_line(t, 28) for t in tags if _single_line(t, 28)][:6]
+        # P2-3: Manual knowledge cards only deduplicate within the SAME session_id so per-session
+        # undo/delete on Android never revokes or orphans another session's memory!
         outcome = self._persist_validated_memory(
             session_id=clean_sid,
             category=category,
@@ -535,6 +659,7 @@ class MemoryVault:
             source_utterance_id=last_utt_id,
             source_quote=_single_line(source_excerpt, 220),
             trust_level=trust_level,
+            allow_cross_session_merge=False,
             now_ms=now_ms,
         )
         return outcome.item
@@ -551,32 +676,46 @@ class MemoryVault:
         source_utterance_id: str,
         source_quote: str,
         trust_level: MemoryTrustLevel,
+        allow_cross_session_merge: bool,
         now_ms: int | None,
     ) -> MemoryUpsertOutcome:
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        needs_mirror = False
+        result_outcome: MemoryUpsertOutcome
+
         with self._lock:
             if self.is_session_deleted(session_id):
                 return MemoryUpsertOutcome(action="rejected_deleted_session")
 
-            candidates, _dt = self.search(f"{title} {summary}", limit=5, category=category)
+            candidates, _dt = self.search(f"{title} {summary}", limit=6, category=category)
             new_gram_set = set(build_cjk_fts_grams(f"{title} {summary}"))
             norm_new_title = re.sub(r"[^\w\u4e00-\u9fff]+", "", title.lower())
             norm_new_summary = re.sub(r"[^\w\u4e00-\u9fff]+", "", summary.lower())
 
+            matched_outcome: MemoryUpsertOutcome | None = None
             for cand in candidates:
                 if cand.source_track != source_track or cand.status != "active":
+                    continue
+                if not allow_cross_session_merge and cand.contributing_session_ids != [session_id]:
                     continue
                 cand_gram_set = set(build_cjk_fts_grams(f"{cand.title} {cand.summary}"))
                 jaccard = len(new_gram_set & cand_gram_set) / max(1, len(new_gram_set | cand_gram_set))
                 norm_cand_title = re.sub(r"[^\w\u4e00-\u9fff]+", "", cand.title.lower())
                 norm_cand_summary = re.sub(r"[^\w\u4e00-\u9fff]+", "", cand.summary.lower())
 
-                if norm_new_summary and (
+                is_duplicate_text = bool(norm_new_summary) and (
                     norm_new_summary in norm_cand_summary or jaccard >= 0.84
-                ):
-                    return MemoryUpsertOutcome(action="noop_duplicate", item=cand)
+                )
+                is_same_topic = (norm_new_title and norm_new_title == norm_cand_title) or jaccard >= 0.35
 
-                if (norm_new_title and norm_new_title == norm_cand_title) or jaccard >= 0.35:
+                # P1-2: Only treat duplicate text as a zero-write NOOP if this session is ALREADY recorded
+                # in contributing_session_ids! If a second session independently states the same fact,
+                # record its contribution so deleting the first session never erases the second session's memory!
+                if is_duplicate_text and session_id in cand.contributing_session_ids:
+                    matched_outcome = MemoryUpsertOutcome(action="noop_duplicate", item=cand)
+                    break
+
+                if is_duplicate_text or is_same_topic:
                     row = self._conn.execute(
                         "SELECT rowid, * FROM memory_items WHERE memory_id = ?",
                         (cand.memory_id,),
@@ -584,7 +723,7 @@ class MemoryVault:
                     if row is None:
                         break
                     rowid = int(row["rowid"])
-                    contribs = json.loads(row["contributions_json"] or "[]")
+                    contribs = list(json.loads(row["contributions_json"] or "[]"))
                     contribs.append(
                         {
                             "session_id": session_id,
@@ -596,6 +735,8 @@ class MemoryVault:
                             "ts_ms": ts_ms,
                         }
                     )
+                    if len(contribs) > _MAX_CONTRIBUTIONS_PER_MEMORY:
+                        contribs = contribs[-_MAX_CONTRIBUTIONS_PER_MEMORY:]
                     item = self._rebuild_and_update_memory_from_contributions_locked(
                         rowid=rowid,
                         memory_id=cand.memory_id,
@@ -607,79 +748,89 @@ class MemoryVault:
                         contributions=contribs,
                     )
                     self._conn.commit()
-                    self._sync_markdown_mirror_locked()
-                    return MemoryUpsertOutcome(action="merged", item=item)
+                    needs_mirror = True
+                    matched_outcome = MemoryUpsertOutcome(action="merged", item=item)
+                    break
 
-            memory_id = f"mem_{uuid.uuid4().hex[:12]}"
-            cursor_seq = self._next_cursor_locked()
-            contributions = [
-                {
-                    "session_id": session_id,
-                    "title": title,
-                    "summary": summary,
-                    "tags": tags,
-                    "source_utterance_id": source_utterance_id,
-                    "source_quote": source_quote,
-                    "ts_ms": ts_ms,
-                }
-            ]
-            grams_str = " ".join(build_cjk_fts_grams(f"{title} {summary} {' '.join(tags)}"))
-            utt_ids = [source_utterance_id] if source_utterance_id else []
-            cur = self._conn.execute(
-                """
-                INSERT INTO memory_items(
-                    memory_id, cursor_seq, session_id, contributing_sessions_json, contributions_json,
-                    category, title, summary, tags_json, source_track, source_utterance_ids_json,
-                    source_quote, trust_level, status, grams, created_at_ms, updated_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-                """,
-                (
-                    memory_id,
-                    cursor_seq,
-                    session_id,
-                    json.dumps([session_id], ensure_ascii=False),
-                    json.dumps(contributions, ensure_ascii=False),
-                    category,
-                    title,
-                    summary,
-                    json.dumps(tags, ensure_ascii=False),
-                    source_track,
-                    json.dumps(utt_ids, ensure_ascii=False),
-                    source_quote,
-                    trust_level,
-                    grams_str,
-                    ts_ms,
-                    ts_ms,
-                ),
-            )
-            rowid = int(cur.lastrowid or 0)
-            self._conn.execute(
-                """
-                INSERT INTO memory_items_fts(rowid, memory_id, title, summary, tags, grams)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (rowid, memory_id, title, summary, " ".join(tags), grams_str),
-            )
-            self._conn.commit()
-            self._sync_markdown_mirror_locked()
-            inserted = MemoryItem(
-                memory_id=memory_id,
-                cursor_seq=cursor_seq,
-                session_id=session_id,
-                contributing_session_ids=[session_id],
-                category=category,
-                title=title,
-                summary=summary,
-                tags=tags,
-                source_track=source_track,
-                source_utterance_ids=utt_ids,
-                source_quote=source_quote,
-                trust_level=trust_level,
-                status="active",
-                created_at_ms=ts_ms,
-                updated_at_ms=ts_ms,
-            )
-            return MemoryUpsertOutcome(action="inserted", item=inserted)
+            if matched_outcome is not None:
+                result_outcome = matched_outcome
+            else:
+                memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+                cursor_seq = self._next_cursor_locked()
+                contributions = [
+                    {
+                        "session_id": session_id,
+                        "title": title,
+                        "summary": summary,
+                        "tags": tags,
+                        "source_utterance_id": source_utterance_id,
+                        "source_quote": source_quote,
+                        "ts_ms": ts_ms,
+                    }
+                ]
+                grams_str = " ".join(build_cjk_fts_grams(f"{title} {summary} {' '.join(tags)}"))
+                utt_ids = [source_utterance_id] if source_utterance_id else []
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO memory_items(
+                        memory_id, cursor_seq, session_id, contributing_sessions_json, contributions_json,
+                        category, title, summary, tags_json, source_track, source_utterance_ids_json,
+                        source_quote, trust_level, status, grams, created_at_ms, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    """,
+                    (
+                        memory_id,
+                        cursor_seq,
+                        session_id,
+                        json.dumps([session_id], ensure_ascii=False),
+                        json.dumps(contributions, ensure_ascii=False),
+                        category,
+                        title,
+                        summary,
+                        json.dumps(tags, ensure_ascii=False),
+                        source_track,
+                        json.dumps(utt_ids, ensure_ascii=False),
+                        source_quote,
+                        trust_level,
+                        grams_str,
+                        ts_ms,
+                        ts_ms,
+                    ),
+                )
+                rowid = int(cur.lastrowid or 0)
+                self._conn.execute(
+                    """
+                    INSERT INTO memory_items_fts(rowid, memory_id, title, summary, tags, grams)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (rowid, memory_id, title, summary, " ".join(tags), grams_str),
+                )
+                self._conn.commit()
+                needs_mirror = True
+                result_outcome = MemoryUpsertOutcome(
+                    action="inserted",
+                    item=MemoryItem(
+                        memory_id=memory_id,
+                        cursor_seq=cursor_seq,
+                        session_id=session_id,
+                        contributing_session_ids=[session_id],
+                        category=category,
+                        title=title,
+                        summary=summary,
+                        tags=tags,
+                        source_track=source_track,
+                        source_utterance_ids=utt_ids,
+                        source_quote=source_quote,
+                        trust_level=trust_level,
+                        status="active",
+                        created_at_ms=ts_ms,
+                        updated_at_ms=ts_ms,
+                    ),
+                )
+
+        if needs_mirror:
+            self.sync_markdown_mirror()
+        return result_outcome
 
     def _rebuild_and_update_memory_from_contributions_locked(
         self,
@@ -693,37 +844,48 @@ class MemoryVault:
         updated_at_ms: int,
         contributions: list[dict[str, Any]],
     ) -> MemoryItem:
-        primary_sid = str(contributions[0]["session_id"])
-        session_ids = list(dict.fromkeys(str(c["session_id"]) for c in contributions if c.get("session_id")))
-        primary_title = _single_line(str(contributions[0].get("title") or "第二大脑记忆"), 96)
+        bounded = contributions[-_MAX_CONTRIBUTIONS_PER_MEMORY:]
+        primary_sid = str(bounded[0]["session_id"])
+        session_ids = list(dict.fromkeys(str(c["session_id"]) for c in bounded if c.get("session_id")))
+        primary_title = _single_line(str(bounded[0].get("title") or "第二大脑记忆"), 96)
 
-        summaries: list[str] = []
+        # P3-4: Build summary preserving latest distinct contributions so recent updates are never truncated off!
+        distinct_recent: list[str] = []
         seen_norm: list[str] = []
-        for c in contributions:
-            s = _single_line(str(c.get("summary") or ""), 360)
+        for c in reversed(bounded):
+            s = _single_line(str(c.get("summary") or ""), 240)
             norm_s = re.sub(r"[^\w\u4e00-\u9fff]+", "", s.lower())
             if s and norm_s and not any(norm_s in prev for prev in seen_norm):
-                summaries.append(s)
+                distinct_recent.append(s)
                 seen_norm.append(norm_s)
-        merged_summary = _single_line("；".join(summaries), 480)
+        distinct_chronological = list(reversed(distinct_recent))
+        chosen: list[str] = []
+        char_budget = 0
+        for s in reversed(distinct_chronological):
+            extra = len(s) + (1 if chosen else 0)
+            if chosen and (char_budget + extra) > 480:
+                continue
+            chosen.append(s)
+            char_budget += extra
+        merged_summary = _single_line("；".join(reversed(chosen)), 480)
 
         merged_tags: list[str] = []
-        for c in contributions:
+        for c in reversed(bounded):
             for t in c.get("tags") or []:
                 ct = _single_line(str(t), 28)
                 if ct and ct not in merged_tags:
                     merged_tags.append(ct)
-        merged_tags = merged_tags[:8]
+        merged_tags = list(reversed(merged_tags[:8]))
 
         utt_ids = list(
             dict.fromkeys(
                 str(c.get("source_utterance_id") or "").strip()
-                for c in contributions
+                for c in bounded
                 if str(c.get("source_utterance_id") or "").strip()
             )
-        )[:12]
+        )[-12:]
         latest_quote = ""
-        for c in reversed(contributions):
+        for c in reversed(bounded):
             q = _single_line(str(c.get("source_quote") or ""), 220)
             if q:
                 latest_quote = q
@@ -752,7 +914,7 @@ class MemoryVault:
                 cursor_seq,
                 primary_sid,
                 json.dumps(session_ids, ensure_ascii=False),
-                json.dumps(contributions, ensure_ascii=False),
+                json.dumps(bounded, ensure_ascii=False),
                 primary_title,
                 merged_summary,
                 json.dumps(merged_tags, ensure_ascii=False),
@@ -790,11 +952,14 @@ class MemoryVault:
         )
 
     def revoke_memory(self, memory_id: str, *, now_ms: int | None = None) -> MemoryItem | None:
-        """One-tap undo/revoke: wipes text, drops from FTS5 recall, bumps sync cursor, and updates Markdown."""
+        """One-tap undo/revoke: wipes text + episode quote, drops from FTS5, compacts WAL, updates Markdown."""
         clean_id = memory_id.strip()
         if not clean_id:
             return None
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        needs_mirror = False
+        result: MemoryItem | None = None
+
         with self._lock:
             row = self._conn.execute(
                 "SELECT rowid, * FROM memory_items WHERE memory_id = ?",
@@ -805,12 +970,19 @@ class MemoryVault:
             if row["status"] == "revoked":
                 return self._row_to_memory_item(row)
             rowid = int(row["rowid"])
+            sids = set(json.loads(row["contributing_sessions_json"] or "[]"))
+            if row["session_id"]:
+                sids.add(str(row["session_id"]))
+            utt_ids = set(json.loads(row["source_utterance_ids_json"] or "[]"))
+            self._scrub_episode_utterances_locked(session_ids=sids, utterance_ids=utt_ids, now_ms=ts_ms)
+
             cursor_seq = self._next_cursor_locked()
             self._conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?", (rowid,))
             self._conn.execute(
                 """
                 UPDATE memory_items
                 SET cursor_seq = ?,
+                    contributing_sessions_json = '[]',
                     contributions_json = '[]',
                     title = '',
                     summary = '',
@@ -824,13 +996,18 @@ class MemoryVault:
                 """,
                 (cursor_seq, ts_ms, clean_id),
             )
+            self._compact_deleted_storage_locked()
             self._conn.commit()
-            self._sync_markdown_mirror_locked()
+            needs_mirror = True
             updated = self._conn.execute(
                 "SELECT * FROM memory_items WHERE memory_id = ?",
                 (clean_id,),
             ).fetchone()
-            return self._row_to_memory_item(updated) if updated is not None else None
+            result = self._row_to_memory_item(updated) if updated is not None else None
+
+        if needs_mirror:
+            self.sync_markdown_mirror()
+        return result
 
     def record_insight_card(
         self,
@@ -983,8 +1160,10 @@ class MemoryVault:
                 )
                 revoked_cards += 1
 
+            self._compact_deleted_storage_locked()
             self._conn.commit()
-            self._sync_markdown_mirror_locked()
+
+        self.sync_markdown_mirror()
         return {
             "revoked_memories": revoked_memories,
             "updated_memories": updated_memories,
@@ -1031,6 +1210,7 @@ class MemoryVault:
             cards = [obj for _seq, kind, obj in page if kind == "card"]
             next_cursor = page[-1][0] if page else safe_after
             return MemorySyncBatch(
+                vault_id=self._vault_id,
                 memories=memories,
                 cards=cards,
                 next_cursor=next_cursor,
@@ -1079,71 +1259,89 @@ class MemoryVault:
             updated_at_ms=int(row["updated_at_ms"]),
         )
 
-    def _sync_markdown_mirror_locked(self) -> None:
+    def sync_markdown_mirror(self) -> None:
+        """Snapshot active memories under DB lock, then perform content-diffed disk writes outside DB lock (P2-4)."""
         if self._vault_dir is None:
             return
-        rows = self._conn.execute(
-            """
-            SELECT * FROM memory_items
-            WHERE status = 'active'
-            ORDER BY updated_at_ms DESC, cursor_seq DESC
-            """
-        ).fetchall()
-        active_items = [self._row_to_memory_item(r) for r in rows]
-        now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with self._mirror_lock:
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM memory_items
+                    WHERE status = 'active'
+                    ORDER BY updated_at_ms DESC, cursor_seq DESC
+                    """
+                ).fetchall()
+                active_items = [self._row_to_memory_item(r) for r in rows]
 
-        daily_dir = self._vault_dir / "daily"
-        daily_dir.mkdir(parents=True, exist_ok=True)
+            daily_dir = self._vault_dir / "daily"
+            daily_dir.mkdir(parents=True, exist_ok=True)
 
-        by_date: dict[str, list[MemoryItem]] = {}
-        for item in active_items:
-            dt = datetime.fromtimestamp(max(0, item.updated_at_ms) / 1000.0, tz=timezone.utc).astimezone()
-            date_key = dt.strftime("%Y-%m-%d")
-            by_date.setdefault(date_key, []).append(item)
+            by_date: dict[str, list[MemoryItem]] = {}
+            for item in active_items:
+                dt = datetime.fromtimestamp(max(0, item.updated_at_ms) / 1000.0, tz=timezone.utc).astimezone()
+                date_key = dt.strftime("%Y-%m-%d")
+                by_date.setdefault(date_key, []).append(item)
 
-        # Remove stale daily markdown files whose memories were all revoked/deleted!
-        for existing_md in daily_dir.glob("*.md"):
-            if existing_md.stem not in by_date:
-                try:
-                    existing_md.unlink()
-                except OSError:
-                    pass
+            for existing_md in daily_dir.glob("*.md"):
+                if existing_md.stem not in by_date:
+                    self._mirror_hashes.pop(str(existing_md), None)
+                    try:
+                        existing_md.unlink()
+                    except OSError:
+                        pass
 
-        for date_key, day_items in by_date.items():
-            content = self._render_markdown_doc(
-                vault_view=f"daily:{date_key}",
-                heading=f"Telecue 第二大脑每日记忆 · {date_key}",
-                updated_iso=now_iso,
-                items=day_items,
-            )
-            self._atomic_write_text(daily_dir / f"{date_key}.md", content)
+            for date_key, day_items in by_date.items():
+                latest_ts = max((m.updated_at_ms for m in day_items), default=0)
+                ts_iso = datetime.fromtimestamp(max(0, latest_ts) / 1000.0, tz=timezone.utc).astimezone().isoformat(
+                    timespec="seconds"
+                )
+                content = self._render_markdown_doc(
+                    vault_view=f"daily:{date_key}",
+                    heading=f"Telecue 第二大脑每日记忆 · {date_key}",
+                    updated_iso=ts_iso,
+                    items=day_items,
+                )
+                self._write_if_changed(daily_dir / f"{date_key}.md", content)
 
-        thematic_views: list[tuple[str, str, tuple[MemoryCategory, ...]]] = [
-            (
-                "clients_and_projects.md",
-                "客户与项目记忆（AI 改造 / 独立站 / GEO）",
-                ("client_project",),
-            ),
-            (
-                "knowledge_and_media.md",
-                "行业新知与媒体认知提炼",
-                ("knowledge_insight", "media_insight"),
-            ),
-            (
-                "todos_and_preferences.md",
-                "待跟进线索与个人方法论偏好",
-                ("action_todo", "preference_fact"),
-            ),
-        ]
-        for filename, heading, cats in thematic_views:
-            subset = [m for m in active_items if m.category in cats]
-            content = self._render_markdown_doc(
-                vault_view=filename[:-3],
-                heading=f"Telecue 第二大脑 · {heading}",
-                updated_iso=now_iso,
-                items=subset,
-            )
-            self._atomic_write_text(self._vault_dir / filename, content)
+            thematic_views: list[tuple[str, str, tuple[MemoryCategory, ...]]] = [
+                (
+                    "clients_and_projects.md",
+                    "客户与项目记忆（AI 改造 / 独立站 / GEO）",
+                    ("client_project",),
+                ),
+                (
+                    "knowledge_and_media.md",
+                    "行业新知与媒体认知提炼",
+                    ("knowledge_insight", "media_insight"),
+                ),
+                (
+                    "todos_and_preferences.md",
+                    "待跟进线索与个人方法论偏好",
+                    ("action_todo", "preference_fact"),
+                ),
+            ]
+            for filename, heading, cats in thematic_views:
+                subset = [m for m in active_items if m.category in cats]
+                latest_ts = max((m.updated_at_ms for m in subset), default=0)
+                ts_iso = datetime.fromtimestamp(max(0, latest_ts) / 1000.0, tz=timezone.utc).astimezone().isoformat(
+                    timespec="seconds"
+                )
+                content = self._render_markdown_doc(
+                    vault_view=filename[:-3],
+                    heading=f"Telecue 第二大脑 · {heading}",
+                    updated_iso=ts_iso,
+                    items=subset,
+                )
+                self._write_if_changed(self._vault_dir / filename, content)
+
+    def _write_if_changed(self, target: Path, content: str) -> None:
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        key = str(target)
+        if self._mirror_hashes.get(key) == digest and target.exists():
+            return
+        self._atomic_write_text(target, content)
+        self._mirror_hashes[key] = digest
 
     @staticmethod
     def _render_markdown_doc(

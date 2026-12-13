@@ -817,7 +817,9 @@ class AttentionRouter:
                 channel=channel,
             )
         if self._record_insight_card is not None:
-            self._record_insight_card(card)
+            res = self._record_insight_card(card)
+            if asyncio.iscoroutine(res):
+                await res
         self._logger.log(
             "insight_card_emitted",
             session_id=turn.session_id,

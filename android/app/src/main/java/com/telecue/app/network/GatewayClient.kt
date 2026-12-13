@@ -162,6 +162,7 @@ data class SyncedInsightCardDelta(
 )
 
 data class GatewayMemorySyncBatch(
+    val vaultId: String = "",
     val memories: List<SyncedSecondBrainMemory> = emptyList(),
     val cards: List<SyncedInsightCardDelta> = emptyList(),
     val nextCursor: Long = 0L,

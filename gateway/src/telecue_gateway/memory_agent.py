@@ -226,7 +226,7 @@ class MemoryArchivalService:
         logger: PrivacySafeLogger | None = None,
         max_concurrency: int = 2,
         max_agent_steps: int = 2,
-        job_timeout_sec: float = 25.0,
+        job_timeout_sec: float = 35.0,
         clock_ms: Callable[[], int] | None = None,
     ) -> None:
         self._vault = vault
@@ -311,7 +311,8 @@ class MemoryArchivalService:
             if self._vault.is_session_deleted(session_id):
                 return []
             episode_id = f"ep_{session_id}_{topic_epoch}_{uuid.uuid4().hex[:8]}"
-            self._vault.record_episode(
+            await asyncio.to_thread(
+                self._vault.record_episode,
                 episode_id=episode_id,
                 session_id=session_id,
                 topic_epoch=topic_epoch,
@@ -407,7 +408,8 @@ class MemoryArchivalService:
                                     if isinstance(raw_tags, list)
                                     else []
                                 )
-                                outcome = self._vault.upsert_from_agent(
+                                outcome = await asyncio.to_thread(
+                                    self._vault.upsert_from_agent,
                                     session_id=session_id,
                                     category=str(args.get("category") or "knowledge_insight"),
                                     title=str(args.get("title") or ""),

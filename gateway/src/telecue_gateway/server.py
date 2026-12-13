@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import FastAPI
 
 from telecue_gateway.app import create_app
@@ -77,15 +79,33 @@ def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
         slow_summary_provider = _OpenAISlowSummaryAdapter(slow_tool_llm)
         slow_health_url = cfg.slow_llm_base_url
 
+    gateway_root = Path(__file__).resolve().parents[2]
+    raw_db = (cfg.memory_db_path or "").strip()
+    if not raw_db or raw_db == ":memory:":
+        resolved_db: str | Path = ":memory:"
+    else:
+        db_candidate = Path(raw_db).expanduser()
+        resolved_db = db_candidate if db_candidate.is_absolute() else (gateway_root / db_candidate)
+
+    raw_vault = (cfg.memory_vault_dir or "").strip()
+    if not raw_vault or resolved_db == ":memory:":
+        resolved_vault: Path | None = None
+    else:
+        vault_candidate = Path(raw_vault).expanduser()
+        resolved_vault = vault_candidate if vault_candidate.is_absolute() else (gateway_root / vault_candidate)
+
     vault = MemoryVault(
-        db_path=cfg.memory_db_path or ":memory:",
-        vault_dir=cfg.memory_vault_dir or None,
+        db_path=resolved_db,
+        vault_dir=resolved_vault,
     )
+    # P2-5: Isolate Memory Agent circuit breaker from live slow-summary/deep-assist breaker,
+    # and never spill background transcripts onto the latency-critical fast_tool_llm when slow_tool_llm is configured!
+    memory_agent_breaker = SlowChannelCircuitBreaker()
     memory_agent_model = (
         OpenAIMemoryAgentModel(
             slow_provider=slow_tool_llm,
-            fast_provider=fast_tool_llm,
-            circuit_breaker=breaker,
+            fast_provider=None if slow_tool_llm is not None else fast_tool_llm,
+            circuit_breaker=memory_agent_breaker,
         )
         if (slow_tool_llm is not None or fast_tool_llm is not None)
         else None

@@ -391,6 +391,7 @@ class OkHttpReviewGatewayApi(
         } ?: emptyList()
 
         return GatewayMemorySyncBatch(
+            vaultId = root["vault_id"]?.jsonPrimitive?.content.orEmpty(),
             memories = memories,
             cards = cards,
             nextCursor = root["next_cursor"]?.jsonPrimitive?.longOrNull ?: fallbackCursor,

@@ -614,3 +614,171 @@ async def test_openai_compatible_provider_complete_tool_calls_wire_contract() ->
     assert captured_body["tool_choice"] == "auto"
     assert captured_body["tools"][0]["function"]["name"] == "search_memory"
     assert msg["tool_calls"][0]["function"]["name"] == "search_memory"
+
+
+def test_r1_review_regressions_p1_1_media_laundering_p1_2_cross_session_dup_and_p2_1_p2_3_manual_notes(
+    tmp_path: Path,
+) -> None:
+    vault = MemoryVault(db_path=tmp_path / "r1.db", vault_dir=tmp_path / "r1_vault")
+
+    # [P1-1] Filler or 2-char mic quote MUST NOT launder playback media facts into client_project/session_memory!
+    m1_filler = Utterance(
+        utterance_id="m1",
+        session_id="sess_a",
+        text="嗯我们今天先看看吧",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1200,
+    )
+    p1_media = Utterance(
+        utterance_id="p1",
+        session_id="sess_a",
+        text="某某公司预算五十万要做GEO优化与独立站流量投放",
+        speaker="media",
+        track="playback",
+        start_ms=1500,
+        end_ms=5000,
+    )
+    short_quote_bypass = vault.upsert_from_agent(
+        session_id="sess_a",
+        category="client_project",
+        title="某某公司GEO预算",
+        summary="某某公司预算五十万要做GEO优化",
+        tags=["GEO"],
+        source_utterance_id="m1",
+        source_quote="我们",
+        episode_utterances={"m1": m1_filler, "p1": p1_media},
+    )
+    assert short_quote_bypass.action == "rejected_invalid_quote"
+
+    long_filler_quote_laundering = vault.upsert_from_agent(
+        session_id="sess_a",
+        category="client_project",
+        title="某某公司GEO预算",
+        summary="某某公司预算五十万要做GEO优化与独立站流量投放",
+        tags=["GEO"],
+        source_utterance_id="m1",
+        source_quote="我们今天先看看",
+        episode_utterances={"m1": m1_filler, "p1": p1_media},
+    )
+    assert long_filler_quote_laundering.action == "rejected_playback_track_isolation"
+
+    # [P1-2] Cross-session identical statement MUST record Session B's contribution so deleting Session A preserves B!
+    u_a = Utterance(
+        utterance_id="ua_1",
+        session_id="sess_a",
+        text="张总外贸工厂需要搭建独立站提升B2B询盘转化率",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=3000,
+    )
+    u_b = Utterance(
+        utterance_id="ub_1",
+        session_id="sess_b",
+        text="张总外贸工厂需要搭建独立站提升B2B询盘转化率",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=3000,
+    )
+    ins_a = vault.upsert_from_agent(
+        session_id="sess_a",
+        category="client_project",
+        title="张总外贸工厂独立站项目",
+        summary="张总外贸工厂需要搭建独立站提升B2B询盘转化率",
+        tags=["独立站"],
+        source_utterance_id="ua_1",
+        source_quote="张总外贸工厂需要搭建独立站",
+        episode_utterances={"ua_1": u_a},
+    )
+    assert ins_a.action == "inserted"
+    # Same session repeating identical text is still a zero-churn noop_duplicate
+    same_sess_dup = vault.upsert_from_agent(
+        session_id="sess_a",
+        category="client_project",
+        title="张总外贸工厂独立站项目",
+        summary="张总外贸工厂需要搭建独立站提升B2B询盘转化率",
+        tags=["独立站"],
+        source_utterance_id="ua_1",
+        source_quote="张总外贸工厂需要搭建独立站",
+        episode_utterances={"ua_1": u_a},
+    )
+    assert same_sess_dup.action == "noop_duplicate"
+
+    # Second session stating identical fact appends contribution (`merged`)
+    cross_sess_dup = vault.upsert_from_agent(
+        session_id="sess_b",
+        category="client_project",
+        title="张总外贸工厂独立站项目",
+        summary="张总外贸工厂需要搭建独立站提升B2B询盘转化率",
+        tags=["独立站"],
+        source_utterance_id="ub_1",
+        source_quote="张总外贸工厂需要搭建独立站",
+        episode_utterances={"ub_1": u_b},
+    )
+    assert cross_sess_dup.action == "merged"
+    assert cross_sess_dup.item is not None
+    assert set(cross_sess_dup.item.contributing_session_ids) == {"sess_a", "sess_b"}
+
+    vault.delete_session("sess_a")
+    surviving = vault.list_active_memories(category="client_project")
+    assert len(surviving) == 1
+    assert surviving[0].contributing_session_ids == ["sess_b"]
+    assert "张总外贸工厂" in surviving[0].summary
+
+    # [P2-1] & [P2-3] Manual "记为知识" ignores trivial mic "嗯" when media dominates, and isolates IDs per session!
+    note_media = vault.save_manual_knowledge_note(
+        session_id="sess_note_1",
+        title="AI代理重塑搜索流量分配",
+        summary="AI代理将重塑搜索流量分配与品牌GEO可见度权重",
+        key_points=["结构化事实引用"],
+        tags=["GEO"],
+        source_excerpt="AI代理将重塑搜索流量分配",
+        recent_utterances=[
+            Utterance(utterance_id="m_ack", session_id="sess_note_1", text="嗯", speaker="owner", track="mic", start_ms=0, end_ms=300),
+            Utterance(
+                utterance_id="pb_note",
+                session_id="sess_note_1",
+                text="AI代理将重塑搜索流量分配与品牌GEO可见度权重",
+                speaker="media",
+                track="playback",
+                start_ms=400,
+                end_ms=3500,
+            ),
+        ],
+    )
+    assert note_media is not None
+    assert note_media.category == "media_insight"
+    assert note_media.source_track == "playback"
+    assert note_media.trust_level == "external_unverified"
+    assert note_media.title.startswith("[来源：耳机媒体]")
+
+    note_other_session = vault.save_manual_knowledge_note(
+        session_id="sess_note_2",
+        title="AI代理重塑搜索流量分配",
+        summary="AI代理将重塑搜索流量分配与品牌GEO可见度权重",
+        key_points=["结构化事实引用"],
+        tags=["GEO"],
+        source_excerpt="AI代理将重塑搜索流量分配",
+        recent_utterances=[
+            Utterance(
+                utterance_id="pb_note_2",
+                session_id="sess_note_2",
+                text="AI代理将重塑搜索流量分配与品牌GEO可见度权重",
+                speaker="media",
+                track="playback",
+                start_ms=0,
+                end_ms=3000,
+            ),
+        ],
+    )
+    assert note_other_session is not None
+    assert note_other_session.memory_id != note_media.memory_id
+
+    # [P2-6] Sync batch carries persistent vault_id
+    sync_batch = vault.sync_changes(after_cursor=0)
+    assert sync_batch.vault_id.startswith("vault_")
+    vault.close()
+
