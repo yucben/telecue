@@ -12,6 +12,13 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from telecue_gateway.ambient import (
+    AttentionRouter,
+    DualTrackAckTracker,
+    EpisodeBuffer,
+    SemanticTurn,
+    TurnAggregator,
+)
 from telecue_gateway.config import SlowChannelCircuitBreaker
 from telecue_gateway.deep_pipeline import (
     AsyncDeepPipeline,
@@ -20,6 +27,7 @@ from telecue_gateway.deep_pipeline import (
     SearchTool,
 )
 from telecue_gateway.domain import (
+    AudioTrack,
     CueGenerationRequest,
     DeepAssistRequest,
     DeepAssistResponse,
@@ -94,6 +102,7 @@ def create_app(
     evidence_retriever: EvidenceRetriever | None = None,
     search_tool: SearchTool | None = None,
     deep_reasoner: DeepReasoner | None = None,
+    ambient_settle_ms: int = 650,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -370,12 +379,69 @@ def create_app(
         session_end_requested = False
         handshake_completed = False
         protocol_version = 1
+        ambient_auto_enabled = False
         stream_epoch = 0
         last_forwarded_seq = 0
         last_acked_seq = 0
         audio_gap_count = 0
         reported_gap_seqs: set[int] = set()
         audio_write_queue: asyncio.Queue[DecodedAudioFrame | None] = asyncio.Queue(maxsize=32)
+        ack_tracker = DualTrackAckTracker()
+        last_capture_wall_by_track: dict[AudioTrack, int] = {"mic": 0, "playback": 0}
+        playback_asr_stream: Any = None
+        playback_asr_task: asyncio.Task[None] | None = None
+        episode_buffer = EpisodeBuffer()
+
+        async def _trigger_ambient_fast_cue(turn: SemanticTurn, episode_ctx: str) -> None:
+            trace_id = f"tr_auto_{uuid.uuid4().hex[:8]}"
+            cached_ev = deep_pipeline.active_context_evidence(
+                context_version=turn.context_version,
+                profile_revision=seller_profile.profile_revision,
+            )
+            req = CueGenerationRequest(
+                trace_id=trace_id,
+                session_id=session_id,
+                trigger_utterance_id=turn.trigger_utterance_id,
+                recent_utterances=list(recent_utterances),
+                seller_profile=seller_profile,
+                context_version=turn.context_version,
+                manual_trigger=False,
+                cue_source="auto_live",
+                episode_context=episode_ctx,
+                verified_evidence=[
+                    {
+                        "trust_level": ev.trust_level,
+                        "summary": ev.summary,
+                        "source": ",".join(ev.source_refs),
+                    }
+                    for ev in cached_ev
+                ],
+            )
+            task = await coordinator.trigger_cue(req, send_json=send_json)
+            pending_tasks.add(task)
+            task.add_done_callback(pending_tasks.discard)
+
+        attention_router = AttentionRouter(
+            episode_buffer=episode_buffer,
+            complete_json_fn=_complete_structured_json,
+            trigger_auto_fast_cue_fn=_trigger_ambient_fast_cue,
+            send_json_fn=send_json,
+            get_profile_fn=lambda: seller_profile,
+            get_context_version_fn=lambda: coordinator.current_context_version,
+            logger=safe_logger,
+        )
+
+        async def _on_mic_turn(turn: SemanticTurn) -> None:
+            if not ambient_auto_enabled or asr_failed or session_end_requested:
+                return
+            await attention_router.route_turn(turn)
+
+        turn_aggregator = TurnAggregator(
+            session_id=session_id,
+            episode_buffer=episode_buffer,
+            on_mic_turn=_on_mic_turn,
+            settle_ms=ambient_settle_ms,
+        )
 
         safe_logger.log("ws_session_connected", session_id=session_id)
 
@@ -416,6 +482,19 @@ def create_app(
                 # Signal completion only AFTER error frame and 1011 close finish (P1-R2-02).
                 failure_signalled.set()
 
+        async def ensure_playback_stream() -> Any:
+            nonlocal playback_asr_stream, playback_asr_task
+            if playback_asr_stream is not None:
+                return playback_asr_stream
+            playback_asr_stream = await asr_provider.open_stream(
+                session_id=f"{session_id}_pb",
+                sample_rate_hz=16000,
+            )
+            playback_asr_task = asyncio.create_task(
+                pump_asr_stream(playback_asr_stream, track="playback")
+            )
+            return playback_asr_stream
+
         async def pump_audio_writes() -> None:
             nonlocal last_forwarded_seq, audio_gap_count
             try:
@@ -423,6 +502,7 @@ def create_app(
                     frame = await audio_write_queue.get()
                     if frame is None:
                         break
+                    target_track: AudioTrack = frame.track
                     if frame.is_v2:
                         # Enforce negotiated epoch & monotonic sequence integrity (P1-01).
                         if frame.stream_epoch != stream_epoch:
@@ -467,14 +547,28 @@ def create_app(
                                     }
                                 )
                         last_forwarded_seq = frame.audio_seq
+                        if frame.capture_wall_ms > 0:
+                            last_capture_wall_by_track[target_track] = frame.capture_wall_ms
+
+                    target_stream = (
+                        await ensure_playback_stream() if target_track == "playback" else asr_stream
+                    )
+                    target_deferred = bool(getattr(target_stream, "uses_deferred_ack", False))
 
                     if frame.pcm_bytes:
-                        if uses_deferred_ack:
-                            await asr_stream.send_audio(frame.pcm_bytes, audio_seq=frame.audio_seq)  # type: ignore[call-arg]
+                        if frame.is_v2:
+                            ack_tracker.enqueue(target_track, frame.audio_seq)
+                        if target_deferred:
+                            await target_stream.send_audio(frame.pcm_bytes, audio_seq=frame.audio_seq)
                         else:
-                            await asr_stream.send_audio(frame.pcm_bytes)
-                    if frame.is_v2 and not uses_deferred_ack:
-                        await emit_audio_ack(frame.audio_seq)
+                            await target_stream.send_audio(frame.pcm_bytes)
+                            if frame.is_v2:
+                                safe_seq = ack_tracker.complete_through(target_track, frame.audio_seq)
+                                await emit_audio_ack(safe_seq)
+                    elif frame.is_v2:
+                        ack_tracker.enqueue(target_track, frame.audio_seq)
+                        safe_seq = ack_tracker.complete_through(target_track, frame.audio_seq)
+                        await emit_audio_ack(safe_seq)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -495,21 +589,25 @@ def create_app(
                 except asyncio.QueueFull:
                     await asyncio.sleep(0.01)
 
-        async def pump_asr() -> None:
+        async def pump_asr_stream(stream_obj: Any, *, track: AudioTrack = "mic") -> None:
             nonlocal first_unfinalized_audio_ts_ms, active_partial
             try:
-                async for event in asr_stream.events():
+                async for event in stream_obj.events():
                     # ACK-only silence marker from deferred HTTP ASR (P0-06).
                     if not event.utterance_id and not event.text:
                         if event.ack_seq > 0:
-                            await emit_audio_ack(event.ack_seq)
+                            safe_seq = ack_tracker.complete_through(track, event.ack_seq)
+                            await emit_audio_ack(safe_seq)
                         continue
                     now_ms = int(time.time() * 1000)
+                    wall_ms = last_capture_wall_by_track[track] or now_ms
                     utt = Utterance(
                         utterance_id=event.utterance_id,
                         session_id=session_id,
                         text=event.text,
-                        speaker="uncertain",
+                        speaker="media" if track == "playback" else "uncertain",
+                        track=track,
+                        capture_wall_ms=wall_ms,
                         start_ms=event.start_ms,
                         end_ms=event.end_ms,
                         is_final=event.is_final,
@@ -517,7 +615,7 @@ def create_app(
                         stability=event.stability,
                     )
                     if event.is_final:
-                        if active_partial is not None and active_partial.utterance_id == utt.utterance_id:
+                        if track == "mic" and active_partial is not None and active_partial.utterance_id == utt.utterance_id:
                             active_partial = None
                         # Deduplicate by utterance_id if final revision supersedes an earlier record.
                         replaced = False
@@ -528,8 +626,8 @@ def create_app(
                                 break
                         if not replaced:
                             recent_utterances.append(utt)
-                        if len(recent_utterances) > 30:
-                            del recent_utterances[:-30]
+                        if len(recent_utterances) > 48:
+                            del recent_utterances[:-48]
                         elapsed = (
                             float(now_ms - first_unfinalized_audio_ts_ms)
                             if first_unfinalized_audio_ts_ms is not None
@@ -550,12 +648,25 @@ def create_app(
                             elapsed_ms=elapsed,
                         )
                         await send_json({"type": "telemetry", **telemetry.model_dump()})
-                    else:
+                    elif track == "mic":
                         active_partial = utt
                     await send_json({"type": "utterance", "utterance": utt.model_dump()})
                     # Deferred ACK strictly AFTER telemetry and utterance delivery succeed (P0-06).
                     if event.ack_seq > 0:
-                        await emit_audio_ack(event.ack_seq)
+                        safe_seq = ack_tracker.complete_through(track, event.ack_seq)
+                        await emit_audio_ack(safe_seq)
+                    if event.is_final:
+                        if ambient_auto_enabled:
+                            await turn_aggregator.ingest_final_utterance(
+                                utt,
+                                context_version=coordinator.current_context_version,
+                            )
+                        else:
+                            episode_buffer.append(
+                                utt,
+                                now_wall_ms=wall_ms,
+                                context_version=coordinator.current_context_version,
+                            )
                 # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
                 if not session_end_requested:
                     await fail_asr_session(
@@ -572,7 +683,7 @@ def create_app(
                     "ASR stream terminated unexpectedly",
                 )
 
-        asr_task = asyncio.create_task(pump_asr())
+        asr_task = asyncio.create_task(pump_asr_stream(asr_stream, track="mic"))
         audio_writer_task = asyncio.create_task(pump_audio_writes())
 
         try:
@@ -660,7 +771,7 @@ def create_app(
                         continue
                     try:
                         parsed_proto = (
-                            max(1, min(2, _parse_bounded_int(msg["protocol_version"], minimum=1, maximum=2)))
+                            max(1, min(3, _parse_bounded_int(msg["protocol_version"], minimum=1, maximum=3)))
                             if "protocol_version" in msg
                             else 1
                         )
@@ -696,11 +807,22 @@ def create_app(
                         continue
 
                     protocol_version = parsed_proto
+                    if "ambient_auto" in msg and isinstance(msg["ambient_auto"], bool):
+                        ambient_auto_enabled = msg["ambient_auto"]
+                    else:
+                        ambient_auto_enabled = protocol_version >= 3
                     stream_epoch = parsed_epoch
                     seller_profile = parsed_profile
                     coordinator.initialize_profile_revision(seller_profile.profile_revision)
                     if parsed_restored and not recent_utterances:
                         recent_utterances.extend(parsed_restored)
+                        restore_wall = int(time.time() * 1000)
+                        for item in parsed_restored:
+                            episode_buffer.append(
+                                item,
+                                now_wall_ms=item.capture_wall_ms or restore_wall,
+                                context_version=parsed_ctx or coordinator.current_context_version,
+                            )
                     if parsed_ctx is not None:
                         await coordinator.update_context_version(
                             parsed_ctx,
@@ -716,13 +838,22 @@ def create_app(
                     if protocol_version >= 2:
                         ack_payload["protocol_version"] = protocol_version
                         ack_payload["stream_epoch"] = stream_epoch
-                        ack_payload["capabilities"] = [
+                        caps = [
                             "audio_sequence",
                             "cumulative_ack",
                             "asr_revision",
                             "reconnect_context",
                         ]
+                        if protocol_version >= 3:
+                            caps.extend(["dual_track_audio", "ambient_triage", "insight_cards"])
+                        ack_payload["capabilities"] = caps
                     await send_json(ack_payload)
+
+                elif msg_type == "ambient_mode":
+                    if isinstance(msg.get("enabled"), bool):
+                        ambient_auto_enabled = msg["enabled"]
+                        if not ambient_auto_enabled:
+                            turn_aggregator.clear_for_topic_advance()
 
                 elif msg_type == "context_update":
                     try:
@@ -736,6 +867,12 @@ def create_app(
                             }
                         )
                         continue
+                    reset_topic = msg.get("reset_topic") is not False
+                    if reset_topic and new_ver > coordinator.current_context_version:
+                        turn_aggregator.clear_for_topic_advance()
+                        episode_buffer.advance_context_version(new_ver)
+                        recent_utterances.clear()
+                        active_partial = None
                     await coordinator.update_context_version(
                         new_ver,
                         session_id=session_id,
@@ -844,6 +981,7 @@ def create_app(
                         context_version=ctx_ver,
                         manual_trigger=is_manual,
                         cue_source=cue_source,
+                        episode_context=episode_buffer.render_window(max_entries=24, context_version=ctx_ver),
                         verified_evidence=[
                             {
                                 "trust_level": ev.trust_level,
@@ -910,6 +1048,10 @@ def create_app(
                     if not asr_failed:
                         await asr_stream.finish()
                         await asr_task
+                        if playback_asr_stream is not None and playback_asr_task is not None:
+                            await playback_asr_stream.finish()
+                            await playback_asr_task
+                    await turn_aggregator.shutdown()
                     if pending_tasks:
                         await asyncio.gather(*list(pending_tasks), return_exceptions=True)
                     if not asr_failed:
@@ -939,6 +1081,7 @@ def create_app(
                     await asyncio.wait_for(failure_signalled.wait(), timeout=2.0)
                 except TimeoutError:
                     pass
+            await turn_aggregator.shutdown()
             await coordinator.shutdown()
             await deep_pipeline.shutdown()
             if not audio_writer_task.done():
@@ -953,7 +1096,15 @@ def create_app(
                     await asr_task
                 except asyncio.CancelledError:
                     pass
+            if playback_asr_task is not None and not playback_asr_task.done():
+                playback_asr_task.cancel()
+                try:
+                    await playback_asr_task
+                except asyncio.CancelledError:
+                    pass
             await asr_stream.close()
+            if playback_asr_stream is not None:
+                await playback_asr_stream.close()
             safe_logger.log("ws_session_closed", session_id=session_id)
 
     return app

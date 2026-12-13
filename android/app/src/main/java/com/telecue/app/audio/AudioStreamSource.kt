@@ -12,26 +12,31 @@ import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
+
+enum class AudioTrackKind(val wireId: Byte) {
+    MIC(1),
+    PLAYBACK(2),
+}
 
 data class AudioFrame(
     val pcm16: ByteArray,
     val timestampMs: Long,
     val sampleRateHz: Int = 16000,
+    val track: AudioTrackKind = AudioTrackKind.MIC,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is AudioFrame) return false
         return timestampMs == other.timestampMs &&
             sampleRateHz == other.sampleRateHz &&
+            track == other.track &&
             pcm16.contentEquals(other.pcm16)
     }
 
@@ -39,6 +44,7 @@ data class AudioFrame(
         var result = pcm16.contentHashCode()
         result = 31 * result + timestampMs.hashCode()
         result = 31 * result + sampleRateHz
+        result = 31 * result + track.hashCode()
         return result
     }
 }
@@ -68,13 +74,13 @@ interface AudioStreamSource {
 }
 
 /**
- * Captures 16 kHz mono 16-bit PCM from the phone's built-in microphone.
- * Explicitly selects built-in mic when available and avoids Bluetooth SCO/HFP so A2DP remains stereo.
+ * Captures 16 kHz mono 16-bit PCM from the phone's built-in microphone AND optional earbuds
+ * internal playback as TWO independent tagged tracks (MIC vs PLAYBACK) without destructive mixing.
  */
 class BuiltInMicAudioStreamSource(
     private val context: Context? = null,
 ) : AudioStreamSource {
-    override val sourceName: String = "android_built_in_mic_a2dp_safe"
+    override val sourceName: String = "android_dual_track_mic_and_playback"
 
     @Volatile
     private var activeRecord: AudioRecord? = null
@@ -117,11 +123,9 @@ class BuiltInMicAudioStreamSource(
         activeRecord = record
         record.startRecording()
 
-        val playbackQueue = ArrayBlockingQueue<ByteArray>(8)
         val playbackWatcherJob = launch(Dispatchers.IO) {
             InternalAudioProjectionBridge.projectionFlow.collectLatest { projection ->
                 releasePlaybackRecord()
-                playbackQueue.clear()
                 if (projection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val pbRecord = createPlaybackCaptureRecord(projection, config, bufferSize)
                     if (pbRecord != null) {
@@ -133,14 +137,21 @@ class BuiltInMicAudioStreamSource(
                                 val n = pbRecord.read(pbBuf, 0, pbBuf.size)
                                 if (n > 0) {
                                     val chunk = pbBuf.copyOf(n)
-                                    while (!playbackQueue.offer(chunk)) {
-                                        playbackQueue.poll()
+                                    val pbResult = trySend(
+                                        AudioFrame(
+                                            pcm16 = chunk,
+                                            timestampMs = System.currentTimeMillis(),
+                                            sampleRateHz = config.sampleRateHz,
+                                            track = AudioTrackKind.PLAYBACK,
+                                        ),
+                                    )
+                                    if (pbResult.isFailure) {
+                                        droppedFrames.incrementAndGet()
                                     }
                                 }
                             }
                         } finally {
                             releasePlaybackRecord(pbRecord)
-                            playbackQueue.clear()
                         }
                     }
                 }
@@ -153,17 +164,12 @@ class BuiltInMicAudioStreamSource(
                 val read = record.read(readBuf, 0, readBuf.size)
                 if (read > 0) {
                     val micCopy = readBuf.copyOf(read)
-                    val pbChunk = playbackQueue.poll()
-                    val mixed = if (pbChunk != null) {
-                        mixPcm16Clamped(micCopy, pbChunk)
-                    } else {
-                        micCopy
-                    }
                     val result = trySend(
                         AudioFrame(
-                            pcm16 = mixed,
+                            pcm16 = micCopy,
                             timestampMs = System.currentTimeMillis(),
                             sampleRateHz = config.sampleRateHz,
+                            track = AudioTrackKind.MIC,
                         ),
                     )
                     if (result.isFailure) {

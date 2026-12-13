@@ -34,12 +34,23 @@ def build_fast_cue_messages(request: CueGenerationRequest) -> list[dict[str, str
     """Build single merged gate-and-cue prompt for the fast channel."""
     profile = request.seller_profile
     guardrails = build_commercial_guardrail_block(profile)
-    trigger_mode = "MANUAL_RESCUE" if request.manual_trigger else "AUTO_SHADOW_GATE"
+    resolved_src = request.resolved_source()
+    if resolved_src == "manual":
+        trigger_mode = "MANUAL_RESCUE"
+    elif resolved_src == "auto_live":
+        trigger_mode = "AUTO_LIVE_RESCUE"
+    else:
+        trigger_mode = "AUTO_SHADOW_GATE"
     transcript_lines = [
-        f"[{u.speaker}] ({u.utterance_id}): {u.text}"
-        for u in request.recent_utterances[-12:]
+        f"[{'耳机媒体' if u.track == 'playback' else u.speaker}] ({u.utterance_id}): {u.text}"
+        for u in request.recent_utterances[-16:]
     ]
     conversation_block = "\n".join(transcript_lines) if transcript_lines else "(no recent utterances)"
+    episode_block = (
+        f"Rolling Episode Context:\n{request.episode_context}\n\n"
+        if request.episode_context.strip()
+        else ""
+    )
 
     system_prompt = (
         "You are Telecue, a sharp real-time second-brain co-pilot (knowledge decoder + live rescue + seller strategist) for a founder/builder Owner.\n"
@@ -75,7 +86,7 @@ def build_fast_cue_messages(request: CueGenerationRequest) -> list[dict[str, str
         f"Mode: {trigger_mode}\n"
         f"Trigger Utterance ID: {request.trigger_utterance_id}\n"
         f"Context Version: {request.context_version}\n"
-        f"Recent Utterances:\n{conversation_block}{evidence_block}"
+        f"{episode_block}Recent Utterances:\n{conversation_block}{evidence_block}"
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -143,6 +154,40 @@ def build_knowledge_note_messages(
     )
     hint = f"\nUser note hint: {user_hint.strip()}" if user_hint.strip() else ""
     user_prompt = f"Spoken transcript excerpt:\n{utterances_text}{hint}"
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def build_second_brain_voice_answer_messages(
+    *,
+    episode_context: str,
+    query_text: str,
+    owner_name: str = "Owner",
+    kind: str = "voice_answer",
+) -> list[dict[str, str]]:
+    """Build non-sales Second Brain synthesis prompt for self-directed voice queries & media/concept insights."""
+    system_prompt = (
+        f"You are Telecue Second Brain, an always-on cognitive & memory co-pilot for {owner_name}.\n"
+        "The Owner is either asking you a spoken question about what was just heard (including `[耳机媒体]` video/podcast audio or `[麦克风]` conversation) "
+        "or encountering a high-value unfamiliar concept.\n"
+        "Output STRICT JSON ONLY with exact keys:\n"
+        '{"headline": "一句话直击本质的核心结论或回答(<=32字)", '
+        '"summary": "2-3句直白深刻的拆解：讲清背后的底层逻辑、隐喻、核心概念或业务实质", '
+        '"key_points": ["关键洞察/要点1", "关键洞察/要点2", "关键洞察/要点3"], '
+        '"suggested_action": "1句可落地的启发、联想或下一步行动"}\n'
+        "Hard rules:\n"
+        "- NEVER ask hollow clarifying questions like '您指的是哪段视频内容？' or '想让我确认什么？'.\n"
+        "- Infer ASR homophones or clipped trailing syllables naturally from context (e.g. '悟出道' -> '悟出什么道理').\n"
+        "- Ground your answer directly in the `[耳机媒体]` or `[麦克风]` episode transcript provided below."
+    )
+    user_prompt = (
+        f"Intent Kind: {kind}\n"
+        f"Recent Episode Context (up to 5 minutes, labeled by physical audio track):\n"
+        f"{episode_context or '(no prior episode context)'}\n\n"
+        f"Latest Spoken Turn / Question from Microphone:\n{query_text}"
+    )
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},

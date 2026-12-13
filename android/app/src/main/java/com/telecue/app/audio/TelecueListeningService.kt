@@ -63,7 +63,7 @@ class TelecueListeningService : Service() {
             }
             ACTION_ENABLE_PLAYBACK_CAPTURE -> {
                 ensureChannel()
-                val text = "手机麦 + 耳机内录混音采集中（可收听抖音/播客/会议）"
+                val text = "手机麦 + 耳机内录双轨采集中（自动区分你的声音与媒体）"
                 val notification = buildNotification(text)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
@@ -102,10 +102,10 @@ class TelecueListeningService : Service() {
             ACTION_START -> {
                 ensureChannel()
                 val text = if (InternalAudioProjectionBridge.isActive) {
-                    "手机麦 + 耳机内录混音采集中 · 返回应用可暂停或急救提词"
+                    "手机麦 + 耳机内录双轨采集中 · 常驻第二大脑已就绪"
                 } else {
                     intent.getStringExtra(EXTRA_STATUS_TEXT)
-                        ?: "手机麦采集进行中 · 返回应用可暂停或急救提词"
+                        ?: "手机麦常驻监听中 · 无需点击即可主动思考"
                 }
                 val notification = buildNotification(text)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

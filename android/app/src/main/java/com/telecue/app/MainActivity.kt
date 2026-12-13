@@ -83,6 +83,22 @@ private enum class TelecueTab {
 
 class MainActivity : ComponentActivity() {
     private lateinit var container: TelecueAppContainer
+    private var notificationPermissionPrompted = false
+
+    override fun onResume() {
+        super.onResume()
+        if (::container.isInitialized) {
+            container.isUiForeground.set(true)
+        }
+    }
+
+    override fun onPause() {
+        if (::container.isInitialized) {
+            container.isUiForeground.set(false)
+        }
+        super.onPause()
+    }
+
     private var pendingAfterPermission: (() -> Unit)? = null
 
     private val permissionLauncher = registerForActivityResult(
@@ -136,18 +152,30 @@ class MainActivity : ComponentActivity() {
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    private fun needsNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
     private fun runWithAudioPermissions(onGranted: () -> Unit) {
-        if (hasMicPermission()) {
+        if (hasMicPermission() && (!needsNotificationPermission() || notificationPermissionPrompted)) {
             container.refreshInterruptionObserverAfterPermissions()
             onGranted()
             return
         }
         val required = buildList {
-            add(Manifest.permission.RECORD_AUDIO)
-            add(Manifest.permission.READ_PHONE_STATE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (!hasMicPermission()) {
+                add(Manifest.permission.RECORD_AUDIO)
+                add(Manifest.permission.READ_PHONE_STATE)
+            }
+            if (needsNotificationPermission()) {
+                notificationPermissionPrompted = true
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+        if (required.isEmpty()) {
+            container.refreshInterruptionObserverAfterPermissions()
+            onGranted()
+            return
         }
         pendingAfterPermission = onGranted
         permissionLauncher.launch(required.toTypedArray())
@@ -292,30 +320,153 @@ fun TelecueShellScreen(
                                 }
                             },
                         )
-                        if (playbackCaptureActive) {
-                            Button(
-                                onClick = { TelecueListeningService.disablePlaybackCapture(context) },
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AccentCyan,
-                                    contentColor = AmoledBlack,
-                                ),
-                            ) {
-                                Text("耳机内录已开启 · 混音收听中（点此关闭）")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (playbackCaptureActive) {
+                                Button(
+                                    onClick = { TelecueListeningService.disablePlaybackCapture(context) },
+                                    modifier = Modifier.weight(1.3f),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AccentCyan,
+                                        contentColor = AmoledBlack,
+                                    ),
+                                ) {
+                                    Text("耳机内录双轨已开（点此关）", fontSize = 12.sp)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onRequestPlaybackCapture() },
+                                    modifier = Modifier.weight(1.3f),
+                                ) {
+                                    Text("开启耳机内录（听抖音/会议）", fontSize = 12.sp)
+                                }
                             }
-                        } else {
                             OutlinedButton(
-                                onClick = { onRequestPlaybackCapture() },
-                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    container.appScope.launch {
+                                        container.sessionController.setAmbientAutoEnabled(!liveUi.ambientAutoEnabled)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Text("开启耳机内录（戴耳机听抖音/播客/会议）")
+                                Text(
+                                    text = if (liveUi.ambientAutoEnabled) "常驻思考：开启" else "常驻思考：静音",
+                                    color = if (liveUi.ambientAutoEnabled) AccentCyan else TextMuted,
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
                         Text(
-                            text = "说明：系统弹「屏幕共享/投射」仅用于 Android 抓取耳机内音频，不录屏、不传任何画面。",
+                            text = "说明：麦克风与耳机内录已物理分轨（被动刷视频不乱弹窗，开口提问或遇谈判异议自动响应，切后台可弹顶部横幅通知）。",
                             color = TextMuted,
                             fontSize = 11.sp,
                         )
+                        liveUi.insightLoadingMessage?.let { loadingMsg ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceElevated, RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                            ) {
+                                Text(
+                                    text = loadingMsg,
+                                    color = AccentCyan,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        liveUi.insightCards.take(5).forEach { card ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceElevated, RoundedCornerShape(14.dp))
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = if (card.kind == "voice_answer") "第二大脑主动解答" else "第二大脑主动联想",
+                                        color = AccentCyan,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "knowledge_inbox"
+                                                uiScope.launch {
+                                                    val formatted = buildString {
+                                                        append("【").append(card.headline).append("】\n")
+                                                        append(card.summary)
+                                                        if (card.keyPoints.isNotEmpty()) {
+                                                            append("\n")
+                                                            card.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
+                                                        }
+                                                        if (card.suggestedAction.isNotBlank()) {
+                                                            append("→ ").append(card.suggestedAction)
+                                                        }
+                                                    }.trim()
+                                                    container.database.memoryFactDao().upsert(
+                                                        MemoryFactEntity(
+                                                            factId = "kn_${card.cardId}",
+                                                            sessionId = sid,
+                                                            scopeId = "knowledge_note",
+                                                            summary = formatted,
+                                                            trustLevel = "second_brain_card",
+                                                            sourceRefsJson = card.triggerTurnId,
+                                                            ownerApproved = true,
+                                                            createdAtMs = System.currentTimeMillis(),
+                                                        ),
+                                                    )
+                                                    noteBanner = "已存入知识卡片：${card.headline}"
+                                                }
+                                            },
+                                        ) {
+                                            Text("存卡片", fontSize = 11.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { container.sessionController.dismissInsightCard(card.cardId) },
+                                        ) {
+                                            Text("收起", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = card.headline,
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (card.summary.isNotBlank()) {
+                                    Text(
+                                        text = card.summary,
+                                        color = TextMuted,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                                card.keyPoints.forEach { pt ->
+                                    Text(
+                                        text = "• $pt",
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                                if (card.suggestedAction.isNotBlank()) {
+                                    Text(
+                                        text = "启发/行动：${card.suggestedAction}",
+                                        color = AccentAmber,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
                         GlanceableCueSection(
                             slotState = liveUi.cueSlot,
                             canTriggerRescue = liveUi.session.status == SessionStatus.ACTIVE,

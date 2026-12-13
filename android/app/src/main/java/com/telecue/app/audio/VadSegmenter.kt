@@ -12,6 +12,7 @@ data class SpeechSegment(
     val streamEndMs: Long = 0L,
     val sampleRateHz: Int = 16000,
     val audioSeq: Long = 0L,
+    val track: AudioTrackKind = AudioTrackKind.MIC,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -91,6 +92,7 @@ sealed interface SpeechEvent {
         val startMs: Long,
         val endMs: Long,
         val sampleRateHz: Int = 16000,
+        val track: AudioTrackKind = AudioTrackKind.MIC,
     ) : SpeechEvent {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -139,6 +141,7 @@ class VadSegmenter(
     private var cumulativeStreamMs = 0L
     private var totalEmittedSamples = 0L
     private var activeSpanId = 0L
+    private var activeTrack: AudioTrackKind = AudioTrackKind.MIC
     private var seq = 0
 
     /** Clears pending audio buffers on pause without resetting the active ASR stream timeline. */
@@ -178,6 +181,7 @@ class VadSegmenter(
                 inSpeech = true
                 silenceStreak = 0
                 activeSpanId += 1L
+                activeTrack = frame.track
                 activeBuffer.reset()
                 pendingStreamChunk.reset()
                 pendingChunkFrames = 0
@@ -259,6 +263,7 @@ class VadSegmenter(
             startMs = pendingChunkStartMs,
             endMs = endMs,
             sampleRateHz = sampleRateHz,
+            track = activeTrack,
         )
     }
 
@@ -294,6 +299,7 @@ class VadSegmenter(
             streamStartMs = streamStart,
             streamEndMs = streamEnd,
             sampleRateHz = sampleRateHz,
+            track = activeTrack,
         )
         inSpeech = false
         silenceStreak = 0

@@ -1,5 +1,6 @@
 package com.telecue.app.network
 
+import com.telecue.app.audio.AudioTrackKind
 import com.telecue.app.cue.LiveCue
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
@@ -68,6 +69,19 @@ sealed interface GatewayEvent {
         val isFinal: Boolean,
         val revision: Int = 1,
         val stability: Double = 1.0,
+        val track: String = "mic",
+        val speaker: String = "uncertain",
+    ) : GatewayEvent
+
+    data class InsightLoading(
+        val traceId: String,
+        val turnId: String,
+        val contextVersion: Int,
+        val message: String,
+    ) : GatewayEvent
+
+    data class InsightCardReceived(
+        val card: SecondBrainInsightCard,
     ) : GatewayEvent
 
     data class CueDelta(
@@ -93,6 +107,21 @@ sealed interface GatewayEvent {
 
     data class GatewayError(val code: String, val message: String) : GatewayEvent
 }
+
+data class SecondBrainInsightCard(
+    val cardId: String,
+    val traceId: String,
+    val sessionId: String,
+    val triggerTurnId: String,
+    val kind: String,
+    val headline: String,
+    val summary: String,
+    val keyPoints: List<String> = emptyList(),
+    val suggestedAction: String = "",
+    val contextVersion: Int = 1,
+    val createdAtMs: Long = 0L,
+    val channel: String = "slow",
+)
 
 /**
  * Per-connection scoped event stream handle preventing any cross-session or stale-socket contamination (P0-2).
@@ -122,6 +151,13 @@ interface GatewayClient {
     suspend fun sendAudio(pcm16: ByteArray): Boolean
     suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean =
         sendAudio(pcm16)
+    suspend fun sendDualTrackAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+        track: AudioTrackKind = AudioTrackKind.MIC,
+        captureWallMs: Long = 0L,
+    ): Boolean = sendSequencedAudio(streamEpoch, audioSeq, pcm16)
 
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
     suspend fun triggerAutoCue(
@@ -131,6 +167,9 @@ interface GatewayClient {
         mode: String = "auto_shadow",
     ) {}
     suspend fun updateContextVersion(contextVersion: Int)
+    suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) =
+        updateContextVersion(contextVersion)
+    suspend fun setAmbientAutoMode(enabled: Boolean) {}
     suspend fun updateSellerProfile(profile: SellerProfile) {}
     suspend fun endSession()
     fun disconnect()
@@ -151,11 +190,35 @@ fun encodeV2AudioFrame(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Byte
     return out
 }
 
+fun encodeV3AudioFrame(
+    streamEpoch: Int,
+    audioSeq: Long,
+    pcm16: ByteArray,
+    track: AudioTrackKind = AudioTrackKind.MIC,
+    captureWallMs: Long = 0L,
+): ByteArray {
+    val sampleCount = pcm16.size / 2
+    val out = ByteArray(29 + pcm16.size)
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
+    buf.put('T'.code.toByte())
+    buf.put('C'.code.toByte())
+    buf.put('Q'.code.toByte())
+    buf.put('3'.code.toByte())
+    buf.putInt(streamEpoch.coerceAtLeast(0))
+    buf.putLong(audioSeq.coerceAtLeast(0L))
+    buf.putInt(sampleCount.coerceAtLeast(0))
+    buf.put(track.wireId)
+    buf.putLong(captureWallMs.coerceAtLeast(0L))
+    buf.put(pcm16)
+    return out
+}
+
 data class BufferedAudioChunk(
     val pcm16: ByteArray,
     val captureStartMs: Long,
     val captureEndMs: Long,
     val audioSeq: Long = 0L,
+    val track: AudioTrackKind = AudioTrackKind.MIC,
 )
 
 /**
@@ -178,6 +241,7 @@ class BoundedPcmRingBuffer(
         captureStartMs: Long = 0L,
         captureEndMs: Long = 0L,
         audioSeq: Long = 0L,
+        track: AudioTrackKind = AudioTrackKind.MIC,
     ) {
         if (chunk.isEmpty()) return
         if (chunk.size > maxBytes) {
@@ -191,6 +255,7 @@ class BoundedPcmRingBuffer(
                     captureStartMs = captureStartMs,
                     captureEndMs = captureEndMs,
                     audioSeq = audioSeq,
+                    track = track,
                 ),
             )
             bufferedBytes = maxBytes
@@ -202,7 +267,7 @@ class BoundedPcmRingBuffer(
             droppedChunks += 1
             evictedAudioMs += evicted.pcm16.size / 32L
         }
-        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs, audioSeq))
+        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs, audioSeq, track))
         bufferedBytes += chunk.size
     }
 
@@ -390,6 +455,19 @@ class OkHttpGatewayClient(
         return ws.send(framed.toByteString())
     }
 
+    override suspend fun sendDualTrackAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+        track: AudioTrackKind,
+        captureWallMs: Long,
+    ): Boolean {
+        val ws = socket
+        if (!isConnected || ws == null) return false
+        val framed = encodeV3AudioFrame(streamEpoch, audioSeq, pcm16, track, captureWallMs)
+        return ws.send(framed.toByteString())
+    }
+
     override suspend fun triggerManualCue(
         traceId: String,
         triggerUtteranceId: String?,
@@ -420,10 +498,22 @@ class OkHttpGatewayClient(
         socket?.send(payload)
     }
 
-    override suspend fun updateContextVersion(contextVersion: Int) {
+    override suspend fun updateContextVersion(contextVersion: Int) =
+        updateContextVersion(contextVersion, resetTopic = true)
+
+    override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) {
         val payload = buildJsonObject {
             put("type", "context_update")
             put("context_version", contextVersion)
+            put("reset_topic", resetTopic)
+        }.toString()
+        socket?.send(payload)
+    }
+
+    override suspend fun setAmbientAutoMode(enabled: Boolean) {
+        val payload = buildJsonObject {
+            put("type", "ambient_mode")
+            put("enabled", enabled)
         }.toString()
         socket?.send(payload)
     }
@@ -489,7 +579,7 @@ class OkHttpGatewayClient(
     ): String =
         buildJsonObject {
             put("type", "session_start")
-            put("protocol_version", 2)
+            put("protocol_version", 3)
             put("stream_epoch", streamEpoch)
             put("context_version", contextVersion)
             put("profile_revision", maxOf(profileRevision, profile.profileRevision))
@@ -550,6 +640,34 @@ class OkHttpGatewayClient(
                     isFinal = u["is_final"]?.jsonPrimitive?.booleanOrNull ?: true,
                     revision = u["revision"]?.jsonPrimitive?.intOrNull ?: 1,
                     stability = u["stability"]?.jsonPrimitive?.doubleOrNull ?: 1.0,
+                    track = u["track"]?.jsonPrimitive?.content ?: "mic",
+                    speaker = u["speaker"]?.jsonPrimitive?.content ?: "uncertain",
+                )
+            }
+            "insight_loading" -> GatewayEvent.InsightLoading(
+                traceId = obj["trace_id"]?.jsonPrimitive?.content.orEmpty(),
+                turnId = obj["turn_id"]?.jsonPrimitive?.content.orEmpty(),
+                contextVersion = obj["context_version"]?.jsonPrimitive?.intOrNull ?: 0,
+                message = obj["message"]?.jsonPrimitive?.content ?: "第二大脑思考中…",
+            )
+            "insight_card" -> {
+                val c = obj["card"]?.jsonObject ?: return null
+                val pts = c["key_points"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList()
+                GatewayEvent.InsightCardReceived(
+                    SecondBrainInsightCard(
+                        cardId = c["card_id"]?.jsonPrimitive?.content.orEmpty(),
+                        traceId = c["trace_id"]?.jsonPrimitive?.content.orEmpty(),
+                        sessionId = c["session_id"]?.jsonPrimitive?.content.orEmpty(),
+                        triggerTurnId = c["trigger_turn_id"]?.jsonPrimitive?.content.orEmpty(),
+                        kind = c["kind"]?.jsonPrimitive?.content ?: "voice_answer",
+                        headline = c["headline"]?.jsonPrimitive?.content.orEmpty(),
+                        summary = c["summary"]?.jsonPrimitive?.content.orEmpty(),
+                        keyPoints = pts,
+                        suggestedAction = c["suggested_action"]?.jsonPrimitive?.content.orEmpty(),
+                        contextVersion = c["context_version"]?.jsonPrimitive?.intOrNull ?: 1,
+                        createdAtMs = c["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                    ),
                 )
             }
             "cue_delta" -> GatewayEvent.CueDelta(

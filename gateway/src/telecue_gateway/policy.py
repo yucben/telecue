@@ -8,7 +8,7 @@ from telecue_gateway.domain import SellerProfile
 
 # Concrete commercial commitments: Arabic & Chinese discounts, prices (including 块/元/万/¥/$), hard delivery/SLA.
 _DISCOUNT_RE = re.compile(
-    r"(?:打\s*(?:[1-9](?:\.\d)?|[一二三四五六七八九两半](?:点[一二三四五六七八九])?)\s*折"
+    r"(?:(?:打\s*)?(?:[1-9](?:\.\d)?|[一二三四五六七八九两半](?:点[一二三四五六七八九])?)\s*折"
     r"|[1-9]\d?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价)",
     re.IGNORECASE,

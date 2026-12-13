@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import io
 import json
 import uuid
@@ -123,7 +124,13 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
     if not isinstance(payload, dict):
         raise ProviderRequestError("LLM cue payload must be a JSON object")
 
-    should_cue = bool(payload.get("should_cue", True))
+    raw_should_cue = payload.get("should_cue")
+    if isinstance(raw_should_cue, bool):
+        should_cue = raw_should_cue
+    elif isinstance(raw_should_cue, str):
+        should_cue = raw_should_cue.strip().lower() == "true"
+    else:
+        should_cue = False
     topic_key = str(payload.get("topic_key") or "general")[:64]
     raw_category = str(payload.get("category") or "blind_spot_rescue")
     valid_categories: tuple[CueCategory, ...] = (
@@ -591,6 +598,8 @@ class OpenAITranscriptionsAsrStream:
         self._buffer = bytearray()
         self._buffer_start_ms = 0
         self._buffer_max_seq = 0
+        self._last_acked_seq = 0
+        self._seq_spans: deque[tuple[int, int]] = deque()
         self._chunk_queue: asyncio.Queue[tuple[bytes, int, int, int] | None] = asyncio.Queue(maxsize=16)
         self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
@@ -726,6 +735,24 @@ class OpenAITranscriptionsAsrStream:
             return
         self._idle_flush_task = asyncio.create_task(self._idle_flush_after_delay())
 
+    def _consume_seq_bytes(self, consumed_bytes: int) -> int:
+        """Advance byte-aligned audio_seq spans and return ONLY fully-consumed sequence numbers (P0-8)."""
+        remaining = max(0, consumed_bytes)
+        fully_consumed_seq = self._last_acked_seq
+        while remaining > 0 and self._seq_spans:
+            span_len, span_seq = self._seq_spans[0]
+            if remaining >= span_len:
+                remaining -= span_len
+                self._seq_spans.popleft()
+                if span_seq > fully_consumed_seq:
+                    fully_consumed_seq = span_seq
+            else:
+                self._seq_spans[0] = (span_len - remaining, span_seq)
+                remaining = 0
+        if fully_consumed_seq > self._last_acked_seq:
+            self._last_acked_seq = fully_consumed_seq
+        return fully_consumed_seq
+
     async def _idle_flush_after_delay(self) -> None:
         try:
             await asyncio.sleep(self._idle_flush_sec)
@@ -733,10 +760,11 @@ class OpenAITranscriptionsAsrStream:
                 return
             chunk = bytes(self._buffer)
             self._buffer.clear()
+            ack_seq = self._consume_seq_bytes(len(chunk))
             start_ms = self._buffer_start_ms
             end_ms = max(start_ms, int(self._total_bytes / self._bytes_per_ms))
             self._buffer_start_ms = end_ms
-            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, self._buffer_max_seq))
+            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, ack_seq))
         except asyncio.CancelledError:
             return
         except ProviderRequestError:
@@ -751,6 +779,7 @@ class OpenAITranscriptionsAsrStream:
         if not self._buffer:
             self._buffer_start_ms = int(self._total_bytes / self._bytes_per_ms)
         self._buffer.extend(pcm_bytes)
+        self._seq_spans.append((len(pcm_bytes), max(0, audio_seq)))
         self._total_bytes += len(pcm_bytes)
         if audio_seq > self._buffer_max_seq:
             self._buffer_max_seq = audio_seq
@@ -765,12 +794,11 @@ class OpenAITranscriptionsAsrStream:
                 break
             chunk = bytes(self._buffer[:split_at])
             del self._buffer[:split_at]
+            seq_for_chunk = self._consume_seq_bytes(len(chunk))
             chunk_dur_ms = int(len(chunk) / self._bytes_per_ms)
             start_ms = self._buffer_start_ms
             end_ms = start_ms + chunk_dur_ms
             self._buffer_start_ms = end_ms
-            # Only attribute the highest sequence to the chunk that finishes draining the buffer.
-            seq_for_chunk = self._buffer_max_seq if len(self._buffer) == 0 else max(0, self._buffer_max_seq - 1)
             await self._enqueue_chunk_safe((chunk, start_ms, end_ms, seq_for_chunk))
         if len(self._buffer) >= self._min_idle_flush_bytes:
             self._schedule_idle_flush_timer()
@@ -783,9 +811,10 @@ class OpenAITranscriptionsAsrStream:
         if len(self._buffer) > 0:
             chunk = bytes(self._buffer)
             self._buffer.clear()
+            ack_seq = self._consume_seq_bytes(len(chunk))
             end_ms = int(self._total_bytes / self._bytes_per_ms)
             await self._enqueue_chunk_safe(
-                (chunk, self._buffer_start_ms, max(self._buffer_start_ms, end_ms), self._buffer_max_seq)
+                (chunk, self._buffer_start_ms, max(self._buffer_start_ms, end_ms), ack_seq)
             )
         await self._enqueue_chunk_safe(None)
 

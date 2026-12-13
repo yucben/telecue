@@ -7,6 +7,7 @@ import com.telecue.app.audio.AndroidListeningServiceController
 import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.BuiltInMicAudioStreamSource
 import com.telecue.app.audio.RmsEnergySpeechDetector
+import com.telecue.app.audio.TelecueNotificationHelper
 import com.telecue.app.audio.VadConfig
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class MicOwner {
     NONE,
@@ -60,6 +62,7 @@ class TelecueAppContainer(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("telecue_config", Context.MODE_PRIVATE)
     private val tokenStore = SecureTokenStore(prefs)
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val isUiForeground: AtomicBoolean = AtomicBoolean(false)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val computeDispatcher = Dispatchers.Default.limitedParallelism(2)
@@ -115,17 +118,26 @@ class TelecueAppContainer(private val appContext: Context) {
         sellerProfileRepository = profileRepository,
         vadSegmenter = VadSegmenter(
             detector = RmsEnergySpeechDetector(normalizationFloor = 500f),
-            config = VadConfig(speechThreshold = 0.30f),
+            config = VadConfig(speechThreshold = 0.30f, postSpeechFrames = 13),
         ),
         cueArbiter = CueArbiter(),
         computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },
-        onSpeechSegmentCaptured = { _, segment -> shadowCoordinator.recordSpeechSegment(segment) },
+        onSpeechSegmentCaptured = { _, segment ->
+            if (segment.track == com.telecue.app.audio.AudioTrackKind.MIC) {
+                shadowCoordinator.recordSpeechSegment(segment)
+            }
+        },
         onAudioGapReported = { fromSeq, toSeq -> shadowCoordinator.reconcileAudioGap(fromSeq, toSeq) },
         onUtterancePersisted = { utterance ->
             val outcome = shadowCoordinator.processUtteranceInShadow(utterance)
             appScope.launch {
                 sessionController.handleShadowOutcome(outcome)
+            }
+        },
+        onProactiveAlert = { title, body ->
+            if (!isUiForeground.get()) {
+                TelecueNotificationHelper.postHeadsUpInsight(appContext, title, body)
             }
         },
     )
@@ -157,6 +169,7 @@ class TelecueAppContainer(private val appContext: Context) {
     val enrollmentState: StateFlow<EnrollmentUiState> = _enrollmentState.asStateFlow()
 
     init {
+        TelecueNotificationHelper.ensureHeadsUpChannel(appContext)
         interruptionObserver.start()
         appScope.launch {
             sessionRuntime.recoverAfterProcessRestart()
