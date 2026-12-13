@@ -17,6 +17,11 @@ class AsrEvent:
     revision: int = 1
     stability: float = 1.0
     ack_seq: int = 0
+    topic_epoch: int = 0
+    capture_start_wall_ms: int = 0
+    capture_end_wall_ms: int = 0
+    ambient_enabled: bool | None = None
+    ambient_gen: int = 0
 
 
 @dataclass(frozen=True)

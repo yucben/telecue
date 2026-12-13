@@ -138,6 +138,25 @@ class CueArbiter(
         }
     }
 
+    /**
+     * Clears any active or loading non-manual cue immediately when ambient auto-mode is muted (B10).
+     */
+    fun clearNonManualIfActive(manualTraceIds: Set<String>) {
+        when (val current = slotState) {
+            is CueSlotState.Loading -> {
+                if (current.traceId !in manualTraceIds) {
+                    slotState = CueSlotState.Idle
+                }
+            }
+            is CueSlotState.Showing -> {
+                if (current.cue.source != CueSource.MANUAL) {
+                    slotState = CueSlotState.Idle
+                }
+            }
+            CueSlotState.Idle -> Unit
+        }
+    }
+
     fun offer(incoming: LiveCue, nowMs: Long): ArbiterDecision {
         if (incoming.source == CueSource.AUTO_SHADOW) {
             return ArbiterDecision.IGNORED_SHADOW

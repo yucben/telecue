@@ -7,6 +7,7 @@ import com.telecue.app.audio.AndroidListeningServiceController
 import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.BuiltInMicAudioStreamSource
 import com.telecue.app.audio.RmsEnergySpeechDetector
+import com.telecue.app.audio.TelecueNotificationHelper
 import com.telecue.app.audio.VadConfig
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
@@ -15,6 +16,7 @@ import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.domain.SessionStatus
 import com.telecue.app.network.OkHttpGatewayClient
+import com.telecue.app.network.SecondBrainInsightCard
 import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.SellerReviewRepository
@@ -31,7 +33,19 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class MicOwner {
     NONE,
@@ -60,6 +74,7 @@ class TelecueAppContainer(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("telecue_config", Context.MODE_PRIVATE)
     private val tokenStore = SecureTokenStore(prefs)
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val isUiForeground: AtomicBoolean = AtomicBoolean(false)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val computeDispatcher = Dispatchers.Default.limitedParallelism(2)
@@ -84,10 +99,15 @@ class TelecueAppContainer(private val appContext: Context) {
         memoryFactDao = database.memoryFactDao(),
         dailyReviewDao = database.dailyReviewDao(),
         database = database,
+        onSessionDeleted = { sid -> purgeDeletedSessionUiState(sid) },
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
     val endpointConfig: StateFlow<GatewayEndpointConfig> = _endpointConfig.asStateFlow()
+
+    private val _gatewayHealthOnline = MutableStateFlow<Boolean?>(null)
+    val gatewayHealthOnline: StateFlow<Boolean?> = _gatewayHealthOnline.asStateFlow()
+    private var healthProbeJob: Job? = null
 
     val audioSource: BuiltInMicAudioStreamSource = BuiltInMicAudioStreamSource(appContext)
     val shadowCoordinator: ShadowModeCoordinator = ShadowModeCoordinator(
@@ -106,6 +126,10 @@ class TelecueAppContainer(private val appContext: Context) {
         authTokenProvider = { _endpointConfig.value.authToken },
     )
 
+    private val inboxJson = Json { ignoreUnknownKeys = true }
+    private val startupInsightInbox: List<SecondBrainInsightCard> = loadPersistedInsightInbox()
+    private val startupInsightCardIds: Set<String> = startupInsightInbox.map { it.cardId }.toSet()
+
     val sessionController: SessionController = SessionController(
         audioSource = audioSource,
         gatewayClient = gatewayClient,
@@ -115,12 +139,16 @@ class TelecueAppContainer(private val appContext: Context) {
         sellerProfileRepository = profileRepository,
         vadSegmenter = VadSegmenter(
             detector = RmsEnergySpeechDetector(normalizationFloor = 500f),
-            config = VadConfig(speechThreshold = 0.30f),
+            config = VadConfig(speechThreshold = 0.30f, postSpeechFrames = 13),
         ),
         cueArbiter = CueArbiter(),
         computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },
-        onSpeechSegmentCaptured = { _, segment -> shadowCoordinator.recordSpeechSegment(segment) },
+        onSpeechSegmentCaptured = { _, segment ->
+            if (segment.track == com.telecue.app.audio.AudioTrackKind.MIC) {
+                shadowCoordinator.recordSpeechSegment(segment)
+            }
+        },
         onAudioGapReported = { fromSeq, toSeq -> shadowCoordinator.reconcileAudioGap(fromSeq, toSeq) },
         onUtterancePersisted = { utterance ->
             val outcome = shadowCoordinator.processUtteranceInShadow(utterance)
@@ -128,6 +156,14 @@ class TelecueAppContainer(private val appContext: Context) {
                 sessionController.handleShadowOutcome(outcome)
             }
         },
+        onProactiveAlert = { title, body ->
+            if (!isUiForeground.get()) {
+                val activeSid = sessionController.uiState.value.session.sessionId
+                TelecueNotificationHelper.postHeadsUpInsight(appContext, title, body, activeSid)
+            }
+        },
+        initialInsightCards = startupInsightInbox,
+        onInsightCardsChanged = { cards -> savePersistedInsightInbox(cards) },
     )
 
     val sessionRuntime: SessionRuntime = SessionRuntime(
@@ -157,10 +193,14 @@ class TelecueAppContainer(private val appContext: Context) {
     val enrollmentState: StateFlow<EnrollmentUiState> = _enrollmentState.asStateFlow()
 
     init {
+        TelecueNotificationHelper.ensureHeadsUpChannel(appContext)
         interruptionObserver.start()
+        refreshGatewayHealth()
         appScope.launch {
             sessionRuntime.recoverAfterProcessRestart()
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
+            val validSids = database.sessionDao().observeAll().first().map { it.sessionId }.toSet()
+            sessionController.retainValidSessionCards(validSids, onlyAmongCardIds = startupInsightCardIds)
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(
@@ -175,6 +215,11 @@ class TelecueAppContainer(private val appContext: Context) {
     fun refreshInterruptionObserverAfterPermissions() {
         interruptionObserver.start()
         interruptionObserver.refreshTelephonyRegistration()
+    }
+
+    private fun purgeDeletedSessionUiState(sessionId: String) {
+        sessionController.purgeSessionCards(sessionId)
+        TelecueNotificationHelper.cancelSessionNotifications(appContext, sessionId)
     }
 
     suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()
@@ -195,6 +240,15 @@ class TelecueAppContainer(private val appContext: Context) {
             .apply()
         tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
+        _gatewayHealthOnline.value = null
+        refreshGatewayHealth()
+    }
+
+    fun refreshGatewayHealth() {
+        healthProbeJob?.cancel()
+        healthProbeJob = appScope.launch {
+            _gatewayHealthOnline.value = reviewApi.checkHealth()
+        }
     }
 
     fun startVoiceprintEnrollment() {
@@ -219,6 +273,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 enrollmentJob = appScope.launch {
                     try {
                         audioSource.capture(AudioCaptureConfig()).collect { frame ->
+                            if (frame.track != com.telecue.app.audio.AudioTrackKind.MIC) return@collect
                             enroller.appendPcm(frame.pcm16)
                             _enrollmentState.value = _enrollmentState.value.copy(
                                 progressFraction = enroller.progressFraction,
@@ -288,6 +343,56 @@ class TelecueAppContainer(private val appContext: Context) {
         }
     }
 
+    private fun loadPersistedInsightInbox(): List<SecondBrainInsightCard> {
+        val raw = prefs.getString(KEY_INSIGHT_INBOX_JSON, null)?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching {
+            inboxJson.parseToJsonElement(raw).jsonArray.mapNotNull { el ->
+                val c = el.jsonObject
+                val cardId = c["cardId"]?.jsonPrimitive?.content.orEmpty()
+                val sessionId = c["sessionId"]?.jsonPrimitive?.content.orEmpty()
+                if (cardId.isBlank() || sessionId.isBlank()) return@mapNotNull null
+                SecondBrainInsightCard(
+                    cardId = cardId,
+                    traceId = c["traceId"]?.jsonPrimitive?.content.orEmpty(),
+                    sessionId = sessionId,
+                    triggerTurnId = c["triggerTurnId"]?.jsonPrimitive?.content.orEmpty(),
+                    kind = c["kind"]?.jsonPrimitive?.content ?: "voice_answer",
+                    headline = c["headline"]?.jsonPrimitive?.content.orEmpty(),
+                    summary = c["summary"]?.jsonPrimitive?.content.orEmpty(),
+                    keyPoints = c["keyPoints"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+                    suggestedAction = c["suggestedAction"]?.jsonPrimitive?.content.orEmpty(),
+                    contextVersion = c["contextVersion"]?.jsonPrimitive?.intOrNull ?: 1,
+                    createdAtMs = c["createdAtMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                )
+            }.take(30)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun savePersistedInsightInbox(cards: List<SecondBrainInsightCard>) {
+        val serialized = buildJsonArray {
+            cards.take(30).forEach { c ->
+                add(
+                    buildJsonObject {
+                        put("cardId", c.cardId)
+                        put("traceId", c.traceId)
+                        put("sessionId", c.sessionId)
+                        put("triggerTurnId", c.triggerTurnId)
+                        put("kind", c.kind)
+                        put("headline", c.headline)
+                        put("summary", c.summary)
+                        put("keyPoints", buildJsonArray { c.keyPoints.forEach { add(it) } })
+                        put("suggestedAction", c.suggestedAction)
+                        put("contextVersion", c.contextVersion)
+                        put("createdAtMs", c.createdAtMs)
+                        put("channel", c.channel)
+                    },
+                )
+            }
+        }.toString()
+        prefs.edit().putString(KEY_INSIGHT_INBOX_JSON, serialized).apply()
+    }
+
     private fun loadEndpointConfig(): GatewayEndpointConfig {
         val ws = prefs.getString(KEY_WS_URL, "ws://127.0.0.1:8000") ?: "ws://127.0.0.1:8000"
         val http = prefs.getString(KEY_HTTP_URL, deriveHttpUrl(ws)) ?: deriveHttpUrl(ws)
@@ -306,6 +411,7 @@ class TelecueAppContainer(private val appContext: Context) {
         private const val KEY_WS_URL = "gateway_ws_url"
         private const val KEY_HTTP_URL = "gateway_http_url"
         private const val KEY_AUTH_TOKEN = "gateway_auth_token"
+        private const val KEY_INSIGHT_INBOX_JSON = "second_brain_insight_inbox_v2"
     }
 }
 

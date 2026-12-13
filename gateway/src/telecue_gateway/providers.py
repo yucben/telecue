@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from dataclasses import dataclass
 import io
 import json
+import re
 import uuid
 import wave
 from collections.abc import AsyncIterator
@@ -123,7 +126,13 @@ def parse_merged_cue_json(raw_text: str) -> LlmCueChunk:
     if not isinstance(payload, dict):
         raise ProviderRequestError("LLM cue payload must be a JSON object")
 
-    should_cue = bool(payload.get("should_cue", True))
+    raw_should_cue = payload.get("should_cue")
+    if isinstance(raw_should_cue, bool):
+        should_cue = raw_should_cue
+    elif isinstance(raw_should_cue, str):
+        should_cue = raw_should_cue.strip().lower() == "true"
+    else:
+        should_cue = False
     topic_key = str(payload.get("topic_key") or "general")[:64]
     raw_category = str(payload.get("category") or "blind_spot_rescue")
     valid_categories: tuple[CueCategory, ...] = (
@@ -257,8 +266,15 @@ class OpenAICompatibleLlmProvider:
                     token = delta_obj.get("content")
                     if isinstance(token, str) and token:
                         collected.append(token)
+                        joined = "".join(collected)
+                        if not request.manual_trigger:
+                            if re.search(r'"should_cue"\s*:\s*(?:false|"false")', joined, re.IGNORECASE):
+                                yield LlmCueChunk(should_cue=False, done=False)
+                                continue
+                            if not re.search(r'"should_cue"\s*:\s*(?:true|"true")', joined, re.IGNORECASE):
+                                continue
                         # Extract only human-readable cue text inside `"lines":[...]` — never stream raw JSON syntax.
-                        display_so_far = extract_partial_cue_lines("".join(collected))
+                        display_so_far = extract_partial_cue_lines(joined)
                         if len(display_so_far) > emitted_display_chars:
                             new_text = display_so_far[emitted_display_chars:]
                             emitted_display_chars = len(display_so_far)
@@ -552,6 +568,20 @@ def _find_smart_split_offset(
     return None
 
 
+@dataclass(frozen=True)
+class _QueuedAsrChunk:
+    pcm_chunk: bytes
+    start_ms: int
+    end_ms: int
+    ack_seq: int
+    topic_epoch: int
+    capture_start_wall_ms: int
+    capture_end_wall_ms: int
+    ambient_enabled: bool | None
+    ambient_gen: int
+    prompt_gen: int
+
+
 class OpenAITranscriptionsAsrStream:
     """Chunked HTTP ASR stream backed by OpenAI-compatible POST /v1/audio/transcriptions."""
 
@@ -581,6 +611,8 @@ class OpenAITranscriptionsAsrStream:
         self._min_idle_flush_bytes = max(int(self._bytes_per_ms * 250), 2)
         self._language = language.strip()
         self._last_transcript_tail = ""
+        self._prompt_generation = 1
+        self._active_topic_epoch = 0
         self._timeout_sec = timeout_sec
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
@@ -590,9 +622,15 @@ class OpenAITranscriptionsAsrStream:
         self._total_bytes = 0
         self._buffer = bytearray()
         self._buffer_start_ms = 0
+        self._buffer_topic_epoch = 0
+        self._buffer_ambient_enabled: bool | None = None
+        self._buffer_ambient_gen = 0
         self._buffer_max_seq = 0
-        self._chunk_queue: asyncio.Queue[tuple[bytes, int, int, int] | None] = asyncio.Queue(maxsize=16)
+        self._last_acked_seq = 0
+        self._frame_spans: deque[tuple[int, int, int, int]] = deque()
+        self._chunk_queue: asyncio.Queue[_QueuedAsrChunk | None] = asyncio.Queue(maxsize=16)
         self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
+        self._in_flight_chunks = 0
         self._worker_task: asyncio.Task[None] | None = None
         self._idle_flush_task: asyncio.Task[None] | None = None
         self._worker_failed = False
@@ -601,6 +639,16 @@ class OpenAITranscriptionsAsrStream:
     @property
     def uses_deferred_ack(self) -> bool:
         return True
+
+    def has_pending_audio(self) -> bool:
+        if self._closed or self._worker_failed:
+            return False
+        return (
+            len(self._buffer) > 0
+            or self._in_flight_chunks > 0
+            or not self._chunk_queue.empty()
+            or not self._event_queue.empty()
+        )
 
     async def start(self) -> None:
         if not self._api_key:
@@ -626,74 +674,104 @@ class OpenAITranscriptionsAsrStream:
                 item = await self._chunk_queue.get()
                 if item is None:
                     break
-                pcm_chunk, start_ms, end_ms, ack_seq = item
-                wav_bytes = pcm16_to_wav_bytes(pcm_chunk, sample_rate_hz=self._sample_rate_hz)
-                data: dict[str, str] = {"model": self._model}
-                if self._language:
-                    data["language"] = self._language
-                if self._last_transcript_tail:
-                    data["prompt"] = self._last_transcript_tail[-80:]
+                self._in_flight_chunks += 1
                 try:
-                    resp = await self._client().post(
-                        self._endpoint_url,
-                        headers=headers,
-                        data=data,
-                        files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+                    pcm_chunk = item.pcm_chunk
+                    start_ms = item.start_ms
+                    end_ms = item.end_ms
+                    ack_seq = item.ack_seq
+                    wav_bytes = pcm16_to_wav_bytes(pcm_chunk, sample_rate_hz=self._sample_rate_hz)
+                    data: dict[str, str] = {"model": self._model}
+                    if self._language:
+                        data["language"] = self._language
+                    # B13: Only attach continuity prompt if this chunk belongs to the active topic/prompt generation!
+                    chunk_in_active_topic = (
+                        item.topic_epoch == self._active_topic_epoch
+                        if (item.topic_epoch > 0 or self._active_topic_epoch > 0)
+                        else item.prompt_gen == self._prompt_generation
                     )
-                except httpx.HTTPError as exc:
-                    self._worker_failed = True
-                    await self._event_queue.put(
-                        ProviderRequestError(f"HTTP ASR transport failure: {type(exc).__name__}")
-                    )
-                    return
-                if resp.status_code >= 400:
-                    self._worker_failed = True
-                    await self._event_queue.put(
-                        ProviderRequestError(f"HTTP ASR endpoint returned HTTP {resp.status_code}")
-                    )
-                    return
-                try:
-                    payload = resp.json()
-                except ValueError:
-                    self._worker_failed = True
-                    await self._event_queue.put(
-                        ProviderRequestError("HTTP ASR endpoint returned invalid JSON")
-                    )
-                    return
-                # Strictly validate OpenAI transcription schema before acknowledging audio (P0-06).
-                if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
-                    self._worker_failed = True
-                    await self._event_queue.put(
-                        ProviderRequestError("HTTP ASR response missing required string 'text' field")
-                    )
-                    return
-                text = payload["text"].strip()
-                if not text:
-                    # Valid empty silence response: emit ACK-only marker so gateway ACKs in event order.
-                    if ack_seq > 0:
-                        await self._event_queue.put(
-                            AsrEvent(
-                                utterance_id="",
-                                text="",
-                                is_final=False,
-                                start_ms=start_ms,
-                                end_ms=end_ms,
-                                ack_seq=ack_seq,
-                            )
+                    if chunk_in_active_topic and self._last_transcript_tail:
+                        data["prompt"] = self._last_transcript_tail[-80:]
+                    try:
+                        resp = await self._client().post(
+                            self._endpoint_url,
+                            headers=headers,
+                            data=data,
+                            files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
                         )
-                    continue
-                self._seq += 1
-                self._last_transcript_tail = (self._last_transcript_tail + text)[-120:]
-                await self._event_queue.put(
-                    AsrEvent(
-                        utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
-                        text=text,
-                        is_final=True,
-                        start_ms=start_ms,
-                        end_ms=end_ms,
-                        ack_seq=ack_seq,
+                    except httpx.HTTPError as exc:
+                        self._worker_failed = True
+                        await self._event_queue.put(
+                            ProviderRequestError(f"HTTP ASR transport failure: {type(exc).__name__}")
+                        )
+                        return
+                    if resp.status_code >= 400:
+                        self._worker_failed = True
+                        await self._event_queue.put(
+                            ProviderRequestError(f"HTTP ASR endpoint returned HTTP {resp.status_code}")
+                        )
+                        return
+                    try:
+                        payload = resp.json()
+                    except ValueError:
+                        self._worker_failed = True
+                        await self._event_queue.put(
+                            ProviderRequestError("HTTP ASR endpoint returned invalid JSON")
+                        )
+                        return
+                    # Strictly validate OpenAI transcription schema before acknowledging audio (P0-06).
+                    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+                        self._worker_failed = True
+                        await self._event_queue.put(
+                            ProviderRequestError("HTTP ASR response missing required string 'text' field")
+                        )
+                        return
+                    text = payload["text"].strip()
+                    if not text:
+                        # Valid empty silence response: emit ACK-only marker so gateway ACKs in event order.
+                        if ack_seq > 0:
+                            await self._event_queue.put(
+                                AsrEvent(
+                                    utterance_id="",
+                                    text="",
+                                    is_final=False,
+                                    start_ms=start_ms,
+                                    end_ms=end_ms,
+                                    ack_seq=ack_seq,
+                                    topic_epoch=item.topic_epoch,
+                                    capture_start_wall_ms=item.capture_start_wall_ms,
+                                    capture_end_wall_ms=item.capture_end_wall_ms,
+                                    ambient_enabled=item.ambient_enabled,
+                                    ambient_gen=item.ambient_gen,
+                                )
+                            )
+                        continue
+                    self._seq += 1
+                    # B13: Never allow an older in-flight HTTP response to restore cleared prompt context!
+                    still_in_active_topic = (
+                        item.topic_epoch == self._active_topic_epoch
+                        if (item.topic_epoch > 0 or self._active_topic_epoch > 0)
+                        else item.prompt_gen == self._prompt_generation
                     )
-                )
+                    if still_in_active_topic:
+                        self._last_transcript_tail = (self._last_transcript_tail + text)[-120:]
+                    await self._event_queue.put(
+                        AsrEvent(
+                            utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
+                            text=text,
+                            is_final=True,
+                            start_ms=start_ms,
+                            end_ms=end_ms,
+                            ack_seq=ack_seq,
+                            topic_epoch=item.topic_epoch,
+                            capture_start_wall_ms=item.capture_start_wall_ms,
+                            capture_end_wall_ms=item.capture_end_wall_ms,
+                            ambient_enabled=item.ambient_enabled,
+                            ambient_gen=item.ambient_gen,
+                        )
+                    )
+                finally:
+                    self._in_flight_chunks = max(0, self._in_flight_chunks - 1)
             await self._event_queue.put(None)
         except asyncio.CancelledError:
             raise
@@ -701,7 +779,7 @@ class OpenAITranscriptionsAsrStream:
             self._worker_failed = True
             await self._event_queue.put(ProviderRequestError(f"HTTP ASR worker failed: {type(exc).__name__}"))
 
-    async def _enqueue_chunk_safe(self, item: tuple[bytes, int, int, int] | None) -> None:
+    async def _enqueue_chunk_safe(self, item: _QueuedAsrChunk | None) -> None:
         """Enqueue without deadlocking if the worker task has already terminated (P0-09)."""
         while True:
             if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
@@ -714,6 +792,13 @@ class OpenAITranscriptionsAsrStream:
             except asyncio.QueueFull:
                 await asyncio.sleep(0.01)
 
+    def reset_prompt_context(self, new_topic_epoch: int = 0) -> None:
+        """Advance topic/prompt generation and clear continuity tail so in-flight old-topic HTTP responses never restore it (B04/B13)."""
+        self._prompt_generation += 1
+        if new_topic_epoch > self._active_topic_epoch:
+            self._active_topic_epoch = new_topic_epoch
+        self._last_transcript_tail = ""
+
     def _cancel_idle_flush_timer(self) -> None:
         task = self._idle_flush_task
         self._idle_flush_task = None
@@ -722,35 +807,131 @@ class OpenAITranscriptionsAsrStream:
 
     def _schedule_idle_flush_timer(self) -> None:
         self._cancel_idle_flush_timer()
-        if self._closed or self._idle_flush_sec <= 0.0 or len(self._buffer) < self._min_idle_flush_bytes:
+        if self._closed or self._idle_flush_sec <= 0.0 or len(self._buffer) == 0:
             return
         self._idle_flush_task = asyncio.create_task(self._idle_flush_after_delay())
+
+    def _consume_frame_bytes(self, consumed_bytes: int) -> tuple[int, int, int]:
+        """Advance byte-aligned (seq, wall_start_ms, wall_end_ms) spans across smart splits & capture gaps (P0-8 / B28)."""
+        remaining = max(0, consumed_bytes)
+        fully_consumed_seq = self._last_acked_seq
+        first_wall_start = 0
+        last_wall_end = 0
+        saw_wall = False
+        while remaining > 0 and self._frame_spans:
+            span_len, span_seq, w_start, w_end = self._frame_spans[0]
+            if remaining >= span_len:
+                remaining -= span_len
+                self._frame_spans.popleft()
+                if span_seq > fully_consumed_seq:
+                    fully_consumed_seq = span_seq
+                if w_end > 0 or w_start > 0:
+                    if not saw_wall:
+                        first_wall_start = w_start
+                        saw_wall = True
+                    last_wall_end = max(last_wall_end, w_end)
+            else:
+                if w_end > 0 or w_start > 0:
+                    ratio = remaining / max(1, span_len)
+                    split_wall = w_start + int(round((w_end - w_start) * ratio))
+                    if not saw_wall:
+                        first_wall_start = w_start
+                        saw_wall = True
+                    last_wall_end = max(last_wall_end, split_wall)
+                    self._frame_spans[0] = (span_len - remaining, span_seq, split_wall, max(split_wall, w_end))
+                else:
+                    self._frame_spans[0] = (span_len - remaining, span_seq, 0, 0)
+                remaining = 0
+        if fully_consumed_seq > self._last_acked_seq:
+            self._last_acked_seq = fully_consumed_seq
+        return fully_consumed_seq, first_wall_start, max(first_wall_start, last_wall_end)
+
+    def _pop_buffered_chunk(self, byte_count: int) -> _QueuedAsrChunk:
+        """Atomically slice `byte_count` from `_buffer`, advance `_frame_spans`, and snapshot provenance (B01/B12/B14/B21/B28)."""
+        take = min(max(0, byte_count), len(self._buffer))
+        chunk = bytes(self._buffer[:take])
+        del self._buffer[:take]
+        ack_seq, w_start, w_end = self._consume_frame_bytes(len(chunk))
+        chunk_dur_ms = int(len(chunk) / self._bytes_per_ms)
+        start_ms = self._buffer_start_ms
+        if len(self._buffer) == 0:
+            end_ms = max(start_ms, int(self._total_bytes / self._bytes_per_ms))
+        else:
+            end_ms = start_ms + chunk_dur_ms
+        self._buffer_start_ms = end_ms
+        return _QueuedAsrChunk(
+            pcm_chunk=chunk,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            ack_seq=ack_seq,
+            topic_epoch=self._buffer_topic_epoch,
+            capture_start_wall_ms=w_start,
+            capture_end_wall_ms=w_end,
+            ambient_enabled=self._buffer_ambient_enabled,
+            ambient_gen=self._buffer_ambient_gen,
+            prompt_gen=self._prompt_generation,
+        )
 
     async def _idle_flush_after_delay(self) -> None:
         try:
             await asyncio.sleep(self._idle_flush_sec)
-            if self._closed or self._worker_failed or len(self._buffer) < self._min_idle_flush_bytes:
+            while self._chunk_queue.full():
+                if (
+                    self._closed
+                    or self._worker_failed
+                    or (self._worker_task is not None and self._worker_task.done())
+                ):
+                    return
+                await asyncio.sleep(0.01)
+            if (
+                self._closed
+                or self._worker_failed
+                or len(self._buffer) == 0
+                or self._chunk_queue.full()
+            ):
                 return
-            chunk = bytes(self._buffer)
-            self._buffer.clear()
-            start_ms = self._buffer_start_ms
-            end_ms = max(start_ms, int(self._total_bytes / self._bytes_per_ms))
-            self._buffer_start_ms = end_ms
-            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, self._buffer_max_seq))
+            # Atomic non-yielding handoff: cancellation at any await above preserves _buffer & _seq_spans (B01/B06).
+            self._chunk_queue.put_nowait(self._pop_buffered_chunk(len(self._buffer)))
         except asyncio.CancelledError:
             return
-        except ProviderRequestError:
-            return
 
-    async def send_audio(self, pcm_bytes: bytes, *, audio_seq: int = 0) -> None:
+    async def send_audio(
+        self,
+        pcm_bytes: bytes,
+        *,
+        audio_seq: int = 0,
+        topic_epoch: int = 0,
+        capture_wall_ms: int = 0,
+        ambient_enabled: bool | None = None,
+        ambient_gen: int = 0,
+    ) -> None:
         if self._closed or not pcm_bytes:
             return
         if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
             raise ProviderRequestError("HTTP ASR worker already failed")
         self._cancel_idle_flush_timer()
+        if topic_epoch > self._active_topic_epoch:
+            self._active_topic_epoch = topic_epoch
+            self._last_transcript_tail = ""
+        # B12/B21: Never merge audio across topic_epoch or ambient_mode boundaries into one HTTP request!
+        if len(self._buffer) > 0 and (
+            topic_epoch != self._buffer_topic_epoch
+            or ambient_enabled != self._buffer_ambient_enabled
+            or ambient_gen != self._buffer_ambient_gen
+        ):
+            await self._enqueue_chunk_safe(self._pop_buffered_chunk(len(self._buffer)))
+
+        frame_dur_ms = max(1, int(round(len(pcm_bytes) / self._bytes_per_ms)))
         if not self._buffer:
             self._buffer_start_ms = int(self._total_bytes / self._bytes_per_ms)
+            self._buffer_topic_epoch = topic_epoch
+            self._buffer_ambient_enabled = ambient_enabled
+            self._buffer_ambient_gen = ambient_gen
+
+        frame_w_end = max(0, capture_wall_ms)
+        frame_w_start = max(0, frame_w_end - frame_dur_ms) if frame_w_end > 0 else 0
         self._buffer.extend(pcm_bytes)
+        self._frame_spans.append((len(pcm_bytes), max(0, audio_seq), frame_w_start, frame_w_end))
         self._total_bytes += len(pcm_bytes)
         if audio_seq > self._buffer_max_seq:
             self._buffer_max_seq = audio_seq
@@ -763,16 +944,8 @@ class OpenAITranscriptionsAsrStream:
             )
             if split_at is None or split_at <= 0:
                 break
-            chunk = bytes(self._buffer[:split_at])
-            del self._buffer[:split_at]
-            chunk_dur_ms = int(len(chunk) / self._bytes_per_ms)
-            start_ms = self._buffer_start_ms
-            end_ms = start_ms + chunk_dur_ms
-            self._buffer_start_ms = end_ms
-            # Only attribute the highest sequence to the chunk that finishes draining the buffer.
-            seq_for_chunk = self._buffer_max_seq if len(self._buffer) == 0 else max(0, self._buffer_max_seq - 1)
-            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, seq_for_chunk))
-        if len(self._buffer) >= self._min_idle_flush_bytes:
+            await self._enqueue_chunk_safe(self._pop_buffered_chunk(split_at))
+        if len(self._buffer) > 0:
             self._schedule_idle_flush_timer()
 
     async def finish(self) -> None:
@@ -781,12 +954,7 @@ class OpenAITranscriptionsAsrStream:
         self._cancel_idle_flush_timer()
         # Never silently discard short trailing audio (P0-06): transcribe any non-empty tail.
         if len(self._buffer) > 0:
-            chunk = bytes(self._buffer)
-            self._buffer.clear()
-            end_ms = int(self._total_bytes / self._bytes_per_ms)
-            await self._enqueue_chunk_safe(
-                (chunk, self._buffer_start_ms, max(self._buffer_start_ms, end_ms), self._buffer_max_seq)
-            )
+            await self._enqueue_chunk_safe(self._pop_buffered_chunk(len(self._buffer)))
         await self._enqueue_chunk_safe(None)
 
     async def events(self) -> AsyncIterator[AsrEvent]:

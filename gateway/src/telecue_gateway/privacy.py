@@ -47,6 +47,14 @@ ALLOWED_EVENTS = frozenset(
         "cue_provider_error",
         "seller_review_generated",
         "seller_review_exported",
+        "deep_assist_completed",
+        "knowledge_note_captured",
+        "ambient_turn_routed",
+        "insight_card_emitted",
+        "cue_policy_downgraded",
+        "deep_retrieve_error",
+        "deep_search_error",
+        "deep_reason_error",
     }
 )
 
@@ -66,7 +74,7 @@ ALLOWED_REASONS = frozenset(
     }
 )
 
-ALLOWED_CHANNELS = frozenset({"slow_llm", "deterministic_fallback", "fast_cue"})
+ALLOWED_CHANNELS = frozenset({"slow_llm", "deterministic_fallback", "fast_cue", "slow", "fast", "fallback"})
 ALLOWED_ERROR_CODES = frozenset(
     {
         "ProviderConfigError",
@@ -81,7 +89,7 @@ ALLOWED_ERROR_CODES = frozenset(
     }
 )
 
-OPAQUE_ID_KEYS = frozenset({"trace_id", "session_id", "cue_id"})
+OPAQUE_ID_KEYS = frozenset({"trace_id", "session_id", "cue_id", "card_id", "turn_id"})
 NUMERIC_KEYS = frozenset({"ts_ms", "byte_len", "elapsed_ms", "context_version", "utterance_count", "cue_count"})
 
 SESSION_PATH_RE = re.compile(r"(/(?:ws|api/v1)/sessions/)[^/\s\"'?]+")

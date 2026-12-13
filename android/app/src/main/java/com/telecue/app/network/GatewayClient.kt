@@ -1,12 +1,19 @@
 package com.telecue.app.network
 
+import com.telecue.app.audio.AudioTrackKind
 import com.telecue.app.cue.LiveCue
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
 import com.telecue.app.domain.SellerProfile
+import java.io.IOException
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -68,6 +75,22 @@ sealed interface GatewayEvent {
         val isFinal: Boolean,
         val revision: Int = 1,
         val stability: Double = 1.0,
+        val track: String = "mic",
+        val speaker: String = "uncertain",
+        val captureStartWallMs: Long = 0L,
+        val captureWallMs: Long = 0L,
+        val topicEpoch: Int = 0,
+    ) : GatewayEvent
+
+    data class InsightLoading(
+        val traceId: String,
+        val turnId: String,
+        val contextVersion: Int,
+        val message: String,
+    ) : GatewayEvent
+
+    data class InsightCardReceived(
+        val card: SecondBrainInsightCard,
     ) : GatewayEvent
 
     data class CueDelta(
@@ -94,6 +117,21 @@ sealed interface GatewayEvent {
     data class GatewayError(val code: String, val message: String) : GatewayEvent
 }
 
+data class SecondBrainInsightCard(
+    val cardId: String,
+    val traceId: String,
+    val sessionId: String,
+    val triggerTurnId: String,
+    val kind: String,
+    val headline: String,
+    val summary: String,
+    val keyPoints: List<String> = emptyList(),
+    val suggestedAction: String = "",
+    val contextVersion: Int = 1,
+    val createdAtMs: Long = 0L,
+    val channel: String = "slow",
+)
+
 /**
  * Per-connection scoped event stream handle preventing any cross-session or stale-socket contamination (P0-2).
  */
@@ -119,9 +157,35 @@ interface GatewayClient {
         profileRevision: Int = 1,
     ): GatewayConnectionHandle = connect(sessionId, sellerProfile, contextVersion)
 
+    suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int = 1,
+        recentUtterances: List<UtteranceEntity> = emptyList(),
+        profileRevision: Int = 1,
+        protocolVersion: Int = 3,
+        topicEpoch: Int = 1,
+        ambientAuto: Boolean = true,
+    ): GatewayConnectionHandle = connectV2(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+    )
+
     suspend fun sendAudio(pcm16: ByteArray): Boolean
     suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean =
         sendAudio(pcm16)
+    suspend fun sendDualTrackAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+        track: AudioTrackKind = AudioTrackKind.MIC,
+        captureWallMs: Long = 0L,
+    ): Boolean = sendSequencedAudio(streamEpoch, audioSeq, pcm16)
 
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
     suspend fun triggerAutoCue(
@@ -131,6 +195,11 @@ interface GatewayClient {
         mode: String = "auto_shadow",
     ) {}
     suspend fun updateContextVersion(contextVersion: Int)
+    suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) =
+        updateContextVersion(contextVersion)
+    suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean, topicEpoch: Int) =
+        updateContextVersion(contextVersion, resetTopic)
+    suspend fun setAmbientAutoMode(enabled: Boolean) {}
     suspend fun updateSellerProfile(profile: SellerProfile) {}
     suspend fun endSession()
     fun disconnect()
@@ -151,11 +220,39 @@ fun encodeV2AudioFrame(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Byte
     return out
 }
 
+fun encodeV3AudioFrame(
+    streamEpoch: Int,
+    audioSeq: Long,
+    pcm16: ByteArray,
+    track: AudioTrackKind = AudioTrackKind.MIC,
+    captureWallMs: Long = 0L,
+): ByteArray {
+    val sampleCount = pcm16.size / 2
+    val out = ByteArray(29 + pcm16.size)
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
+    buf.put('T'.code.toByte())
+    buf.put('C'.code.toByte())
+    buf.put('Q'.code.toByte())
+    buf.put('3'.code.toByte())
+    buf.putInt(streamEpoch.coerceAtLeast(0))
+    buf.putLong(audioSeq.coerceAtLeast(0L))
+    buf.putInt(sampleCount.coerceAtLeast(0))
+    buf.put(track.wireId)
+    buf.putLong(captureWallMs.coerceAtLeast(0L))
+    buf.put(pcm16)
+    return out
+}
+
 data class BufferedAudioChunk(
     val pcm16: ByteArray,
     val captureStartMs: Long,
     val captureEndMs: Long,
     val audioSeq: Long = 0L,
+    val track: AudioTrackKind = AudioTrackKind.MIC,
+    val topicEpoch: Int = 1,
+    val contextVersion: Int = 1,
+    val ambientEnabled: Boolean = true,
+    val ambientGeneration: Int = 1,
 )
 
 /**
@@ -178,6 +275,11 @@ class BoundedPcmRingBuffer(
         captureStartMs: Long = 0L,
         captureEndMs: Long = 0L,
         audioSeq: Long = 0L,
+        track: AudioTrackKind = AudioTrackKind.MIC,
+        topicEpoch: Int = 1,
+        contextVersion: Int = 1,
+        ambientEnabled: Boolean = true,
+        ambientGeneration: Int = 1,
     ) {
         if (chunk.isEmpty()) return
         if (chunk.size > maxBytes) {
@@ -191,6 +293,11 @@ class BoundedPcmRingBuffer(
                     captureStartMs = captureStartMs,
                     captureEndMs = captureEndMs,
                     audioSeq = audioSeq,
+                    track = track,
+                    topicEpoch = topicEpoch,
+                    contextVersion = contextVersion,
+                    ambientEnabled = ambientEnabled,
+                    ambientGeneration = ambientGeneration,
                 ),
             )
             bufferedBytes = maxBytes
@@ -202,7 +309,19 @@ class BoundedPcmRingBuffer(
             droppedChunks += 1
             evictedAudioMs += evicted.pcm16.size / 32L
         }
-        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs, audioSeq))
+        queue.addLast(
+            BufferedAudioChunk(
+                pcm16 = chunk,
+                captureStartMs = captureStartMs,
+                captureEndMs = captureEndMs,
+                audioSeq = audioSeq,
+                track = track,
+                topicEpoch = topicEpoch,
+                contextVersion = contextVersion,
+                ambientEnabled = ambientEnabled,
+                ambientGeneration = ambientGeneration,
+            ),
+        )
         bufferedBytes += chunk.size
     }
 
@@ -228,6 +347,9 @@ class BoundedPcmRingBuffer(
 
     fun isNotEmpty(): Boolean = queue.isNotEmpty()
 
+    fun minTopicMetadata(): Pair<Int, Int>? =
+        queue.minByOrNull { it.topicEpoch }?.let { it.topicEpoch to it.contextVersion }
+
     fun clear() {
         queue.clear()
         bufferedBytes = 0
@@ -251,15 +373,70 @@ class ExponentialBackoffPolicy(
     }
 }
 
+/**
+ * Bypasses Android VPN-injected system HTTP proxies (e.g. FlClash/Mihomo 127.0.0.1:7890) for
+ * Tailscale (*.ts.net, 100.64.0.0/10), loopback, and RFC1918 LAN endpoints so OkHttp dials directly
+ * through the OS/TUN routing table instead of sending an unroutable HTTP CONNECT domain tunnel.
+ */
+object TailscaleTunDirectProxySelector : ProxySelector() {
+    override fun select(uri: URI?): List<Proxy> {
+        val rawHost = uri?.host?.trim()?.trim('[', ']')?.lowercase().orEmpty()
+        if (rawHost.isEmpty() || shouldBypassSystemHttpProxy(rawHost)) {
+            return listOf(Proxy.NO_PROXY)
+        }
+        val fallback = runCatching { getDefault()?.select(uri) }.getOrNull()
+        return if (fallback.isNullOrEmpty()) listOf(Proxy.NO_PROXY) else fallback
+    }
+
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+
+    internal fun shouldBypassSystemHttpProxy(host: String): Boolean {
+        val h = host.trim().trim('[', ']').lowercase()
+        if (h == "localhost" || h == "::1" || h.endsWith(".ts.net") || h.endsWith(".local")) {
+            return true
+        }
+        if (h.startsWith("fd7a:115c:a1e0:")) {
+            return true
+        }
+        val parts = h.split('.')
+        if (parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } }) {
+            val o0 = parts[0].toIntOrNull() ?: return false
+            val o1 = parts[1].toIntOrNull() ?: return false
+            if (o0 == 127 || o0 == 10) return true
+            if (o0 == 192 && o1 == 168) return true
+            if (o0 == 172 && o1 in 16..31) return true
+            if (o0 == 100 && o1 in 64..127) return true
+        }
+        return false
+    }
+}
+
+fun buildTunSafeOkHttpClient(
+    connectTimeoutSeconds: Long = 10L,
+    readTimeoutSeconds: Long = 10L,
+    writeTimeoutSeconds: Long = 15L,
+    pingIntervalSeconds: Long = 0L,
+): OkHttpClient = OkHttpClient.Builder()
+    .proxySelector(TailscaleTunDirectProxySelector)
+    .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+    .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+    .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
+    .apply {
+        if (pingIntervalSeconds > 0L) {
+            pingInterval(pingIntervalSeconds, TimeUnit.SECONDS)
+        }
+    }
+    .build()
+
 class OkHttpGatewayClient(
     private val baseWsUrlProvider: () -> String,
     private val authTokenProvider: () -> String = { "" },
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = buildTunSafeOkHttpClient(pingIntervalSeconds = 20L),
 ) : GatewayClient {
     constructor(
         baseWsUrl: String,
         authToken: String = "",
-        httpClient: OkHttpClient = OkHttpClient(),
+        httpClient: OkHttpClient = buildTunSafeOkHttpClient(pingIntervalSeconds = 20L),
     ) : this({ baseWsUrl }, { authToken }, httpClient)
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -297,6 +474,27 @@ class OkHttpGatewayClient(
         streamEpoch: Int,
         recentUtterances: List<UtteranceEntity>,
         profileRevision: Int,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = 2,
+        topicEpoch = 1,
+    )
+
+    override suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
@@ -318,6 +516,9 @@ class OkHttpGatewayClient(
             streamEpoch = streamEpoch,
             recentUtterances = recentUtterances,
             profileRevision = profileRevision,
+            protocolVersion = protocolVersion,
+            topicEpoch = topicEpoch,
+            ambientAuto = ambientAuto,
         )
 
         val disconnectEmitted = AtomicBoolean(false)
@@ -390,6 +591,19 @@ class OkHttpGatewayClient(
         return ws.send(framed.toByteString())
     }
 
+    override suspend fun sendDualTrackAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+        track: AudioTrackKind,
+        captureWallMs: Long,
+    ): Boolean {
+        val ws = socket
+        if (!isConnected || ws == null) return false
+        val framed = encodeV3AudioFrame(streamEpoch, audioSeq, pcm16, track, captureWallMs)
+        return ws.send(framed.toByteString())
+    }
+
     override suspend fun triggerManualCue(
         traceId: String,
         triggerUtteranceId: String?,
@@ -420,10 +634,32 @@ class OkHttpGatewayClient(
         socket?.send(payload)
     }
 
-    override suspend fun updateContextVersion(contextVersion: Int) {
+    override suspend fun updateContextVersion(contextVersion: Int) =
+        updateContextVersion(contextVersion, resetTopic = true)
+
+    override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) {
         val payload = buildJsonObject {
             put("type", "context_update")
             put("context_version", contextVersion)
+            put("reset_topic", resetTopic)
+        }.toString()
+        socket?.send(payload)
+    }
+
+    override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean, topicEpoch: Int) {
+        val payload = buildJsonObject {
+            put("type", "context_update")
+            put("context_version", contextVersion)
+            put("reset_topic", resetTopic)
+            put("topic_epoch", topicEpoch.coerceAtLeast(1))
+        }.toString()
+        socket?.send(payload)
+    }
+
+    override suspend fun setAmbientAutoMode(enabled: Boolean) {
+        val payload = buildJsonObject {
+            put("type", "ambient_mode")
+            put("enabled", enabled)
         }.toString()
         socket?.send(payload)
     }
@@ -480,31 +716,60 @@ class OkHttpGatewayClient(
             )
         }
 
-    private fun buildSessionStartJson(
+    internal fun buildSessionStartJson(
         profile: SellerProfile,
         contextVersion: Int,
         streamEpoch: Int = 1,
         recentUtterances: List<UtteranceEntity> = emptyList(),
         profileRevision: Int = 1,
-    ): String =
-        buildJsonObject {
+        protocolVersion: Int = 3,
+        topicEpoch: Int = 1,
+        ambientAuto: Boolean = true,
+    ): String {
+        val cleanProto = protocolVersion.coerceIn(1, 3)
+        val cleanTopicEpoch = topicEpoch.coerceAtLeast(1)
+        return buildJsonObject {
             put("type", "session_start")
-            put("protocol_version", 2)
+            put("protocol_version", cleanProto)
             put("stream_epoch", streamEpoch)
             put("context_version", contextVersion)
+            if (cleanProto >= 3) {
+                put("topic_epoch", cleanTopicEpoch)
+                put("ambient_auto", ambientAuto)
+            }
             put("profile_revision", maxOf(profileRevision, profile.profileRevision))
             put("seller_profile", buildSellerProfileJsonObject(profile))
-            if (recentUtterances.isNotEmpty()) {
+            // B18: Never serialize playback/media utterances when speaking to a legacy v1/v2 Gateway!
+            val eligibleUtterances = if (cleanProto >= 3) {
+                recentUtterances
+            } else {
+                recentUtterances.filter {
+                    it.track != "playback" && !it.speakerRole.equals("MEDIA", ignoreCase = true)
+                }
+            }
+            if (eligibleUtterances.isNotEmpty()) {
                 put(
                     "recent_utterances",
                     buildJsonArray {
-                        recentUtterances.takeLast(8).forEach { u ->
+                        eligibleUtterances.takeLast(8).forEach { u ->
                             add(
                                 buildJsonObject {
                                     put("utterance_id", u.utteranceId)
                                     put("session_id", u.sessionId)
                                     put("text", u.text)
-                                    put("speaker", u.speakerRole.lowercase())
+                                    val wireTrack = if (u.track == "playback") "playback" else "mic"
+                                    val wireSpeaker = if (cleanProto >= 3 && wireTrack == "playback") {
+                                        "media"
+                                    } else {
+                                        val lower = u.speakerRole.lowercase()
+                                        if (lower in setOf("owner", "interlocutor", "uncertain")) lower else "uncertain"
+                                    }
+                                    put("speaker", wireSpeaker)
+                                    if (cleanProto >= 3) {
+                                        put("track", wireTrack)
+                                        put("capture_wall_ms", u.captureWallMs.coerceAtLeast(0L))
+                                        put("topic_epoch", u.topicEpoch.coerceAtLeast(1))
+                                    }
                                     put("start_ms", u.startMs)
                                     put("end_ms", u.endMs)
                                     put("is_final", u.isFinal)
@@ -515,6 +780,7 @@ class OkHttpGatewayClient(
                 )
             }
         }.toString()
+    }
 
     internal fun parseGatewayMessage(raw: String): GatewayEvent? {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
@@ -550,6 +816,37 @@ class OkHttpGatewayClient(
                     isFinal = u["is_final"]?.jsonPrimitive?.booleanOrNull ?: true,
                     revision = u["revision"]?.jsonPrimitive?.intOrNull ?: 1,
                     stability = u["stability"]?.jsonPrimitive?.doubleOrNull ?: 1.0,
+                    track = u["track"]?.jsonPrimitive?.content ?: "mic",
+                    speaker = u["speaker"]?.jsonPrimitive?.content ?: "uncertain",
+                    captureStartWallMs = u["capture_start_wall_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    captureWallMs = u["capture_wall_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    topicEpoch = u["topic_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
+                )
+            }
+            "insight_loading" -> GatewayEvent.InsightLoading(
+                traceId = obj["trace_id"]?.jsonPrimitive?.content.orEmpty(),
+                turnId = obj["turn_id"]?.jsonPrimitive?.content.orEmpty(),
+                contextVersion = obj["context_version"]?.jsonPrimitive?.intOrNull ?: 0,
+                message = obj["message"]?.jsonPrimitive?.content ?: "第二大脑思考中…",
+            )
+            "insight_card" -> {
+                val c = obj["card"]?.jsonObject ?: return null
+                val pts = c["key_points"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content } ?: emptyList()
+                GatewayEvent.InsightCardReceived(
+                    SecondBrainInsightCard(
+                        cardId = c["card_id"]?.jsonPrimitive?.content.orEmpty(),
+                        traceId = c["trace_id"]?.jsonPrimitive?.content.orEmpty(),
+                        sessionId = c["session_id"]?.jsonPrimitive?.content.orEmpty(),
+                        triggerTurnId = c["trigger_turn_id"]?.jsonPrimitive?.content.orEmpty(),
+                        kind = c["kind"]?.jsonPrimitive?.content ?: "voice_answer",
+                        headline = c["headline"]?.jsonPrimitive?.content.orEmpty(),
+                        summary = c["summary"]?.jsonPrimitive?.content.orEmpty(),
+                        keyPoints = pts,
+                        suggestedAction = c["suggested_action"]?.jsonPrimitive?.content.orEmpty(),
+                        contextVersion = c["context_version"]?.jsonPrimitive?.intOrNull ?: 1,
+                        createdAtMs = c["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                        channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                    ),
                 )
             }
             "cue_delta" -> GatewayEvent.CueDelta(

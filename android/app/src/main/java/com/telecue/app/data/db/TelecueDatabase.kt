@@ -20,7 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MemoryFactEntity::class,
         DailyReviewEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class TelecueDatabase : RoomDatabase() {
@@ -124,13 +124,22 @@ abstract class TelecueDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN topicEpoch INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE utterances ADD COLUMN track TEXT NOT NULL DEFAULT 'mic'")
+                db.execSQL("ALTER TABLE utterances ADD COLUMN captureWallMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE utterances ADD COLUMN topicEpoch INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun build(context: Context): TelecueDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 TelecueDatabase::class.java,
                 "telecue.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .build()
     }
 }

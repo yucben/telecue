@@ -83,6 +83,23 @@ private enum class TelecueTab {
 
 class MainActivity : ComponentActivity() {
     private lateinit var container: TelecueAppContainer
+    private var notificationPermissionPrompted = false
+
+    override fun onResume() {
+        super.onResume()
+        if (::container.isInitialized) {
+            container.isUiForeground.set(true)
+            container.refreshGatewayHealth()
+        }
+    }
+
+    override fun onPause() {
+        if (::container.isInitialized) {
+            container.isUiForeground.set(false)
+        }
+        super.onPause()
+    }
+
     private var pendingAfterPermission: (() -> Unit)? = null
 
     private val permissionLauncher = registerForActivityResult(
@@ -136,18 +153,30 @@ class MainActivity : ComponentActivity() {
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    private fun needsNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
     private fun runWithAudioPermissions(onGranted: () -> Unit) {
-        if (hasMicPermission()) {
+        if (hasMicPermission() && (!needsNotificationPermission() || notificationPermissionPrompted)) {
             container.refreshInterruptionObserverAfterPermissions()
             onGranted()
             return
         }
         val required = buildList {
-            add(Manifest.permission.RECORD_AUDIO)
-            add(Manifest.permission.READ_PHONE_STATE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (!hasMicPermission()) {
+                add(Manifest.permission.RECORD_AUDIO)
+                add(Manifest.permission.READ_PHONE_STATE)
+            }
+            if (needsNotificationPermission()) {
+                notificationPermissionPrompted = true
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+        if (required.isEmpty()) {
+            container.refreshInterruptionObserverAfterPermissions()
+            onGranted()
+            return
         }
         pendingAfterPermission = onGranted
         permissionLauncher.launch(required.toTypedArray())
@@ -165,6 +194,7 @@ fun TelecueShellScreen(
     val liveUi by container.sessionController.uiState.collectAsState()
     val playbackCaptureActive by InternalAudioProjectionBridge.isActiveFlow.collectAsState()
     val endpointCfg by container.endpointConfig.collectAsState()
+    val gatewayOnline by container.gatewayHealthOnline.collectAsState()
     val enrollment by container.enrollmentState.collectAsState()
     val sessions by container.database.sessionDao().observeAll().collectAsState(initial = emptyList())
     val knowledgeNotes by container.database.memoryFactDao().observeForScope("knowledge_note").collectAsState(initial = emptyList())
@@ -227,11 +257,19 @@ fun TelecueShellScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 val connStatus = when {
-                    liveUi.connected -> "网关已连接 · ${endpointCfg.wsUrl}"
+                    liveUi.connected -> "网关已连接（实时收音中） · ${endpointCfg.wsUrl}"
                     liveUi.reconnecting -> "弱网重连中（内存缓存 ${liveUi.bufferedAudioBytes / 1024} KB）"
-                    else -> "网关未连接 · ${endpointCfg.wsUrl}"
+                    gatewayOnline == true -> "网关在线（待命，点「开始会话」开启收音） · ${endpointCfg.wsUrl}"
+                    gatewayOnline == false -> "网关不可达 · ${endpointCfg.wsUrl}"
+                    else -> "正在检测网关… · ${endpointCfg.wsUrl}"
                 }
-                Text(text = connStatus, color = TextMuted, fontSize = 12.sp)
+                val connColor = when {
+                    liveUi.connected || gatewayOnline == true -> AccentCyan
+                    liveUi.reconnecting -> AccentAmber
+                    gatewayOnline == false -> DangerRed
+                    else -> TextMuted
+                }
+                Text(text = connStatus, color = connColor, fontSize = 12.sp)
                 liveUi.lastError?.let { err ->
                     Text(text = "异常：$err", color = DangerRed, fontSize = 12.sp)
                 }
@@ -292,27 +330,46 @@ fun TelecueShellScreen(
                                 }
                             },
                         )
-                        if (playbackCaptureActive) {
-                            Button(
-                                onClick = { TelecueListeningService.disablePlaybackCapture(context) },
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = AccentCyan,
-                                    contentColor = AmoledBlack,
-                                ),
-                            ) {
-                                Text("耳机内录已开启 · 混音收听中（点此关闭）")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (playbackCaptureActive) {
+                                Button(
+                                    onClick = { TelecueListeningService.disablePlaybackCapture(context) },
+                                    modifier = Modifier.weight(1.3f),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AccentCyan,
+                                        contentColor = AmoledBlack,
+                                    ),
+                                ) {
+                                    Text("耳机内录双轨已开（点此关）", fontSize = 12.sp)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onRequestPlaybackCapture() },
+                                    modifier = Modifier.weight(1.3f),
+                                ) {
+                                    Text("开启耳机内录（听抖音/会议）", fontSize = 12.sp)
+                                }
                             }
-                        } else {
                             OutlinedButton(
-                                onClick = { onRequestPlaybackCapture() },
-                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    container.appScope.launch {
+                                        container.sessionController.setAmbientAutoEnabled(!liveUi.ambientAutoEnabled)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Text("开启耳机内录（戴耳机听抖音/播客/会议）")
+                                Text(
+                                    text = if (liveUi.ambientAutoEnabled) "常驻思考：开启" else "常驻思考：静音",
+                                    color = if (liveUi.ambientAutoEnabled) AccentCyan else TextMuted,
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
                         Text(
-                            text = "说明：系统弹「屏幕共享/投射」仅用于 Android 抓取耳机内音频，不录屏、不传任何画面。",
+                            text = "说明：麦克风与耳机内录已物理分轨（被动刷视频不乱弹窗，开口提问或遇谈判异议自动响应，切后台可弹顶部横幅通知）。",
                             color = TextMuted,
                             fontSize = 11.sp,
                         )
@@ -365,7 +422,9 @@ fun TelecueShellScreen(
                                     val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "ad_hoc"
                                     uiScope.launch {
                                         deepAssistLoading = true
+                                        val activeEpoch = container.database.sessionDao().getById(sid)?.topicEpoch ?: 1
                                         val dbUtts = container.database.utteranceDao().listForSession(sid)
+                                            .filter { it.topicEpoch == activeEpoch }
                                         val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
                                             liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
                                                 UtteranceEntity(
@@ -376,6 +435,7 @@ fun TelecueShellScreen(
                                                     startMs = idx * 1000L,
                                                     endMs = (idx + 1) * 1000L,
                                                     isFinal = true,
+                                                    topicEpoch = activeEpoch,
                                                 )
                                             }
                                         } else {
@@ -411,7 +471,10 @@ fun TelecueShellScreen(
                                     uiScope.launch {
                                         noteSaving = true
                                         noteBanner = null
+                                        val sessionRow = container.database.sessionDao().getById(sid)
+                                        val activeEpoch = sessionRow?.topicEpoch ?: 1
                                         val dbUtts = container.database.utteranceDao().listForSession(sid)
+                                            .filter { it.topicEpoch == activeEpoch }
                                         val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
                                             liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
                                                 UtteranceEntity(
@@ -422,6 +485,7 @@ fun TelecueShellScreen(
                                                     startMs = idx * 1000L,
                                                     endMs = (idx + 1) * 1000L,
                                                     isFinal = true,
+                                                    topicEpoch = activeEpoch,
                                                 )
                                             }
                                         } else {
@@ -433,30 +497,20 @@ fun TelecueShellScreen(
                                             profile = sellerProfile,
                                         )
                                         if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
-                                            val formatted = buildString {
-                                                append("【").append(note.title).append("】\n")
-                                                append(note.summary)
-                                                if (note.keyPoints.isNotEmpty()) {
-                                                    append("\n")
-                                                    note.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
-                                                }
-                                                if (note.tags.isNotEmpty()) {
-                                                    append("#").append(note.tags.joinToString(" #"))
-                                                }
-                                            }.trim()
-                                            container.database.memoryFactDao().upsert(
-                                                MemoryFactEntity(
-                                                    factId = "kn_${UUID.randomUUID().toString().take(8)}",
-                                                    sessionId = sid,
-                                                    scopeId = "knowledge_note",
-                                                    summary = formatted,
-                                                    trustLevel = "knowledge_card",
-                                                    sourceRefsJson = note.sourceExcerpt,
-                                                    ownerApproved = true,
-                                                    createdAtMs = System.currentTimeMillis(),
-                                                ),
+                                            val saved = container.dailyMemoryRepository.saveKnowledgeNoteFact(
+                                                sessionId = sid,
+                                                factId = "kn_${UUID.randomUUID().toString().take(8)}",
+                                                title = note.title,
+                                                summary = note.summary,
+                                                keyPoints = note.keyPoints,
+                                                tags = note.tags,
+                                                sourceExcerpt = note.sourceExcerpt,
                                             )
-                                            noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
+                                            if (saved) {
+                                                noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
+                                            } else {
+                                                noteBanner = "请先开启或选择一个有效会话再保存知识卡片"
+                                            }
                                         } else {
                                             noteBanner = "暂无足够转写内容，请先收听几句再点「记为知识」"
                                         }
@@ -467,6 +521,92 @@ fun TelecueShellScreen(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text(if (noteSaving) "提炼中…" else "记为知识")
+                            }
+                        }
+                        liveUi.insightLoadingMessage?.let { loadingMsg ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceElevated, RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                            ) {
+                                Text(
+                                    text = loadingMsg,
+                                    color = AccentCyan,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                        liveUi.insightCards.take(15).forEach { card ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceElevated, RoundedCornerShape(14.dp))
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = if (card.kind == "voice_answer") "第二大脑主动解答" else "第二大脑主动联想",
+                                        color = AccentCyan,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                uiScope.launch {
+                                                    val saved = container.dailyMemoryRepository.saveInsightCardFact(card)
+                                                    if (saved) {
+                                                        noteBanner = "已存入知识卡片：${card.headline}"
+                                                    } else {
+                                                        container.sessionController.purgeSessionCards(card.sessionId)
+                                                        noteBanner = "原会话已删除，无法保存该卡片"
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Text("存卡片", fontSize = 11.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { container.sessionController.dismissInsightCard(card.cardId) },
+                                        ) {
+                                            Text("收起", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = card.headline,
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (card.summary.isNotBlank()) {
+                                    Text(
+                                        text = card.summary,
+                                        color = TextMuted,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                                card.keyPoints.forEach { pt ->
+                                    Text(
+                                        text = "• $pt",
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                                if (card.suggestedAction.isNotBlank()) {
+                                    Text(
+                                        text = "启发/行动：${card.suggestedAction}",
+                                        color = AccentAmber,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
                             }
                         }
                         noteBanner?.let { banner ->

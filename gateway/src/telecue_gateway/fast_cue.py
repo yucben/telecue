@@ -173,6 +173,23 @@ class FastCueCoordinator:
             send_json=send_json,
         )
 
+    async def cancel_auto_only(
+        self,
+        session_id: str,
+        send_json: SendJsonFn,
+    ) -> None:
+        """Cancel in-flight automatic cues when Owner mutes ambient mode, preserving manual rescues (B10)."""
+        if (
+            self._active_task is not None
+            and not self._active_task.done()
+            and self._active_source in ("auto_live", "auto_shadow")
+        ):
+            await self._cancel_active(
+                session_id=session_id,
+                reason="gated_out",
+                send_json=send_json,
+            )
+
     async def shutdown(self) -> None:
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()

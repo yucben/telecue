@@ -4,9 +4,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-SpeakerRole = Literal["owner", "interlocutor", "uncertain"]
+SpeakerRole = Literal["owner", "interlocutor", "uncertain", "media"]
+AudioTrack = Literal["mic", "playback"]
 CueCategory = Literal["blind_spot_rescue", "concept_decode", "requirement_probe"]
 CueSource = Literal["manual", "auto_shadow", "auto_live"]
+InsightKind = Literal["voice_answer", "proactive_insight"]
 LatencyStageName = Literal[
     "audio_received",
     "asr_final",
@@ -45,11 +47,30 @@ class Utterance(BaseModel):
     session_id: str
     text: str
     speaker: SpeakerRole = "uncertain"
+    track: AudioTrack = "mic"
+    capture_start_wall_ms: int = Field(default=0, ge=0)
+    capture_wall_ms: int = Field(default=0, ge=0)
+    topic_epoch: int = Field(default=1, ge=1)
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     is_final: bool = True
     revision: int = Field(default=1, ge=1)
     stability: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class InsightCardEnvelope(BaseModel):
+    card_id: str
+    trace_id: str
+    session_id: str
+    trigger_turn_id: str
+    kind: InsightKind = "voice_answer"
+    headline: str
+    summary: str
+    key_points: list[str] = Field(default_factory=list)
+    suggested_action: str = ""
+    context_version: int = Field(ge=0)
+    created_at_ms: int = Field(ge=0)
+    channel: str = "slow"
 
 
 class CueEnvelope(BaseModel):
@@ -84,6 +105,7 @@ class CueGenerationRequest(BaseModel):
     context_version: int = Field(ge=0)
     manual_trigger: bool = True
     cue_source: CueSource | None = None
+    episode_context: str = ""
     verified_evidence: list[dict[str, str]] = Field(default_factory=list)
 
     def resolved_source(self) -> CueSource:

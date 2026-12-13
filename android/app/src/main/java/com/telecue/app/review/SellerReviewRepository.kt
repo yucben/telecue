@@ -11,6 +11,7 @@ import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CommitmentCandidate
 import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.domain.SellerProfile
+import com.telecue.app.network.buildTunSafeOkHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -98,19 +99,38 @@ interface ReviewGatewayApi {
 class OkHttpReviewGatewayApi(
     private val baseHttpUrlProvider: () -> String,
     private val authTokenProvider: () -> String = { "" },
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = buildTunSafeOkHttpClient(
+        connectTimeoutSeconds = 10L,
+        readTimeoutSeconds = 25L,
+        writeTimeoutSeconds = 15L,
+    ),
 ) : ReviewGatewayApi {
     constructor(
         baseHttpUrl: String,
         authToken: String = "",
-        httpClient: OkHttpClient = OkHttpClient(),
+        httpClient: OkHttpClient = buildTunSafeOkHttpClient(
+            connectTimeoutSeconds = 10L,
+            readTimeoutSeconds = 25L,
+            writeTimeoutSeconds = 15L,
+        ),
     ) : this({ baseHttpUrl }, { authToken }, httpClient)
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
+        val base = baseHttpUrlProvider().trim().trimEnd('/')
+        if (base.isEmpty()) return@withContext false
+        runCatching {
+            httpClient.newBuilder()
+                .callTimeout(4, TimeUnit.SECONDS)
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .build()
+                .newCall(Request.Builder().url("$base/health").get().build())
+                .execute()
+                .use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
 
     override suspend fun fetchReview(
         sessionId: String,
@@ -131,7 +151,7 @@ class OkHttpReviewGatewayApi(
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string() ?: return@use null
-                parseReviewPayload(sessionId, raw)
+                parseReviewPayload(sessionId, raw, utterances)
             }
         }.getOrNull()
     }
@@ -154,6 +174,7 @@ class OkHttpReviewGatewayApi(
                                 put("session_id", u.sessionId)
                                 put("text", u.text)
                                 put("speaker", u.speakerRole.lowercase())
+                                put("track", if (u.track == "playback") "playback" else "mic")
                                 put("start_ms", u.startMs)
                                 put("end_ms", u.endMs)
                                 put("is_final", u.isFinal)
@@ -218,6 +239,7 @@ class OkHttpReviewGatewayApi(
                                 put("session_id", u.sessionId)
                                 put("text", u.text)
                                 put("speaker", u.speakerRole.lowercase())
+                                put("track", if (u.track == "playback") "playback" else "mic")
                                 put("start_ms", u.startMs)
                                 put("end_ms", u.endMs)
                                 put("is_final", u.isFinal)
@@ -277,6 +299,7 @@ class OkHttpReviewGatewayApi(
                                 put("session_id", u.sessionId)
                                 put("text", u.text)
                                 put("speaker", u.speakerRole.lowercase())
+                                put("track", if (u.track == "playback") "playback" else "mic")
                                 put("start_ms", u.startMs)
                                 put("end_ms", u.endMs)
                                 put("is_final", u.isFinal)
@@ -336,8 +359,13 @@ class OkHttpReviewGatewayApi(
             )
         }.toString()
 
-    internal fun parseReviewPayload(sessionId: String, raw: String): SessionReviewData? {
+    internal fun parseReviewPayload(
+        sessionId: String,
+        raw: String,
+        utterances: List<UtteranceEntity> = emptyList(),
+    ): SessionReviewData? {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val byId = utterances.associateBy { it.utteranceId }
         val seenIds = mutableSetOf<String>()
         val commitments = obj["commitment_candidates"]?.jsonArray?.mapNotNull { el ->
             val item = el.jsonObject
@@ -345,6 +373,15 @@ class OkHttpReviewGatewayApi(
             val quote = item["source_quote"]?.jsonPrimitive?.content.orEmpty().trim()
             val summary = item["summary"]?.jsonPrimitive?.content.orEmpty().trim()
             if (summary.isEmpty() || quote.isEmpty()) return@mapNotNull null
+            if (byId.isNotEmpty()) {
+                val src = byId[uttId] ?: return@mapNotNull null
+                if (src.track == "playback" || src.speakerRole.equals("MEDIA", ignoreCase = true)) {
+                    return@mapNotNull null
+                }
+                val normQuote = quote.replace(Regex("\\s+"), " ").lowercase()
+                val normText = src.text.trim().replace(Regex("\\s+"), " ").lowercase()
+                if (normQuote.length < 2 || !normText.contains(normQuote)) return@mapNotNull null
+            }
             val uniqueId = stableCommitmentId(uttId, quote, summary)
             if (!seenIds.add(uniqueId)) return@mapNotNull null
             CommitmentCandidate(
@@ -386,11 +423,21 @@ class SellerReviewRepository(
         sessionId: String,
         onlineApi: ReviewGatewayApi? = null,
     ): SessionReviewData {
+        val allUtterances = utteranceDao.listForSession(sessionId)
+        val mediaUtteranceIds = allUtterances
+            .filter { it.track == "playback" || it.speakerRole.equals("MEDIA", ignoreCase = true) }
+            .mapTo(mutableSetOf()) { it.utteranceId }
         val refreshed = if (onlineApi != null) {
-            val utterances = utteranceDao.listForSession(sessionId)
             val cues = cueDao.listForSession(sessionId)
             val profile = profileRepository.loadOrDefault()
-            onlineApi.fetchReview(sessionId, utterances, cues, profile)
+            onlineApi.fetchReview(sessionId, allUtterances, cues, profile)?.let { online ->
+                // N17: Reject any online commitment referencing a playback/MEDIA utterance!
+                online.copy(
+                    commitmentCandidates = online.commitmentCandidates.filter { cand ->
+                        cand.sourceUtteranceId !in mediaUtteranceIds
+                    },
+                )
+            }
         } else {
             null
         }
@@ -551,6 +598,9 @@ class SellerReviewRepository(
 
         val commitmentRegex = Regex("(发你|发给您|周五|明天|下周|给你报价|安排演示|follow up|send you)", RegexOption.IGNORE_CASE)
         val candidates = utterances.mapNotNull { u ->
+            if (u.track == "playback" || u.speakerRole.equals("MEDIA", ignoreCase = true)) {
+                return@mapNotNull null
+            }
             if (commitmentRegex.containsMatchIn(u.text)) {
                 val summary = u.text.take(90)
                 CommitmentCandidate(
