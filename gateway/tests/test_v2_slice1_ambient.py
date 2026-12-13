@@ -1346,10 +1346,10 @@ def test_r5_b1_b2_b3_promo_isolation_closed_half_allowlist_duizhe_and_auto_only_
     p_80_only = SellerProfile(pricing_boundaries=["最低可给八折"])
     assert validate_cue_commercial_safety(["可以打八折半出售"], p_80_only, now_ms=now_ms).downgraded is False
 
-    # B7-1 + R7-NB1..NB3: Separate strict approval regex vs broad detection regex:
-    # Duration/negated profile entries ("打折半年", "打折半个月", "折半年付款", "本季无对折返现活动", "没有五折") MUST NEVER approve 5折!
+    # B7-1 + B8-1: Separate strict approval regex vs broad fail-closed detection regex!
     for non_approving_boundary in (
         "新客首年打折半年",
+        "新客首年打 折半",
         "限时打折半个月",
         "年付最低九折，打折半年后恢复原价",
         "九五折，折半年付款",
@@ -1360,12 +1360,24 @@ def test_r5_b1_b2_b3_promo_isolation_closed_half_allowlist_duizhe_and_auto_only_
         prof = SellerProfile(pricing_boundaries=[non_approving_boundary])
         assert validate_cue_commercial_safety(["可以给您打五折"], prof, now_ms=now_ms).downgraded is True, non_approving_boundary
         assert validate_cue_commercial_safety(["给您打对折"], prof, now_ms=now_ms).downgraded is True, non_approving_boundary
-    # Positive "无需审批可给九折" still approves 9折 while blocking 5折; non-discount duration cues aren't over-blocked
+        assert validate_cue_commercial_safety(["可以买一送一"], prof, now_ms=now_ms).downgraded is True, non_approving_boundary
     p_no_approval_needed = SellerProfile(pricing_boundaries=["无需审批可给九折"])
     assert validate_cue_commercial_safety(["标准年付可给九折"], p_no_approval_needed, now_ms=now_ms).downgraded is False
-    assert validate_cue_commercial_safety(["打折半年内有效"], p_no_approval_needed, now_ms=now_ms).downgraded is False
     assert validate_cue_commercial_safety(["曲折半天才谈下来"], p_no_approval_needed, now_ms=now_ms).downgraded is False
-    assert validate_cue_commercial_safety(["给您对折中间商不赚差价"], p_no_approval_needed, now_ms=now_ms).downgraded is True
+    for must_block_cue in (
+        "本周折半出售",
+        "这波折半优惠",
+        "原价两千折半收费",
+        "一千折半",
+        "可以给您折半年费",
+        "全场折半天天有",
+        "全场折半日用品",
+        "会员折半个月卡",
+        "折半期间下单",
+        "买二对折",
+        "给您对折中间商不赚差价",
+    ):
+        assert validate_cue_commercial_safety([must_block_cue], p_no_approval_needed, now_ms=now_ms).downgraded is True, must_block_cue
 
     # 4) R5-NB5: ambient_mode(true) while already enabled cancels in-flight auto cue while preserving manual cue!
     class SlowCueLlm(AmbientFakeLlmProvider):

@@ -16,8 +16,8 @@ _HALF_STEP_NEXT_ALLOW_RE = (
 _DISCOUNT_DETECT_RE = re.compile(
     rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半{_HALF_STEP_NEXT_ALLOW_RE})?"
     r"|打\s*对\s*折"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])对\s*折(?!(?:扣|旧|中(?!间)|衷|服(?!务)|射|返(?!现|利|还|点)|线|叠(?!加)))"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}曲转挫周波弯百千])(?:打\s*)?折\s*半(?!(?:查找|搜索|插入|法|年|载|月|个|周|星期|天|日|宿|夜|小时|钟头|分钟|秒|季|学期|期))"
+    r"|(?<![针面核比校反绝应相])对\s*折(?!(?:扣|旧|中(?!间)|衷|服(?!务)|射|返(?!现|利|还|点)|线|叠(?!加)))"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}曲转挫弯])(?:打\s*)?折\s*半(?!(?:查找|搜索|插入|法))"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
     re.IGNORECASE,
@@ -26,8 +26,8 @@ _DISCOUNT_DETECT_RE = re.compile(
 # "打折半年" / "折半年付款" / "打折半个月" must NEVER authorize 5折!
 _DISCOUNT_APPROVAL_RE = re.compile(
     rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半{_HALF_STEP_NEXT_ALLOW_RE})?"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])(?:打\s*)?对\s*折{_HALF_STEP_NEXT_ALLOW_RE}"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}打曲转挫周波弯百千])折\s*半{_HALF_STEP_NEXT_ALLOW_RE}"
+    r"|(?<![针面核比校反绝应相])(?:打\s*)?对\s*折" + _HALF_STEP_NEXT_ALLOW_RE +
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}打曲转挫周波弯百千])(?<!打\s)折\s*半{_HALF_STEP_NEXT_ALLOW_RE}"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
     re.IGNORECASE,
