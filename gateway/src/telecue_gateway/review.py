@@ -71,10 +71,13 @@ def verify_commitment_evidence(
     """Reject hallucinated or empty commitment quotes; require exact substring of referenced Utterance."""
     if not utterance_id or utterance_id not in utterances_by_id:
         return False
+    src_utt = utterances_by_id[utterance_id]
+    if src_utt.track == "playback" or src_utt.speaker == "media":
+        return False
     norm_quote = _normalize_quote(quote)
     if len(norm_quote) < 2:
         return False
-    norm_source = _normalize_quote(utterances_by_id[utterance_id].text)
+    norm_source = _normalize_quote(src_utt.text)
     return norm_quote in norm_source
 
 
@@ -157,6 +160,8 @@ def build_deterministic_review(request: SellerReviewRequest) -> SellerReviewResp
 
     seen_ids: set[str] = set()
     for utt in request.utterances:
+        if utt.track == "playback" or utt.speaker == "media":
+            continue
         if COMMITMENT_PATTERNS.search(utt.text):
             summary = utt.text[:90]
             cid = _stable_commitment_id(utt.utterance_id, utt.text, summary)

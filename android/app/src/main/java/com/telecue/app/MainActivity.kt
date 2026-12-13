@@ -363,6 +363,170 @@ fun TelecueShellScreen(
                             color = TextMuted,
                             fontSize = 11.sp,
                         )
+                        GlanceableCueSection(
+                            slotState = liveUi.cueSlot,
+                            canTriggerRescue = liveUi.session.status == SessionStatus.ACTIVE,
+                            onManualRescue = {
+                                container.appScope.launch {
+                                    container.sessionController.triggerManualRescue()
+                                }
+                            },
+                            onSwipeDismiss = {
+                                container.appScope.launch {
+                                    container.sessionController.dismissActiveCue("swiped_left")
+                                }
+                            },
+                            onToggleBookmark = {
+                                container.appScope.launch {
+                                    container.sessionController.toggleActiveBookmark()
+                                }
+                            },
+                            onFeedback = { fb: CueFeedback ->
+                                container.appScope.launch {
+                                    container.sessionController.setActiveFeedback(fb)
+                                }
+                            },
+                            onCueDisplayed = { cueId ->
+                                container.appScope.launch {
+                                    container.sessionController.markCueRendered(cueId)
+                                }
+                            },
+                            onAdvanceTopic = {
+                                container.appScope.launch {
+                                    container.sessionController.advanceTopicContext()
+                                }
+                            },
+                            assistedSuggestion = liveUi.assistedSuggestion,
+                            onExpandAssisted = {
+                                container.appScope.launch {
+                                    container.sessionController.expandAssistedSuggestion()
+                                }
+                            },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "ad_hoc"
+                                    uiScope.launch {
+                                        deepAssistLoading = true
+                                        val activeEpoch = container.database.sessionDao().getById(sid)?.topicEpoch ?: 1
+                                        val dbUtts = container.database.utteranceDao().listForSession(sid)
+                                            .filter { it.topicEpoch == activeEpoch }
+                                        val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
+                                            liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
+                                                UtteranceEntity(
+                                                    utteranceId = "live_$idx",
+                                                    sessionId = sid,
+                                                    text = txt,
+                                                    speakerRole = "UNCERTAIN",
+                                                    startMs = idx * 1000L,
+                                                    endMs = (idx + 1) * 1000L,
+                                                    isFinal = true,
+                                                    topicEpoch = activeEpoch,
+                                                )
+                                            }
+                                        } else {
+                                            dbUtts
+                                        }
+                                        val cueLines = when (val s = liveUi.cueSlot) {
+                                            is CueSlotState.Showing -> listOfNotNull(s.cue.line1, s.cue.line2)
+                                            else -> emptyList()
+                                        }
+                                        deepAssistResult = container.reviewApi.fetchDeepAssist(
+                                            sessionId = sid,
+                                            utterances = fallbackUtts,
+                                            profile = sellerProfile,
+                                            currentCueLines = cueLines,
+                                        ) ?: DeepAssistResult(
+                                            headline = "未能获取深度解答",
+                                            conceptBreakdown = "请确认网关在线且已转写出几句内容后再试。",
+                                            keyPoints = emptyList(),
+                                            suggestedReply = "",
+                                            channel = "fallback",
+                                        )
+                                        deepAssistLoading = false
+                                    }
+                                },
+                                enabled = !deepAssistLoading,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (deepAssistLoading) "深挖中…" else "深度展开（慢脑）")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "knowledge_inbox"
+                                    uiScope.launch {
+                                        noteSaving = true
+                                        noteBanner = null
+                                        val sessionRow = container.database.sessionDao().getById(sid)
+                                        val activeEpoch = sessionRow?.topicEpoch ?: 1
+                                        val dbUtts = container.database.utteranceDao().listForSession(sid)
+                                            .filter { it.topicEpoch == activeEpoch }
+                                        val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
+                                            liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
+                                                UtteranceEntity(
+                                                    utteranceId = "live_$idx",
+                                                    sessionId = sid,
+                                                    text = txt,
+                                                    speakerRole = "UNCERTAIN",
+                                                    startMs = idx * 1000L,
+                                                    endMs = (idx + 1) * 1000L,
+                                                    isFinal = true,
+                                                    topicEpoch = activeEpoch,
+                                                )
+                                            }
+                                        } else {
+                                            dbUtts
+                                        }
+                                        val note = container.reviewApi.captureKnowledgeNote(
+                                            sessionId = sid,
+                                            utterances = fallbackUtts,
+                                            profile = sellerProfile,
+                                        )
+                                        if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
+                                            if (container.database.sessionDao().getById(sid) != null) {
+                                                val formatted = buildString {
+                                                    append("【").append(note.title).append("】\n")
+                                                    append(note.summary)
+                                                    if (note.keyPoints.isNotEmpty()) {
+                                                        append("\n")
+                                                        note.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
+                                                    }
+                                                    if (note.tags.isNotEmpty()) {
+                                                        append("#").append(note.tags.joinToString(" #"))
+                                                    }
+                                                }.trim()
+                                                container.database.memoryFactDao().upsert(
+                                                    MemoryFactEntity(
+                                                        factId = "kn_${UUID.randomUUID().toString().take(8)}",
+                                                        sessionId = sid,
+                                                        scopeId = "knowledge_note",
+                                                        summary = formatted,
+                                                        trustLevel = "knowledge_card",
+                                                        sourceRefsJson = note.sourceExcerpt,
+                                                        ownerApproved = true,
+                                                        createdAtMs = System.currentTimeMillis(),
+                                                    ),
+                                                )
+                                                noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
+                                            } else {
+                                                noteBanner = "请先开启或选择一个有效会话再保存知识卡片"
+                                            }
+                                        } else {
+                                            noteBanner = "暂无足够转写内容，请先收听几句再点「记为知识」"
+                                        }
+                                        noteSaving = false
+                                    }
+                                },
+                                enabled = !noteSaving,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (noteSaving) "提炼中…" else "记为知识")
+                            }
+                        }
                         liveUi.insightLoadingMessage?.let { loadingMsg ->
                             Column(
                                 modifier = Modifier
@@ -447,159 +611,6 @@ fun TelecueShellScreen(
                                         fontWeight = FontWeight.Medium,
                                     )
                                 }
-                            }
-                        }
-                        GlanceableCueSection(
-                            slotState = liveUi.cueSlot,
-                            canTriggerRescue = liveUi.session.status == SessionStatus.ACTIVE,
-                            onManualRescue = {
-                                container.appScope.launch {
-                                    container.sessionController.triggerManualRescue()
-                                }
-                            },
-                            onSwipeDismiss = {
-                                container.appScope.launch {
-                                    container.sessionController.dismissActiveCue("swiped_left")
-                                }
-                            },
-                            onToggleBookmark = {
-                                container.appScope.launch {
-                                    container.sessionController.toggleActiveBookmark()
-                                }
-                            },
-                            onFeedback = { fb: CueFeedback ->
-                                container.appScope.launch {
-                                    container.sessionController.setActiveFeedback(fb)
-                                }
-                            },
-                            onCueDisplayed = { cueId ->
-                                container.appScope.launch {
-                                    container.sessionController.markCueRendered(cueId)
-                                }
-                            },
-                            onAdvanceTopic = {
-                                container.appScope.launch {
-                                    container.sessionController.advanceTopicContext()
-                                }
-                            },
-                            assistedSuggestion = liveUi.assistedSuggestion,
-                            onExpandAssisted = {
-                                container.appScope.launch {
-                                    container.sessionController.expandAssistedSuggestion()
-                                }
-                            },
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "ad_hoc"
-                                    uiScope.launch {
-                                        deepAssistLoading = true
-                                        val dbUtts = container.database.utteranceDao().listForSession(sid)
-                                        val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
-                                            liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
-                                                UtteranceEntity(
-                                                    utteranceId = "live_$idx",
-                                                    sessionId = sid,
-                                                    text = txt,
-                                                    speakerRole = "UNCERTAIN",
-                                                    startMs = idx * 1000L,
-                                                    endMs = (idx + 1) * 1000L,
-                                                    isFinal = true,
-                                                )
-                                            }
-                                        } else {
-                                            dbUtts
-                                        }
-                                        val cueLines = when (val s = liveUi.cueSlot) {
-                                            is CueSlotState.Showing -> listOfNotNull(s.cue.line1, s.cue.line2)
-                                            else -> emptyList()
-                                        }
-                                        deepAssistResult = container.reviewApi.fetchDeepAssist(
-                                            sessionId = sid,
-                                            utterances = fallbackUtts,
-                                            profile = sellerProfile,
-                                            currentCueLines = cueLines,
-                                        ) ?: DeepAssistResult(
-                                            headline = "未能获取深度解答",
-                                            conceptBreakdown = "请确认网关在线且已转写出几句内容后再试。",
-                                            keyPoints = emptyList(),
-                                            suggestedReply = "",
-                                            channel = "fallback",
-                                        )
-                                        deepAssistLoading = false
-                                    }
-                                },
-                                enabled = !deepAssistLoading,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(if (deepAssistLoading) "深挖中…" else "深度展开（慢脑）")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "knowledge_inbox"
-                                    uiScope.launch {
-                                        noteSaving = true
-                                        noteBanner = null
-                                        val dbUtts = container.database.utteranceDao().listForSession(sid)
-                                        val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
-                                            liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
-                                                UtteranceEntity(
-                                                    utteranceId = "live_$idx",
-                                                    sessionId = sid,
-                                                    text = txt,
-                                                    speakerRole = "UNCERTAIN",
-                                                    startMs = idx * 1000L,
-                                                    endMs = (idx + 1) * 1000L,
-                                                    isFinal = true,
-                                                )
-                                            }
-                                        } else {
-                                            dbUtts
-                                        }
-                                        val note = container.reviewApi.captureKnowledgeNote(
-                                            sessionId = sid,
-                                            utterances = fallbackUtts,
-                                            profile = sellerProfile,
-                                        )
-                                        if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
-                                            val formatted = buildString {
-                                                append("【").append(note.title).append("】\n")
-                                                append(note.summary)
-                                                if (note.keyPoints.isNotEmpty()) {
-                                                    append("\n")
-                                                    note.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
-                                                }
-                                                if (note.tags.isNotEmpty()) {
-                                                    append("#").append(note.tags.joinToString(" #"))
-                                                }
-                                            }.trim()
-                                            container.database.memoryFactDao().upsert(
-                                                MemoryFactEntity(
-                                                    factId = "kn_${UUID.randomUUID().toString().take(8)}",
-                                                    sessionId = sid,
-                                                    scopeId = "knowledge_note",
-                                                    summary = formatted,
-                                                    trustLevel = "knowledge_card",
-                                                    sourceRefsJson = note.sourceExcerpt,
-                                                    ownerApproved = true,
-                                                    createdAtMs = System.currentTimeMillis(),
-                                                ),
-                                            )
-                                            noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
-                                        } else {
-                                            noteBanner = "暂无足够转写内容，请先收听几句再点「记为知识」"
-                                        }
-                                        noteSaving = false
-                                    }
-                                },
-                                enabled = !noteSaving,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(if (noteSaving) "提炼中…" else "记为知识")
                             }
                         }
                         noteBanner?.let { banner ->

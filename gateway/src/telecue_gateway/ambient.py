@@ -118,12 +118,14 @@ class _TransmittedAudioSpan:
     wall_start_ms: int
     wall_end_ms: int
     topic_epoch: int
+    ambient_enabled: bool = True
+    ambient_gen: int = 1
 
 
 class TrackTimelineMapper:
-    """Maps per-track stream millisecond offsets to capture wall-clock intervals and originating topic_epoch (B04/B08/B09)."""
+    """Maps per-track stream millisecond offsets to capture wall-clock intervals and originating provenance (B04/B08/B14/B21)."""
 
-    def __init__(self, sample_rate_hz: int = 16000, max_spans_per_track: int = 512) -> None:
+    def __init__(self, sample_rate_hz: int = 16000, max_spans_per_track: int = 16384) -> None:
         self._bytes_per_ms = max(1.0, (sample_rate_hz * 2) / 1000.0)
         self._max_spans = max_spans_per_track
         self._spans: dict[AudioTrack, deque[_TransmittedAudioSpan]] = {
@@ -141,6 +143,8 @@ class TrackTimelineMapper:
         capture_wall_ms: int,
         fallback_now_ms: int,
         topic_epoch: int,
+        ambient_enabled: bool = True,
+        ambient_gen: int = 1,
     ) -> None:
         if pcm_byte_len <= 0:
             return
@@ -159,6 +163,8 @@ class TrackTimelineMapper:
                 wall_start_ms=w_start,
                 wall_end_ms=w_end,
                 topic_epoch=topic_epoch,
+                ambient_enabled=ambient_enabled,
+                ambient_gen=ambient_gen,
             )
         )
         while len(dq) > self._max_spans:
@@ -173,7 +179,7 @@ class TrackTimelineMapper:
         fallback_now_ms: int,
         current_topic_epoch: int,
         is_final: bool = True,
-    ) -> tuple[int, int, int]:
+    ) -> tuple[int, int, int, bool, int]:
         if is_final and asr_end_ms > self._asr_completed_ms[track]:
             self._asr_completed_ms[track] = asr_end_ms
 
@@ -183,23 +189,25 @@ class TrackTimelineMapper:
             for sp in dq
             if sp.stream_end_ms > asr_start_ms and sp.stream_start_ms < max(asr_start_ms + 1, asr_end_ms)
         ]
-        if not overlapping and dq:
-            # Fallback for custom/mock ASR streams whose timestamps are synthetic (e.g. 0..2000 per call):
-            # consume the earliest unconsumed span on this track in FIFO order!
+        if not overlapping and dq and dq[0].stream_start_ms <= asr_end_ms:
+            # FIFO fallback ONLY when earliest span precedes/matches synthetic mock ASR timestamps;
+            # NEVER borrow a newer future span whose stream_start_ms > asr_end_ms (B14)!
             overlapping = [dq.popleft()]
-        else:
+        elif overlapping:
             while dq and is_final and dq[0].stream_end_ms <= asr_end_ms:
                 dq.popleft()
 
         if not overlapping:
             dur = max(0, asr_end_ms - asr_start_ms)
-            return max(0, fallback_now_ms - dur), fallback_now_ms, current_topic_epoch
+            # Fail closed on missing span mapping (topic_epoch=0, ambient_enabled=False) so evicted old frames never impersonate current topic (B14)!
+            return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0
 
         wall_start = overlapping[0].wall_start_ms
         wall_end = overlapping[-1].wall_end_ms
-        # Use minimum topic_epoch across contributing spans so any pre-reset audio never leaks into a new topic (B04).
         orig_epoch = min(sp.topic_epoch for sp in overlapping)
-        return wall_start, max(wall_start, wall_end), orig_epoch
+        orig_ambient_enabled = all(sp.ambient_enabled for sp in overlapping)
+        orig_ambient_gen = overlapping[-1].ambient_gen
+        return wall_start, max(wall_start, wall_end), orig_epoch, orig_ambient_enabled, orig_ambient_gen
 
     def mark_completed(self, *, track: AudioTrack, asr_end_ms: int) -> None:
         if asr_end_ms > self._asr_completed_ms[track]:
@@ -315,10 +323,16 @@ class EpisodeBuffer:
         if now_wall_ms is not None:
             self._prune(now_wall_ms)
         ep = self._active_topic_epoch if topic_epoch is None else topic_epoch
-        relevant = [e for e in self._entries if e.topic_epoch == ep][-max_entries:]
+        relevant = sorted(
+            (e for e in self._entries if e.topic_epoch == ep),
+            key=lambda item: (item.wall_start_ms, item.wall_end_ms),
+        )[-max_entries:]
         if not relevant:
             return ""
-        base = self._base_wall_ms if self._base_wall_ms is not None else relevant[0].wall_start_ms
+        base = min(
+            self._base_wall_ms if self._base_wall_ms is not None else relevant[0].wall_start_ms,
+            relevant[0].wall_start_ms,
+        )
         lines: list[str] = []
         prev_end: int | None = None
         for entry in relevant:
@@ -328,14 +342,16 @@ class EpisodeBuffer:
             track_label = "耳机媒体" if entry.track == "playback" else "麦克风"
             handled = f"[已提示:{entry.handled_tag}]" if entry.handled_tag else ""
             lines.append(f"[{rel_sec}s][{track_label}]{handled} {entry.text}")
-            prev_end = entry.wall_end_ms
+            prev_end = max(prev_end or 0, entry.wall_end_ms)
         return "\n".join(lines)
 
     def _prune(self, now_wall_ms: int) -> None:
-        while len(self._entries) > self._max_entries:
-            self._entries.popleft()
         cutoff = now_wall_ms - self._max_age_ms
-        while self._entries and self._entries[0].wall_end_ms < cutoff:
+        if any(e.wall_end_ms < cutoff for e in self._entries):
+            kept = [e for e in self._entries if e.wall_end_ms >= cutoff]
+            self._entries.clear()
+            self._entries.extend(kept)
+        while len(self._entries) > self._max_entries:
             self._entries.popleft()
 
 

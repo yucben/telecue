@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 object TelecueNotificationHelper {
     const val INSIGHT_CHANNEL_ID = "telecue_second_brain_heads_up"
     private val nextNotificationId = AtomicInteger(2100)
+    private val sessionNotificationIds = mutableMapOf<String, MutableSet<Int>>()
 
     fun ensureHeadsUpChannel(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -41,6 +42,7 @@ object TelecueNotificationHelper {
         context: Context,
         title: String,
         body: String,
+        sessionId: String? = null,
     ): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -74,9 +76,25 @@ object TelecueNotificationHelper {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .build()
 
-        return runCatching {
+        val posted = runCatching {
             manager.notify(id, notification)
             true
         }.getOrDefault(false)
+        if (posted && !sessionId.isNullOrBlank()) {
+            synchronized(sessionNotificationIds) {
+                sessionNotificationIds.getOrPut(sessionId) { mutableSetOf() }.add(id)
+            }
+        }
+        return posted
+    }
+
+    fun cancelSessionNotifications(context: Context, sessionId: String) {
+        if (sessionId.isBlank()) return
+        val ids = synchronized(sessionNotificationIds) {
+            sessionNotificationIds.remove(sessionId)?.toList().orEmpty()
+        }
+        if (ids.isEmpty()) return
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        ids.forEach { id -> runCatching { manager.cancel(id) } }
     }
 }

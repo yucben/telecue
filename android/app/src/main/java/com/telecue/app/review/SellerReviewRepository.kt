@@ -154,6 +154,7 @@ class OkHttpReviewGatewayApi(
                                 put("session_id", u.sessionId)
                                 put("text", u.text)
                                 put("speaker", u.speakerRole.lowercase())
+                                put("track", if (u.track == "playback") "playback" else "mic")
                                 put("start_ms", u.startMs)
                                 put("end_ms", u.endMs)
                                 put("is_final", u.isFinal)
@@ -218,6 +219,7 @@ class OkHttpReviewGatewayApi(
                                 put("session_id", u.sessionId)
                                 put("text", u.text)
                                 put("speaker", u.speakerRole.lowercase())
+                                put("track", if (u.track == "playback") "playback" else "mic")
                                 put("start_ms", u.startMs)
                                 put("end_ms", u.endMs)
                                 put("is_final", u.isFinal)
@@ -277,6 +279,7 @@ class OkHttpReviewGatewayApi(
                                 put("session_id", u.sessionId)
                                 put("text", u.text)
                                 put("speaker", u.speakerRole.lowercase())
+                                put("track", if (u.track == "playback") "playback" else "mic")
                                 put("start_ms", u.startMs)
                                 put("end_ms", u.endMs)
                                 put("is_final", u.isFinal)
@@ -551,6 +554,9 @@ class SellerReviewRepository(
 
         val commitmentRegex = Regex("(发你|发给您|周五|明天|下周|给你报价|安排演示|follow up|send you)", RegexOption.IGNORE_CASE)
         val candidates = utterances.mapNotNull { u ->
+            if (u.track == "playback" || u.speakerRole.equals("MEDIA", ignoreCase = true)) {
+                return@mapNotNull null
+            }
             if (commitmentRegex.containsMatchIn(u.text)) {
                 val summary = u.text.take(90)
                 CommitmentCandidate(

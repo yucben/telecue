@@ -114,6 +114,14 @@ def parse_binary_audio_frame(
             capture_wall_ms=0,
             frame_version=2,
         )
+    if len(raw) >= V3_AUDIO_HEADER_SIZE and raw[:4] == V3_AUDIO_MAGIC:
+        _m3, _ep3, _sq3, sc3, tid3, _cw3 = V3_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
+        if tid3 in (TRACK_ID_MIC, TRACK_ID_PLAYBACK) and sc3 > 0 and (len(raw) - V3_AUDIO_HEADER_SIZE) == sc3 * 2:
+            raise ValueError("TCQ3 frame received on protocol_version 1 connection")
+    if len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
+        _m2, ep2, sq2, sc2 = V2_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
+        if ep2 > 0 and sq2 > 0 and sc2 > 0 and (len(raw) - V2_AUDIO_HEADER_SIZE) == sc2 * 2:
+            raise ValueError("TCQ2 frame received on protocol_version 1 connection")
     return DecodedAudioFrame(
         is_v2=False,
         stream_epoch=0,

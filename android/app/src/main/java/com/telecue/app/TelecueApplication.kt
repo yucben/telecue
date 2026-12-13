@@ -138,7 +138,8 @@ class TelecueAppContainer(private val appContext: Context) {
         },
         onProactiveAlert = { title, body ->
             if (!isUiForeground.get()) {
-                TelecueNotificationHelper.postHeadsUpInsight(appContext, title, body)
+                val activeSid = sessionController.uiState.value.session.sessionId
+                TelecueNotificationHelper.postHeadsUpInsight(appContext, title, body, activeSid)
             }
         },
     )
@@ -193,6 +194,7 @@ class TelecueAppContainer(private val appContext: Context) {
 
     private fun purgeDeletedSessionUiState(sessionId: String) {
         sessionController.purgeSessionCards(sessionId)
+        TelecueNotificationHelper.cancelSessionNotifications(appContext, sessionId)
     }
 
     suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()
@@ -237,6 +239,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 enrollmentJob = appScope.launch {
                     try {
                         audioSource.capture(AudioCaptureConfig()).collect { frame ->
+                            if (frame.track != com.telecue.app.audio.AudioTrackKind.MIC) return@collect
                             enroller.appendPcm(frame.pcm16)
                             _enrollmentState.value = _enrollmentState.value.copy(
                                 progressFraction = enroller.progressFraction,

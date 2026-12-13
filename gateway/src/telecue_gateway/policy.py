@@ -6,10 +6,10 @@ from dataclasses import dataclass
 
 from telecue_gateway.domain import SellerProfile
 
-# Concrete commercial commitments: Arabic & Chinese discounts (bounded so "八五折"/"85折" never matches suffix "五折"/"5折", B02).
+# Concrete commercial commitments: Arabic & Chinese discounts with strict boundaries across whitespace & decimals (B02/B19).
 _DISCOUNT_RE = re.compile(
-    r"(?:(?<![\d.一二三四五六七八九十零两半点])(?:打\s*)?(?:[1-9](?:\.\d|[0-9])?|[一二三四五六七八九两](?:点?[一二三四五六七八九零五])?|半)\s*折"
-    r"|(?<!\d)[1-9]\d?\s*%\s*(?:off|折扣|优惠)"
+    r"(?:(?<![\d.一二三四五六七八九十零两半点])(?:打\s*)?(?:\d+(?:\s*\.\s*\d+)?(?:\s+\d+)*|(?<!一波)[一二三四五六七八九十零两半点]+(?:\s+[一二三四五六七八九十零两半点]+)*)\s*折"
+    r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价)",
     re.IGNORECASE,
 )
@@ -30,17 +30,19 @@ _CN_DIGIT_MAP: dict[str, int] = {
 
 
 def _canonical_discount_token(raw: str) -> str | None:
-    """Normalize equivalent Chinese/Arabic discount expressions to exact folded value (e.g. 八五折/85折/8.5折 -> discount:8.5)."""
+    """Normalize equivalent Chinese/Arabic discount expressions to exact 4-decimal folded value; return None if invalid/ambiguous (B19)."""
     s = re.sub(r"\s+", "", raw).lower()
     if s in ("半价", "打半折", "半折"):
-        return "discount:5.0"
+        return "discount:5.0000"
     if s in ("免费赠送", "全免", "免单"):
         return f"discount:{s}"
-    m_pct = re.fullmatch(r"([1-9]\d?)%(?:off|折扣|优惠)", s)
+    m_pct = re.fullmatch(r"(\d+(?:\.\d+)?)%(?:off|折扣|优惠)", s)
     if m_pct:
-        pct_off = int(m_pct.group(1))
-        fold = round((100 - pct_off) / 10.0, 2)
-        return f"discount:{fold:.1f}"
+        pct_off = float(m_pct.group(1))
+        if pct_off <= 0.0 or pct_off >= 100.0:
+            return None
+        fold = round((100.0 - pct_off) / 10.0, 4)
+        return f"discount:{fold:.4f}"
     if not s.endswith("折"):
         return None
     core = s[:-1]
@@ -48,21 +50,25 @@ def _canonical_discount_token(raw: str) -> str | None:
         core = core[1:]
     if not core:
         return None
-    if re.fullmatch(r"[1-9]\.\d", core):
-        return f"discount:{float(core):.1f}"
-    if re.fullmatch(r"[1-9]", core):
-        return f"discount:{float(core):.1f}"
-    if re.fullmatch(r"[1-9][0-9]", core):
-        val = int(core) / 10.0
-        return f"discount:{val:.1f}"
-    # Chinese digits: e.g. 七, 八五, 八点五
+    if core == "半":
+        return "discount:5.0000"
+    if re.fullmatch(r"[1-9]\.\d{1,4}", core):
+        val = float(core)
+        return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
+    if re.fullmatch(r"[1-9]\d{0,3}", core):
+        val = float(core) if len(core) == 1 else float(f"{core[0]}.{core[1:]}")
+        return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
+    if core.count("点") > 1 or core.startswith("点") or core.endswith("点"):
+        return None
     cleaned_cn = core.replace("点", "")
+    if not cleaned_cn or len(cleaned_cn) > 4:
+        return None
     if all(ch in _CN_DIGIT_MAP for ch in cleaned_cn):
-        if len(cleaned_cn) == 1:
-            return f"discount:{float(_CN_DIGIT_MAP[cleaned_cn]):.1f}"
-        if len(cleaned_cn) == 2:
-            val = _CN_DIGIT_MAP[cleaned_cn[0]] + (_CN_DIGIT_MAP[cleaned_cn[1]] / 10.0)
-            return f"discount:{val:.1f}"
+        digits = "".join(str(_CN_DIGIT_MAP[ch]) for ch in cleaned_cn)
+        if digits[0] == "0":
+            return None
+        val = float(digits) if len(digits) == 1 else float(f"{digits[0]}.{digits[1:]}")
+        return f"discount:{val:.4f}" if 0.0 < val < 10.0 else None
     return None
 _PRICE_QUOTE_RE = re.compile(
     r"(?:[¥￥$]\s*\d+(?:[.,]\d+)?(?:\s*[万千kKwW])?(?:/[年月天周])?"
@@ -146,14 +152,24 @@ def _extract_approved_commercial_tokens(profile: SellerProfile, now_ms: int) -> 
         for pattern in (_DISCOUNT_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
             for match in pattern.finditer(val):
                 if not _is_prohibitive_clause(val, match.start()):
-                    approved_tokens.add(_normalize_token(match.group(0)))
+                    if pattern is _DISCOUNT_RE:
+                        canon = _canonical_discount_token(match.group(0))
+                        if canon is not None:
+                            approved_tokens.add(canon)
+                    else:
+                        approved_tokens.add(_normalize_token(match.group(0)))
 
     # 2. Positive clauses in SellerProfile boundary lists (prohibitive clauses explicitly excluded).
     for entry in (*profile.capabilities, *profile.pricing_boundaries, *profile.delivery_boundaries):
         for pattern in (_DISCOUNT_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
             for match in pattern.finditer(entry):
                 if not _is_prohibitive_clause(entry, match.start()):
-                    approved_tokens.add(_normalize_token(match.group(0)))
+                    if pattern is _DISCOUNT_RE:
+                        canon = _canonical_discount_token(match.group(0))
+                        if canon is not None:
+                            approved_tokens.add(canon)
+                    else:
+                        approved_tokens.add(_normalize_token(match.group(0)))
 
     return approved_tokens
 
@@ -169,11 +185,17 @@ def _line_has_unverified_claim(line: str, approved_tokens: set[str]) -> str | No
         ("unverified_delivery_promise", _DELIVERY_PROMISE_RE),
     ):
         for match in pattern.finditer(stripped):
-            token = _normalize_token(match.group(0))
-            if not token:
-                continue
             prefix = stripped[: match.start()]
             if _DIRECT_NEGATION_RE.search(prefix):
+                continue
+            if pattern is _DISCOUNT_RE:
+                # Fail closed on unsupported or ambiguous discount formats (B19).
+                canon = _canonical_discount_token(match.group(0))
+                if canon is None or canon not in approved_tokens:
+                    return kind
+                continue
+            token = _normalize_token(match.group(0))
+            if not token:
                 continue
             if token not in approved_tokens:
                 return kind

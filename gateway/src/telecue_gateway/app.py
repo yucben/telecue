@@ -225,16 +225,24 @@ def create_app(
         )
         parsed, channel = await _complete_structured_json(messages)
         if parsed is None:
-            excerpt = payload.recent_utterances[-1].text.strip()[:80]
-            return DeepAssistResponse(
-                session_id=session_id,
+            # B20: Never echo raw unvalidated utterance excerpts in fallback commercial fields!
+            fb_head, fb_break, fb_pts, fb_reply = sanitize_insight_card_fields(
                 headline="深度通道暂不可用，已保留当前语境要点",
-                concept_breakdown=f"最近内容聚焦于：{excerpt}",
+                summary="当前慢脑通道暂忙，已保留实时会话上下文，可稍后再次点击深度拆解。",
                 key_points=[
                     "先直接复述你已确认的核心事实与背景判断",
                     "涉及未确认的价格、折扣或交期，约定会后书面确认",
                 ],
-                suggested_reply="这块的核心逻辑我先同步结论，具体参数和排期我会后核对完发你。",
+                suggested_action="这块的核心逻辑我先同步结论，具体参数和排期我会后核对完发你。",
+                profile=payload.seller_profile,
+                now_ms=int(time.time() * 1000),
+            )
+            return DeepAssistResponse(
+                session_id=session_id,
+                headline=fb_head,
+                concept_breakdown=fb_break,
+                key_points=fb_pts,
+                suggested_reply=fb_reply,
                 channel="fallback",
             )
         headline = str(parsed.get("headline") or "核心判断").strip()[:120]
@@ -381,6 +389,7 @@ def create_app(
         handshake_completed = False
         protocol_version = 1
         ambient_auto_enabled = False
+        explicit_ambient_muted = False
         ambient_generation = 1
         topic_epoch = 1
         stream_epoch = 0
@@ -388,7 +397,7 @@ def create_app(
         last_acked_seq = 0
         audio_gap_count = 0
         reported_gap_seqs: set[int] = set()
-        audio_write_queue: asyncio.Queue[tuple[DecodedAudioFrame, int] | None] = asyncio.Queue(maxsize=32)
+        audio_write_queue: asyncio.Queue[tuple[DecodedAudioFrame, int, bool, int] | None] = asyncio.Queue(maxsize=32)
         ack_tracker = DualTrackAckTracker()
         timeline_mapper = TrackTimelineMapper(sample_rate_hz=16000)
         playback_asr_stream: Any = None
@@ -518,7 +527,7 @@ def create_app(
                     queued_item = await audio_write_queue.get()
                     if queued_item is None:
                         break
-                    frame, frame_topic_epoch = queued_item
+                    frame, frame_topic_epoch, frame_ambient_enabled, frame_ambient_gen = queued_item
                     target_track: AudioTrack = frame.track
                     if frame.is_v2:
                         # Enforce negotiated epoch & monotonic sequence integrity (P1-01).
@@ -571,17 +580,28 @@ def create_app(
                     target_deferred = bool(getattr(target_stream, "uses_deferred_ack", False))
 
                     if frame.pcm_bytes:
+                        now_frame_ms = int(time.time() * 1000)
+                        effective_wall_ms = frame.capture_wall_ms if frame.capture_wall_ms > 0 else now_frame_ms
                         timeline_mapper.record_frame(
                             track=target_track,
                             pcm_byte_len=len(frame.pcm_bytes),
-                            capture_wall_ms=frame.capture_wall_ms,
-                            fallback_now_ms=int(time.time() * 1000),
+                            capture_wall_ms=effective_wall_ms,
+                            fallback_now_ms=now_frame_ms,
                             topic_epoch=frame_topic_epoch,
+                            ambient_enabled=frame_ambient_enabled,
+                            ambient_gen=frame_ambient_gen,
                         )
                         if frame.is_v2:
                             ack_tracker.enqueue(target_track, frame.audio_seq)
                         if target_deferred:
-                            await target_stream.send_audio(frame.pcm_bytes, audio_seq=frame.audio_seq)
+                            await target_stream.send_audio(
+                                frame.pcm_bytes,
+                                audio_seq=frame.audio_seq,
+                                topic_epoch=frame_topic_epoch,
+                                capture_wall_ms=effective_wall_ms,
+                                ambient_enabled=frame_ambient_enabled,
+                                ambient_gen=frame_ambient_gen,
+                            )
                         else:
                             await target_stream.send_audio(frame.pcm_bytes)
                             if frame.is_v2:
@@ -600,7 +620,9 @@ def create_app(
                     "Failed to forward PCM frame to ASR",
                 )
 
-        async def enqueue_audio_or_sentinel(item: tuple[DecodedAudioFrame, int] | None) -> bool:
+        async def enqueue_audio_or_sentinel(
+            item: tuple[DecodedAudioFrame, int, bool, int] | None,
+        ) -> bool:
             """Wait for queue capacity without deadlocking if audio_writer_task exits (P0-08/P0-09)."""
             while True:
                 if asr_failed or audio_writer_task.done():
@@ -623,17 +645,40 @@ def create_app(
                             await emit_audio_ack(safe_seq)
                         continue
                     now_ms = int(time.time() * 1000)
-                    wall_start_ms, wall_end_ms, orig_topic_epoch = timeline_mapper.resolve_interval(
-                        track=track,
-                        asr_start_ms=event.start_ms,
-                        asr_end_ms=event.end_ms,
-                        fallback_now_ms=now_ms,
-                        current_topic_epoch=topic_epoch,
-                        is_final=event.is_final,
-                    )
-                    # B04: Stale in-flight ASR results from before an explicit topic reset MUST NOT enter active context,
+                    if event.topic_epoch > 0:
+                        if event.is_final:
+                            timeline_mapper.mark_completed(track=track, asr_end_ms=event.end_ms)
+                        wall_start_ms = (
+                            event.capture_start_wall_ms
+                            if event.capture_start_wall_ms > 0
+                            else max(0, now_ms - max(0, event.end_ms - event.start_ms))
+                        )
+                        wall_end_ms = (
+                            event.capture_end_wall_ms
+                            if event.capture_end_wall_ms > 0
+                            else max(wall_start_ms, now_ms)
+                        )
+                        orig_topic_epoch = event.topic_epoch
+                        orig_ambient_enabled = bool(event.ambient_enabled)
+                        orig_ambient_gen = event.ambient_gen
+                    else:
+                        (
+                            wall_start_ms,
+                            wall_end_ms,
+                            orig_topic_epoch,
+                            orig_ambient_enabled,
+                            orig_ambient_gen,
+                        ) = timeline_mapper.resolve_interval(
+                            track=track,
+                            asr_start_ms=event.start_ms,
+                            asr_end_ms=event.end_ms,
+                            fallback_now_ms=now_ms,
+                            current_topic_epoch=topic_epoch,
+                            is_final=event.is_final,
+                        )
+                    # B04/B14: Stale or unmapped ASR results from before an explicit topic reset MUST NOT enter active context,
                     # while their deferred audio_ack is still honored so transport accounting never stalls!
-                    if orig_topic_epoch < topic_epoch:
+                    if orig_topic_epoch <= 0 or orig_topic_epoch < topic_epoch:
                         if event.ack_seq > 0:
                             safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                             await emit_audio_ack(safe_seq)
@@ -695,7 +740,13 @@ def create_app(
                         safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                         await emit_audio_ack(safe_seq)
                     if event.is_final:
-                        if ambient_auto_enabled:
+                        # B21: Audio captured while muted (or from an earlier mute generation) MUST NEVER trigger
+                        # automatic TurnAggregator / AttentionRouter LLM calls even if unmuted before ASR completes!
+                        if (
+                            ambient_auto_enabled
+                            and orig_ambient_enabled
+                            and orig_ambient_gen == ambient_generation
+                        ):
                             await turn_aggregator.ingest_final_utterance(
                                 utt,
                                 context_version=coordinator.current_context_version,
@@ -772,10 +823,14 @@ def create_app(
                                     }
                                 )
                             continue
-                        audio_write_queue.put_nowait((decoded_frame, topic_epoch))
+                        audio_write_queue.put_nowait(
+                            (decoded_frame, topic_epoch, ambient_auto_enabled, ambient_generation)
+                        )
                     else:
                         # Legacy v1 clients have no audio_gap protocol: apply backpressure instead of silent loss (P0-08).
-                        ok = await enqueue_audio_or_sentinel((decoded_frame, topic_epoch))
+                        ok = await enqueue_audio_or_sentinel(
+                            (decoded_frame, topic_epoch, ambient_auto_enabled, ambient_generation)
+                        )
                         if not ok:
                             break
                     continue
@@ -857,8 +912,10 @@ def create_app(
                     episode_buffer.advance_topic_epoch(topic_epoch)
                     if "ambient_auto" in msg and isinstance(msg["ambient_auto"], bool):
                         ambient_auto_enabled = msg["ambient_auto"]
+                        explicit_ambient_muted = not ambient_auto_enabled
                     else:
                         ambient_auto_enabled = protocol_version >= 3
+                        explicit_ambient_muted = False
                     stream_epoch = parsed_epoch
                     seller_profile = parsed_profile
                     coordinator.initialize_profile_revision(seller_profile.profile_revision)
@@ -916,6 +973,7 @@ def create_app(
                 elif msg_type == "ambient_mode":
                     if isinstance(msg.get("enabled"), bool):
                         ambient_auto_enabled = msg["enabled"]
+                        explicit_ambient_muted = not ambient_auto_enabled
                         ambient_generation += 1
                         if not ambient_auto_enabled:
                             turn_aggregator.clear_and_cancel_active()
@@ -945,11 +1003,11 @@ def create_app(
                         active_partial = None
                         reset_mic = getattr(asr_stream, "reset_prompt_context", None)
                         if callable(reset_mic):
-                            reset_mic()
+                            reset_mic(topic_epoch)
                         if playback_asr_stream is not None:
                             reset_pb = getattr(playback_asr_stream, "reset_prompt_context", None)
                             if callable(reset_pb):
-                                reset_pb()
+                                reset_pb(topic_epoch)
                     await coordinator.update_context_version(
                         new_ver,
                         session_id=session_id,
@@ -1041,6 +1099,19 @@ def create_app(
                     ):
                         context_utterances.append(active_partial)
                     trace_id = str(msg.get("trace_id") or f"tr_{uuid.uuid4().hex[:10]}")
+                    # B21: Reject explicit automatic live cue triggers while muted, preserving manual rescue!
+                    if not is_manual and cue_source == "auto_live" and (
+                        explicit_ambient_muted or (protocol_version >= 3 and not ambient_auto_enabled)
+                    ):
+                        await send_json(
+                            {
+                                "type": "cue_cancelled",
+                                "trace_id": trace_id,
+                                "reason": "ambient_muted",
+                                "context_version": ctx_ver,
+                            }
+                        )
+                        continue
                     trigger_utt_id = str(
                         msg.get("trigger_utterance_id")
                         or (context_utterances[-1].utterance_id if context_utterances else "utt_none")
@@ -1126,11 +1197,14 @@ def create_app(
                         if await enqueue_audio_or_sentinel(None):
                             await audio_writer_task
                     if not asr_failed:
-                        await asr_stream.finish()
-                        await asr_task
+                        # B22: Initiate both MIC and PLAYBACK stream flushes concurrently so dual-track shutdown never serializes!
+                        finish_coros = [asr_stream.finish()]
+                        pump_tasks = [asr_task]
                         if playback_asr_stream is not None and playback_asr_task is not None:
-                            await playback_asr_stream.finish()
-                            await playback_asr_task
+                            finish_coros.append(playback_asr_stream.finish())
+                            pump_tasks.append(playback_asr_task)
+                        await asyncio.gather(*finish_coros)
+                        await asyncio.gather(*pump_tasks)
                     await turn_aggregator.shutdown()
                     if pending_tasks:
                         await asyncio.gather(*list(pending_tasks), return_exceptions=True)

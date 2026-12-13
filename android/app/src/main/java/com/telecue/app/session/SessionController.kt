@@ -125,7 +125,7 @@ class SessionController(
     val pcmBuffer: BoundedPcmRingBuffer = BoundedPcmRingBuffer(),
     private val backoffPolicy: ExponentialBackoffPolicy = ExponentialBackoffPolicy(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val endSessionFlushTimeoutMs: Long = 1_500L,
+    private val endSessionFlushTimeoutMs: Long = 4_000L,
     private val tickIntervalMs: Long = 250L,
     private val quietPowerThresholdMs: Long = 5_000L,
     private val longIdlePowerThresholdMs: Long = 120_000L,
@@ -163,11 +163,14 @@ class SessionController(
     private var connectionTransmittedStreamMs: Long = 0L
     private var playbackConnectionTransmittedStreamMs: Long = 0L
     private var sessionTimelineBaseMs: Long = 0L
+    private var playbackSessionTimelineBaseMs: Long = 0L
     private var activeSpanStreamStartMs: Long? = null
     private var activeSpanDeliveredFully: Boolean = true
     private var lastSpeechActivityMs: Long = 0L
     private var streamEpoch: Int = 0
     private var activeTopicEpoch: Int = 1
+    private var handshakeWireTopicEpoch: Int = 1
+    private var handshakeWireContextVersion: Int = 1
     private var preferredProtocolVersion: Int = 3
     private var negotiatedProtocolVersion: Int = 1
     private val activeManualTraceIds = LinkedHashSet<String>()
@@ -209,10 +212,13 @@ class SessionController(
         if (_uiState.value.session.status == SessionStatus.IDLE) {
             activeSellerProfile = sellerProfileRepository.loadOrDefault()
             val priorUtterances = utteranceDao.listForSession(latest.sessionId)
-            sessionTimelineBaseMs = priorUtterances.maxOfOrNull { it.endMs } ?: 0L
+            sessionTimelineBaseMs = priorUtterances.filter { it.track != "playback" }.maxOfOrNull { it.endMs } ?: 0L
+            playbackSessionTimelineBaseMs = priorUtterances.filter { it.track == "playback" }.maxOfOrNull { it.endMs } ?: 0L
             connectionTransmittedStreamMs = 0L
             playbackConnectionTransmittedStreamMs = 0L
             activeTopicEpoch = latest.topicEpoch.coerceAtLeast(1)
+            handshakeWireTopicEpoch = activeTopicEpoch
+            handshakeWireContextVersion = latest.contextVersion
             needsReconnectOnResume = true
             cueArbiter.advanceContextVersion(latest.contextVersion)
             val recoveredState = SessionState(
@@ -430,6 +436,10 @@ class SessionController(
     suspend fun advanceTopicContext() {
         val current = _uiState.value.session
         if (current.status != SessionStatus.ACTIVE) return
+        // B16: Drain any already-emitted VAD audio under the OLD topicEpoch before advancing!
+        current.sessionId?.let { sid ->
+            drainOrBufferVadAudio(sid, allowTransmit = asrReady)
+        }
         val nextVer = current.contextVersion + 1
         activeTopicEpoch += 1
         val updated = current.copy(contextVersion = nextVer)
@@ -439,8 +449,14 @@ class SessionController(
             session = updated,
             cueSlot = cueArbiter.slotState,
             insightLoadingMessage = null,
+            liveTranscriptLines = emptyList(),
+            livePartialText = null,
         )
-        gatewayClient.updateContextVersion(nextVer, resetTopic = true)
+        if (asrReady && _uiState.value.connected) {
+            handshakeWireTopicEpoch = activeTopicEpoch
+            handshakeWireContextVersion = nextVer
+            gatewayClient.updateContextVersion(nextVer, resetTopic = true)
+        }
         current.sessionId?.let { id ->
             sessionDao.getById(id)?.let { entity ->
                 sessionDao.upsert(entity.copy(contextVersion = nextVer, topicEpoch = activeTopicEpoch))
@@ -461,7 +477,11 @@ class SessionController(
             val updated = current.copy(contextVersion = nextVer)
             interruptionSnapshot = interruptionSnapshot.copy(sessionState = updated)
             cueArbiter.advanceContextVersion(nextVer)
-            _uiState.value = _uiState.value.copy(session = updated, cueSlot = cueArbiter.slotState)
+            _uiState.value = _uiState.value.copy(
+                session = updated,
+                cueSlot = cueArbiter.slotState,
+                insightLoadingMessage = null,
+            )
             current.sessionId?.let { id ->
                 sessionDao.getById(id)?.let { entity ->
                     sessionDao.upsert(entity.copy(contextVersion = nextVer))
@@ -709,6 +729,7 @@ class SessionController(
             connected = false,
             reconnecting = false,
             bufferedAudioBytes = 0,
+            insightLoadingMessage = null,
             lastError = finalizationError ?: _uiState.value.lastError,
         )
     }
@@ -728,6 +749,8 @@ class SessionController(
                 continue
             }
             val seq = ++nextAudioSeq
+            val chunkTopic = activeTopicEpoch
+            val chunkCtx = _uiState.value.session.contextVersion
             val sent = if (allowTransmit) {
                 transmitAudioChunk(
                     sessionId = sessionId,
@@ -737,6 +760,8 @@ class SessionController(
                     sampleRateHz = ev.sampleRateHz,
                     audioSeq = seq,
                     track = ev.track,
+                    topicEpoch = chunkTopic,
+                    contextVersion = chunkCtx,
                 )
             } else {
                 false
@@ -747,7 +772,15 @@ class SessionController(
                     val bytesPerMs = maxOf((ev.sampleRateHz * 2L) / 1000L, 1L)
                     failedMs += ev.pcm16.size.toLong() / bytesPerMs
                 } else {
-                    pcmBuffer.enqueue(ev.pcm16, ev.startMs, ev.endMs, audioSeq = seq, track = ev.track)
+                    pcmBuffer.enqueue(
+                        chunk = ev.pcm16,
+                        captureStartMs = ev.startMs,
+                        captureEndMs = ev.endMs,
+                        audioSeq = seq,
+                        track = ev.track,
+                        topicEpoch = chunkTopic,
+                        contextVersion = chunkCtx,
+                    )
                     _uiState.value = _uiState.value.copy(bufferedAudioBytes = pcmBuffer.bufferedBytes)
                 }
             }
@@ -791,20 +824,36 @@ class SessionController(
         val capturedToken = sessionInstanceToken
         eventsJob?.cancel()
         eventsJob = null
-        // Advance monotonic session timeline base before resetting connection-relative ASR offset (P1-4).
+        // Advance monotonic per-track session timeline bases before resetting connection-relative offsets (P1-4 / N01 / N02).
         sessionTimelineBaseMs += connectionTransmittedStreamMs
+        playbackSessionTimelineBaseMs += playbackConnectionTransmittedStreamMs
         connectionTransmittedStreamMs = 0L
         playbackConnectionTransmittedStreamMs = 0L
+        transmittedIntervals.clear()
+        playbackTransmittedIntervals.clear()
         streamEpoch += 1
         asrReady = false
         onSessionReset?.invoke()
 
-        // On reconnect, pass ONLY finalized utterances from the active topic_epoch so prior topics never resurrect (B05).
+        // B05 / B16 / B18: If offline buffer still holds pre-reset PCM chunks, open at that originating topic_epoch
+        // so flushBufferedAudio can replay the exact reset_topic boundary in chronological order without contamination!
         val snapshotTopicEpoch = activeTopicEpoch
         val snapshotPreferredProto = preferredProtocolVersion
-        val recentFinals = utteranceDao.listForSession(sessionId)
-            .filter { it.isFinal && it.topicEpoch == snapshotTopicEpoch }
-            .takeLast(8)
+        val minBufferedTopic = pcmBuffer.minTopicMetadata()
+        val hasPreResetBufferedAudio = minBufferedTopic != null && minBufferedTopic.first < snapshotTopicEpoch
+        val startTopicEpoch = if (hasPreResetBufferedAudio) minBufferedTopic!!.first else snapshotTopicEpoch
+        val startContextVersion = if (hasPreResetBufferedAudio) minBufferedTopic!!.second else contextVersion
+        val recentFinals = if (hasPreResetBufferedAudio) {
+            emptyList()
+        } else {
+            utteranceDao.listForSession(sessionId)
+                .filter { u ->
+                    u.isFinal &&
+                        u.topicEpoch == snapshotTopicEpoch &&
+                        (snapshotPreferredProto >= 3 || (u.track != "playback" && !u.speakerRole.equals("MEDIA", ignoreCase = true)))
+                }
+                .takeLast(8)
+        }
         // Re-verify session identity and ACTIVE lifecycle after suspension so teardown never reopens a stale socket (P1-04).
         if (sessionInstanceToken != capturedToken ||
             _uiState.value.session.sessionId != sessionId ||
@@ -812,17 +861,19 @@ class SessionController(
         ) {
             return
         }
+        handshakeWireTopicEpoch = startTopicEpoch
+        handshakeWireContextVersion = startContextVersion
         val snapshotProfile = activeSellerProfile
         connectedProfileRevision = snapshotProfile.profileRevision
         val handle: GatewayConnectionHandle = gatewayClient.connectV3(
             sessionId = sessionId,
             sellerProfile = snapshotProfile,
-            contextVersion = contextVersion,
+            contextVersion = startContextVersion,
             streamEpoch = streamEpoch,
             recentUtterances = recentFinals,
             profileRevision = snapshotProfile.profileRevision,
             protocolVersion = snapshotPreferredProto,
-            topicEpoch = snapshotTopicEpoch,
+            topicEpoch = startTopicEpoch,
         )
         activeConnectionGeneration = handle.generation
         eventsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -857,6 +908,7 @@ class SessionController(
         connectionTransmittedStreamMs = 0L
         playbackConnectionTransmittedStreamMs = 0L
         sessionTimelineBaseMs = 0L
+        playbackSessionTimelineBaseMs = 0L
         activeSpanStreamStartMs = null
         activeSpanDeliveredFully = true
         profileSyncPendingOnResume = false
@@ -877,6 +929,8 @@ class SessionController(
         sessionEvictedMsStart = pcmBuffer.evictedAudioMs
         streamEpoch = 0
         activeTopicEpoch = 1
+        handshakeWireTopicEpoch = 1
+        handshakeWireContextVersion = 1
         preferredProtocolVersion = 3
         negotiatedProtocolVersion = 1
         activeManualTraceIds.clear()
@@ -1003,6 +1057,8 @@ class SessionController(
         sampleRateHz: Int = 16000,
         audioSeq: Long = 0L,
         track: AudioTrackKind = AudioTrackKind.MIC,
+        topicEpoch: Int = activeTopicEpoch,
+        contextVersion: Int = _uiState.value.session.contextVersion,
     ): Boolean {
         val effectivePcm = if (track == AudioTrackKind.PLAYBACK && negotiatedProtocolVersion < 3) {
             // Never mix pre-downgrade buffered playback audio into a legacy v2 mic-only ASR stream (B07).
@@ -1029,7 +1085,17 @@ class SessionController(
             }
         }
         if (negotiatedProtocolVersion >= 2 && audioSeq > 0L) {
-            unackedAudio.addLast(BufferedAudioChunk(effectivePcm, captureStartMs, captureEndMs, audioSeq, track))
+            unackedAudio.addLast(
+                BufferedAudioChunk(
+                    pcm16 = effectivePcm,
+                    captureStartMs = captureStartMs,
+                    captureEndMs = captureEndMs,
+                    audioSeq = audioSeq,
+                    track = track,
+                    topicEpoch = topicEpoch,
+                    contextVersion = contextVersion,
+                ),
+            )
             while (unackedAudio.size > 128) {
                 val evicted = unackedAudio.removeFirst()
                 // Track as POTENTIAL replay loss until ACK reconciles or connection disconnects (P1-R2-01).
@@ -1080,6 +1146,8 @@ class SessionController(
         sessionId: String,
         segment: SpeechSegment,
         audioSeq: Long = 0L,
+        topicEpoch: Int = activeTopicEpoch,
+        contextVersion: Int = _uiState.value.session.contextVersion,
     ): Boolean = transmitAudioChunk(
         sessionId = sessionId,
         pcm16 = segment.pcm16,
@@ -1088,11 +1156,13 @@ class SessionController(
         sampleRateHz = segment.sampleRateHz,
         audioSeq = audioSeq,
         track = segment.track,
+        topicEpoch = topicEpoch,
+        contextVersion = contextVersion,
     )
 
     private fun lookupCaptureEndMs(streamStartMs: Long, streamEndMs: Long, track: String = "mic"): Long? {
         val targetIntervals = if (track == "playback") playbackTransmittedIntervals else transmittedIntervals
-        for (interval in targetIntervals) {
+        for (interval in targetIntervals.asReversed()) {
             if (interval.streamEndMs >= streamStartMs && interval.streamStartMs <= streamEndMs) {
                 return interval.captureEndMs
             }
@@ -1104,6 +1174,15 @@ class SessionController(
         var flushFailed = false
         while (pcmBuffer.isNotEmpty()) {
             val nextChunk = pcmBuffer.peekFirst() ?: break
+            // B16: Replay any offline topic_epoch transition BEFORE transmitting post-reset buffered frames!
+            if (nextChunk.topicEpoch > handshakeWireTopicEpoch) {
+                handshakeWireTopicEpoch = nextChunk.topicEpoch
+                handshakeWireContextVersion = maxOf(handshakeWireContextVersion + 1, nextChunk.contextVersion)
+                gatewayClient.updateContextVersion(handshakeWireContextVersion, resetTopic = true)
+            } else if (nextChunk.contextVersion > handshakeWireContextVersion) {
+                handshakeWireContextVersion = nextChunk.contextVersion
+                gatewayClient.updateContextVersion(handshakeWireContextVersion, resetTopic = false)
+            }
             val sent = transmitSegment(
                 sessionId,
                 SpeechSegment(
@@ -1114,6 +1193,8 @@ class SessionController(
                     track = nextChunk.track,
                 ),
                 audioSeq = nextChunk.audioSeq,
+                topicEpoch = nextChunk.topicEpoch,
+                contextVersion = nextChunk.contextVersion,
             )
             if (sent) {
                 pcmBuffer.removeFirst()
@@ -1133,6 +1214,17 @@ class SessionController(
                 scheduleReconnect(scope, sessionId, current.contextVersion)
             }
         } else {
+            // Reconcile trailing topic/context transitions if topic was advanced after the last buffered chunk (B16).
+            val targetTopic = activeTopicEpoch
+            val targetCtx = _uiState.value.session.contextVersion
+            if (handshakeWireTopicEpoch < targetTopic) {
+                handshakeWireTopicEpoch = targetTopic
+                handshakeWireContextVersion = maxOf(handshakeWireContextVersion + 1, targetCtx)
+                gatewayClient.updateContextVersion(handshakeWireContextVersion, resetTopic = true)
+            } else if (handshakeWireContextVersion < targetCtx) {
+                handshakeWireContextVersion = targetCtx
+                gatewayClient.updateContextVersion(targetCtx, resetTopic = false)
+            }
             val retainedLossWarning =
                 if (pcmBuffer.droppedChunks > sessionDroppedChunksStart) {
                     "incomplete_delivery: buffered audio evicted during weak network"
@@ -1175,7 +1267,7 @@ class SessionController(
                     profileSyncPendingOnResume = false
                     connectedProfileRevision = activeSellerProfile.profileRevision
                     gatewayClient.updateSellerProfile(activeSellerProfile)
-                    gatewayClient.updateContextVersion(_uiState.value.session.contextVersion, resetTopic = false)
+                    gatewayClient.updateContextVersion(handshakeWireContextVersion, resetTopic = false)
                 }
                 if (negotiatedProtocolVersion >= 3 && !_uiState.value.ambientAutoEnabled) {
                     gatewayClient.setAmbientAutoMode(false)
@@ -1238,6 +1330,7 @@ class SessionController(
                 _uiState.value = _uiState.value.copy(
                     connected = false,
                     bufferedAudioBytes = pcmBuffer.bufferedBytes,
+                    insightLoadingMessage = null,
                     transportState = if (!isEndingSession && _uiState.value.session.status == SessionStatus.ACTIVE) {
                         TransportLinkState.DEGRADED
                     } else {
@@ -1272,10 +1365,10 @@ class SessionController(
                     !isEndingSession &&
                     _uiState.value.session.status == SessionStatus.ACTIVE
                 ) {
-                    // Automatic protocol downgrade from v3 to legacy v2 Gateway (B07).
+                    // B07 / B17: Schedule downgrade in a controller-owned sibling coroutine (NEVER inside eventsJob!).
                     preferredProtocolVersion = 2
                     backoffPolicy.reset()
-                    openScopedConnection(scope, sessionId, _uiState.value.session.contextVersion)
+                    scheduleImmediateDowngradeReconnect(scope, sessionId)
                     return
                 }
                 _uiState.value = _uiState.value.copy(lastError = "${event.code}: ${event.message}")
@@ -1283,20 +1376,26 @@ class SessionController(
             is GatewayEvent.UtteranceReceived -> {
                 val resolvedTrack = if (event.track == "playback") "playback" else "mic"
                 val resolvedSpeaker = if (resolvedTrack == "playback") "MEDIA" else "UNCERTAIN"
-                val captureEndWallMs = lookupCaptureEndMs(event.startMs, event.endMs, resolvedTrack)
-                // Persist session-wide monotonic timestamps + track + topicEpoch in Room (P1-4 / B05), while passing
-                // connection-relative offsets to ShadowModeCoordinator for exact ASR alignment!
+                // B15 / N01: Preserve Gateway-originating topic_epoch and capture_wall_ms so delayed old-topic
+                // utterances are NEVER relabeled into activeTopicEpoch!
+                val origTopicEpoch = if (event.topicEpoch > 0) event.topicEpoch else activeTopicEpoch
+                val captureEndWallMs = if (event.captureWallMs > 0L) {
+                    event.captureWallMs
+                } else {
+                    lookupCaptureEndMs(event.startMs, event.endMs, resolvedTrack)
+                }
+                val timelineBase = if (resolvedTrack == "playback") playbackSessionTimelineBaseMs else sessionTimelineBaseMs
                 val persistedEntity = UtteranceEntity(
                     utteranceId = event.utteranceId,
                     sessionId = sessionId,
                     text = event.text,
                     speakerRole = resolvedSpeaker,
-                    startMs = sessionTimelineBaseMs + event.startMs,
-                    endMs = sessionTimelineBaseMs + event.endMs,
+                    startMs = timelineBase + event.startMs,
+                    endMs = timelineBase + event.endMs,
                     isFinal = event.isFinal,
                     track = resolvedTrack,
                     captureWallMs = captureEndWallMs ?: clockMs(),
-                    topicEpoch = activeTopicEpoch,
+                    topicEpoch = origTopicEpoch,
                 )
                 val shadowEntity = persistedEntity.copy(
                     startMs = event.startMs,
@@ -1313,14 +1412,18 @@ class SessionController(
                         utteranceTelemetryById.remove(oldest)
                     }
                     utteranceDao.upsert(persistedEntity)
-                    if (event.track != "playback") {
+                    // B15: Never allow a delayed old-topic utterance to trigger active shadow rescue or pollute live UI!
+                    if (origTopicEpoch < activeTopicEpoch) {
+                        return
+                    }
+                    if (resolvedTrack != "playback") {
                         withContext(computeDispatcher) {
                             onUtterancePersisted?.invoke(shadowEntity)
                         }
                     }
                     val trimmed = event.text.trim()
                     val formattedLine = if (trimmed.isNotEmpty()) {
-                        if (event.track == "playback") "[耳机] $trimmed" else trimmed
+                        if (resolvedTrack == "playback") "[耳机] $trimmed" else trimmed
                     } else {
                         ""
                     }
@@ -1335,7 +1438,7 @@ class SessionController(
                         livePartialText = null,
                         lastError = null,
                     )
-                } else {
+                } else if (origTopicEpoch >= activeTopicEpoch) {
                     val partialTrimmed = event.text.trim().ifEmpty { null }
                     if (event.stability >= 0.5) {
                         // Track stable in-flight partial so manual rescue binds to current live speech (U1).
@@ -1469,6 +1572,32 @@ class SessionController(
                         ),
                     )
                 }
+            }
+        }
+    }
+
+    private fun scheduleImmediateDowngradeReconnect(scope: CoroutineScope, sessionId: String) {
+        if (isEndingSession) return
+        val capturedToken = sessionInstanceToken
+        // Immediately fence off the rejected v3 socket and launch reconnect outside eventsJob (B17).
+        activeConnectionGeneration = 0L
+        asrReady = false
+        gatewayClient.disconnect()
+        reconnectJob?.cancel()
+        _uiState.value = _uiState.value.copy(
+            connected = false,
+            reconnecting = true,
+            transportState = TransportLinkState.CONNECTING,
+        )
+        reconnectJob = scope.launch {
+            reconnectJob = null
+            if (!isEndingSession &&
+                sessionInstanceToken == capturedToken &&
+                _uiState.value.session.sessionId == sessionId &&
+                _uiState.value.session.status == SessionStatus.ACTIVE &&
+                !_uiState.value.connected
+            ) {
+                openScopedConnection(scope, sessionId, _uiState.value.session.contextVersion)
             }
         }
     }

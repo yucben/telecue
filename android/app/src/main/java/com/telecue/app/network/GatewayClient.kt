@@ -71,6 +71,9 @@ sealed interface GatewayEvent {
         val stability: Double = 1.0,
         val track: String = "mic",
         val speaker: String = "uncertain",
+        val captureStartWallMs: Long = 0L,
+        val captureWallMs: Long = 0L,
+        val topicEpoch: Int = 0,
     ) : GatewayEvent
 
     data class InsightLoading(
@@ -237,6 +240,8 @@ data class BufferedAudioChunk(
     val captureEndMs: Long,
     val audioSeq: Long = 0L,
     val track: AudioTrackKind = AudioTrackKind.MIC,
+    val topicEpoch: Int = 1,
+    val contextVersion: Int = 1,
 )
 
 /**
@@ -260,6 +265,8 @@ class BoundedPcmRingBuffer(
         captureEndMs: Long = 0L,
         audioSeq: Long = 0L,
         track: AudioTrackKind = AudioTrackKind.MIC,
+        topicEpoch: Int = 1,
+        contextVersion: Int = 1,
     ) {
         if (chunk.isEmpty()) return
         if (chunk.size > maxBytes) {
@@ -274,6 +281,8 @@ class BoundedPcmRingBuffer(
                     captureEndMs = captureEndMs,
                     audioSeq = audioSeq,
                     track = track,
+                    topicEpoch = topicEpoch,
+                    contextVersion = contextVersion,
                 ),
             )
             bufferedBytes = maxBytes
@@ -285,7 +294,17 @@ class BoundedPcmRingBuffer(
             droppedChunks += 1
             evictedAudioMs += evicted.pcm16.size / 32L
         }
-        queue.addLast(BufferedAudioChunk(chunk, captureStartMs, captureEndMs, audioSeq, track))
+        queue.addLast(
+            BufferedAudioChunk(
+                pcm16 = chunk,
+                captureStartMs = captureStartMs,
+                captureEndMs = captureEndMs,
+                audioSeq = audioSeq,
+                track = track,
+                topicEpoch = topicEpoch,
+                contextVersion = contextVersion,
+            ),
+        )
         bufferedBytes += chunk.size
     }
 
@@ -310,6 +329,9 @@ class BoundedPcmRingBuffer(
     }
 
     fun isNotEmpty(): Boolean = queue.isNotEmpty()
+
+    fun minTopicMetadata(): Pair<Int, Int>? =
+        queue.minByOrNull { it.topicEpoch }?.let { it.topicEpoch to it.contextVersion }
 
     fun clear() {
         queue.clear()
@@ -387,7 +409,7 @@ class OkHttpGatewayClient(
         streamEpoch = streamEpoch,
         recentUtterances = recentUtterances,
         profileRevision = profileRevision,
-        protocolVersion = 3,
+        protocolVersion = 2,
         topicEpoch = 1,
     )
 
@@ -631,22 +653,30 @@ class OkHttpGatewayClient(
             }
             put("profile_revision", maxOf(profileRevision, profile.profileRevision))
             put("seller_profile", buildSellerProfileJsonObject(profile))
-            if (recentUtterances.isNotEmpty()) {
+            // B18: Never serialize playback/media utterances when speaking to a legacy v1/v2 Gateway!
+            val eligibleUtterances = if (cleanProto >= 3) {
+                recentUtterances
+            } else {
+                recentUtterances.filter {
+                    it.track != "playback" && !it.speakerRole.equals("MEDIA", ignoreCase = true)
+                }
+            }
+            if (eligibleUtterances.isNotEmpty()) {
                 put(
                     "recent_utterances",
                     buildJsonArray {
-                        recentUtterances.takeLast(8).forEach { u ->
+                        eligibleUtterances.takeLast(8).forEach { u ->
                             add(
                                 buildJsonObject {
                                     put("utterance_id", u.utteranceId)
                                     put("session_id", u.sessionId)
                                     put("text", u.text)
                                     val wireTrack = if (u.track == "playback") "playback" else "mic"
-                                    val wireSpeaker = if (wireTrack == "playback") {
+                                    val wireSpeaker = if (cleanProto >= 3 && wireTrack == "playback") {
                                         "media"
                                     } else {
                                         val lower = u.speakerRole.lowercase()
-                                        if (lower in setOf("owner", "interlocutor", "uncertain", "media")) lower else "uncertain"
+                                        if (lower in setOf("owner", "interlocutor", "uncertain")) lower else "uncertain"
                                     }
                                     put("speaker", wireSpeaker)
                                     if (cleanProto >= 3) {
@@ -702,6 +732,9 @@ class OkHttpGatewayClient(
                     stability = u["stability"]?.jsonPrimitive?.doubleOrNull ?: 1.0,
                     track = u["track"]?.jsonPrimitive?.content ?: "mic",
                     speaker = u["speaker"]?.jsonPrimitive?.content ?: "uncertain",
+                    captureStartWallMs = u["capture_start_wall_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    captureWallMs = u["capture_wall_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    topicEpoch = u["topic_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
                 )
             }
             "insight_loading" -> GatewayEvent.InsightLoading(

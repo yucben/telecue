@@ -13,12 +13,13 @@ import pytest
 
 from telecue_gateway.ambient import (
     DualTrackAckTracker,
+    EpisodeBuffer,
     SemanticTurn,
     classify_turn_stage0,
     sanitize_insight_card_fields,
 )
 from telecue_gateway.app import create_app
-from telecue_gateway.domain import CueGenerationRequest, SellerProfile
+from telecue_gateway.domain import CueGenerationRequest, SellerProfile, Utterance
 from telecue_gateway.policy import validate_cue_commercial_safety
 from telecue_gateway.ports import AsrEvent, LlmCueChunk
 from telecue_gateway.protocol import (
@@ -32,6 +33,7 @@ from telecue_gateway.providers import (
     OpenAITranscriptionsAsrStream,
     parse_merged_cue_json,
 )
+from telecue_gateway.review import SellerReviewRequest, build_deterministic_review, parse_review_json
 
 
 def test_tcq3_dual_track_frame_roundtrip_and_tcq2_compat() -> None:
@@ -665,3 +667,304 @@ def test_b04_b05_b08_b09_b10_end_to_end_regressions() -> None:
             assert rem["type"] != "insight_card"
             if rem["type"] == "session_ended":
                 break
+
+
+def test_b19_b20_n06_n09_adversarial_discounts_deep_assist_fallback_media_commitments_and_v1_framing() -> None:
+    now_ms = int(time.time() * 1000)
+
+    # B19: 7.25折, 七五五折, spaced "八 五折", and "12.5% off" suffix must NEVER fail open!
+    empty_profile = SellerProfile()
+    assert validate_cue_commercial_safety(["可以直接打7.25折"], empty_profile, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可以直接打七五五折"], empty_profile, now_ms=now_ms).downgraded is True
+
+    spaced_85 = SellerProfile(pricing_boundaries=["授权最高八 五折"])
+    assert validate_cue_commercial_safety(["可以直接打五折"], spaced_85, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可申请8.5折"], spaced_85, now_ms=now_ms).downgraded is False
+
+    pct_12_5 = SellerProfile(pricing_boundaries=["年付最高12.5% off"])
+    assert validate_cue_commercial_safety(["可以直接打95折"], pct_12_5, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可申请八七五折"], pct_12_5, now_ms=now_ms).downgraded is False
+
+    # N09: Structurally valid TCQ3 playback packet rejected on negotiated_version=1
+    v3_packet = encode_v3_audio_frame(1, 1, b"\x02\x00" * 80, track="playback", capture_wall_ms=1000)
+    with pytest.raises(ValueError, match="protocol_version 1"):
+        parse_binary_audio_frame(v3_packet, negotiated_v2=False, negotiated_version=1)
+
+    # N06: Playback/media utterances excluded from commitment extraction & quote validation
+    media_utt = Utterance(
+        utterance_id="u_media_1",
+        session_id="s_rev",
+        text="主播说周五一定把资料发你并安排演示",
+        speaker="media",
+        track="playback",
+        start_ms=0,
+        end_ms=2000,
+        is_final=True,
+    )
+    det_rev = build_deterministic_review(SellerReviewRequest(session_id="s_rev", utterances=[media_utt]))
+    assert det_rev.commitment_candidates == []
+    parsed_rev = parse_review_json(
+        json.dumps(
+            {
+                "commitment_candidates": [
+                    {
+                        "commitment_id": "cm_1",
+                        "summary": "周五发资料",
+                        "source_utterance_id": "u_media_1",
+                        "source_quote": "周五一定把资料发你",
+                    }
+                ]
+            }
+        ),
+        "s_rev",
+        [media_utt],
+    )
+    assert parsed_rev.commitment_candidates == []
+
+    # N04: Out-of-order EpisodeBuffer rendering sorts chronologically & prunes non-head expired items
+    buf = EpisodeBuffer()
+    buf.append(
+        Utterance(
+            utterance_id="u_newer",
+            session_id="s1",
+            text="后说的麦克风提问",
+            track="mic",
+            capture_start_wall_ms=500_000,
+            capture_wall_ms=502_000,
+            start_ms=0,
+            end_ms=2000,
+        ),
+        now_wall_ms=502_000,
+        topic_epoch=1,
+    )
+    buf.append(
+        Utterance(
+            utterance_id="u_expired_late",
+            session_id="s1",
+            text="超过五分钟的延迟旧片段",
+            track="playback",
+            speaker="media",
+            capture_start_wall_ms=100_000,
+            capture_wall_ms=102_000,
+            start_ms=0,
+            end_ms=2000,
+        ),
+        now_wall_ms=502_000,
+        topic_epoch=1,
+    )
+    rendered = buf.render_window(now_wall_ms=502_000)
+    assert "超过五分钟的延迟旧片段" not in rendered
+    assert "后说的麦克风提问" in rendered
+
+    # B20: /deep-assist fallback never echoes raw unapproved discount excerpt
+    class FailingJsonLlm(AmbientFakeLlmProvider):
+        async def complete_json(self, messages: list[dict[str, str]], max_tokens: int = 700) -> str:
+            raise RuntimeError("slow_llm_down")
+
+    app = create_app(asr_provider=DualTrackScriptedAsrProvider(), llm_provider=FailingJsonLlm())
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/sessions/sess_b20/deep-assist",
+        json={
+            "session_id": "sess_b20",
+            "recent_utterances": [
+                {
+                    "utterance_id": "u_adv",
+                    "session_id": "sess_b20",
+                    "text": "直接打五折并且报3000元",
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "is_final": True,
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["channel"] == "fallback"
+    assert "五折" not in body["concept_breakdown"]
+    assert "3000元" not in body["concept_breakdown"]
+
+
+def test_b12_b13_b14_b21_b22_same_track_topic_boundary_prompt_gen_eviction_mute_and_parallel_shutdown() -> None:
+    prompts_seen: list[str] = []
+    req_idx = 0
+    track_start_times: list[float] = []
+
+    class SurgicalHttpTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal req_idx
+            req_idx += 1
+            cur = req_idx
+            raw_body = (await request.aread()).decode("utf-8", errors="ignore")
+            m = ""
+            if 'name="prompt"' in raw_body:
+                after = raw_body.split('name="prompt"', 1)[1]
+                m = after.split("\r\n\r\n", 1)[1].split("\r\n--", 1)[0] if "\r\n\r\n" in after else ""
+            prompts_seen.append(m)
+
+            if cur == 1:
+                # B12 + B13 + B14: Topic 1 chunk delayed until AFTER topic reset AND 520 new frames!
+                await asyncio.sleep(0.18)
+                return httpx.Response(200, json={"text": "旧话题机密词汇ALPHA"})
+            if cur == 2:
+                # B12: Post-reset Topic 2 640ms audio MUST be transcribed separately and delivered!
+                return httpx.Response(200, json={"text": "新话题正常交付内容"})
+            if cur == 3:
+                # B21: Spoken while muted, completes AFTER unmute -> must NOT trigger fast cue!
+                await asyncio.sleep(0.12)
+                return httpx.Response(200, json={"text": "多少钱？能不能打7折？"})
+            # Shutdown parallel flush requests (B22)
+            track_start_times.append(time.monotonic())
+            await asyncio.sleep(0.15)
+            return httpx.Response(200, json={"text": f"尾音{cur}"})
+
+    asr = OpenAITranscriptionsAsrProvider(
+        http_url="http://127.0.0.1:3425/v1",
+        api_key="test-key",
+        model="mock-http-asr",
+        chunk_ms=2000,
+        idle_flush_ms=650,
+        transport=SurgicalHttpTransport(),
+    )
+    llm = AmbientFakeLlmProvider()
+    app = create_app(asr_provider=asr, llm_provider=llm, ambient_settle_ms=40)
+    client = TestClient(app)
+
+    pcm_320ms = b"\x00\x00" * 5120  # 10240 bytes = 320ms
+    pcm_640ms = b"\x00\x00" * 10240  # 20480 bytes = 640ms
+    t0 = 1797130000000
+
+    with client.websocket_connect("/ws/sessions/sess_r2_all") as ws:
+        ws.send_json({"type": "session_start", "protocol_version": 3, "stream_epoch": 1, "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+
+        # 1) B12 + B13: Send 320ms MIC audio (seq=1), reset topic BEFORE idle_flush(650ms), then send 640ms MIC audio (seq=2)!
+        ws.send_bytes(encode_v3_audio_frame(1, 1, pcm_320ms, track="mic", capture_wall_ms=t0 + 320))
+        ws.send_json({"type": "context_update", "context_version": 2, "reset_topic": True})
+        ws.send_bytes(encode_v3_audio_frame(1, 2, pcm_640ms, track="mic", capture_wall_ms=t0 + 1500))
+
+        # Wait for seq 1+2 to flush and finish (req 1 took 180ms and completed AFTER reset_prompt_context!)
+        delivered_utts: list[dict[str, Any]] = []
+        acked_up_to = 0
+        deadline = time.monotonic() + 2.5
+        while acked_up_to < 2 and time.monotonic() < deadline:
+            msg = ws.receive_json()
+            if msg["type"] == "utterance":
+                delivered_utts.append(msg["utterance"])
+            elif msg["type"] == "audio_ack":
+                acked_up_to = max(acked_up_to, msg["acked_seq"])
+
+        # B12: Topic 1 utterance dropped, Topic 2 640ms utterance DELIVERED (never discarded!), and seq 2 ACKed!
+        assert [u["text"] for u in delivered_utts] == ["新话题正常交付内容"]
+        assert delivered_utts[0]["topic_epoch"] == 2
+        assert acked_up_to == 2
+
+        # 2) B21 + B13: Mute ambient mode, speak commercial MIC query (seq=3), and try explicit auto_cue while muted!
+        ws.send_json({"type": "ambient_mode", "enabled": False})
+        ws.send_json({"type": "auto_cue", "trace_id": "tr_muted_auto", "context_version": 2, "mode": "auto_live"})
+        cancelled_msg = None
+        for _ in range(6):
+            msg = ws.receive_json()
+            if msg["type"] == "cue_cancelled" and msg["trace_id"] == "tr_muted_auto":
+                cancelled_msg = msg
+                break
+        assert cancelled_msg is not None
+        assert cancelled_msg["reason"] == "ambient_muted"
+        assert len(llm.fast_requests) == 0
+
+        # Submit 2000ms commercial MIC audio while muted, then UNMUTE before HTTP ASR finishes!
+        ws.send_bytes(encode_v3_audio_frame(1, 3, b"\x00\x00" * 32000, track="mic", capture_wall_ms=t0 + 4000))
+        time.sleep(0.03)
+        ws.send_json({"type": "ambient_mode", "enabled": True})
+
+        while acked_up_to < 3:
+            msg = ws.receive_json()
+            assert msg["type"] not in ("cue_delta", "cue_final")
+            if msg["type"] == "audio_ack":
+                acked_up_to = max(acked_up_to, msg["acked_seq"])
+        time.sleep(0.10)
+        # B21: Zero automatic LLM fast rescue requests triggered by muted audio after unmuting!
+        assert len(llm.fast_requests) == 0
+        # B13: Old topic transcript "旧话题机密词汇ALPHA" NEVER leaked into subsequent HTTP prompt!
+        assert all("旧话题机密词汇ALPHA" not in p for p in prompts_seen)
+
+        # 3) B22: Buffer 320ms on BOTH mic (seq=4) and playback (seq=5), then immediately send session_end!
+        track_start_times.clear()
+        t_end_sent = time.monotonic()
+        ws.send_bytes(encode_v3_audio_frame(1, 4, pcm_320ms, track="mic", capture_wall_ms=t0 + 6000))
+        ws.send_bytes(encode_v3_audio_frame(1, 5, pcm_320ms, track="playback", capture_wall_ms=t0 + 6000))
+        ws.send_json({"type": "session_end"})
+
+        ended_msg = None
+        for _ in range(20):
+            msg = ws.receive_json()
+            if msg["type"] == "session_ended":
+                ended_msg = msg
+                break
+        t_elapsed = time.monotonic() - t_end_sent
+        assert ended_msg is not None
+        assert ended_msg["last_acked_seq"] == 5
+        # Both tracks started HTTP transcription concurrently (<80ms apart, NOT serialized by 650ms idle flush!)
+        assert len(track_start_times) == 2
+        assert abs(track_start_times[1] - track_start_times[0]) < 0.08
+        assert t_elapsed < 0.45
+
+
+def test_b14_520_frames_after_topic_reset_never_relabels_delayed_old_transcript() -> None:
+    req_count = 0
+
+    class EvictionTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal req_count
+            await request.aread()
+            req_count += 1
+            cur = req_count
+            if cur == 1:
+                await asyncio.sleep(0.18)
+                return httpx.Response(200, json={"text": "第1轮被延迟520帧的旧台词"})
+            return httpx.Response(200, json={"text": f"新话题块{cur}"})
+
+    asr = OpenAITranscriptionsAsrProvider(
+        http_url="http://127.0.0.1:3425/v1",
+        api_key="test-key",
+        model="mock-http-asr",
+        chunk_ms=2000,
+        idle_flush_ms=60,
+        transport=EvictionTransport(),
+    )
+    app = create_app(asr_provider=asr, llm_provider=AmbientFakeLlmProvider(), ambient_settle_ms=40)
+    client = TestClient(app)
+
+    pcm_2s = b"\x00\x00" * 32000
+    pcm_32ms = b"\x00\x00" * 512  # 1024 bytes = 32ms
+    t0 = 1797131000000
+
+    with client.websocket_connect("/ws/sessions/sess_b14_520") as ws:
+        ws.send_json({"type": "session_start", "protocol_version": 3, "stream_epoch": 1, "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+
+        # 1) Submit 2-second chunk in topic_epoch=1 (delayed 180ms)
+        ws.send_bytes(encode_v3_audio_frame(1, 1, pcm_2s, track="mic", capture_wall_ms=t0 + 2000))
+        # 2) Reset topic to epoch=2
+        ws.send_json({"type": "context_update", "context_version": 2, "reset_topic": True})
+        # 3) Submit 520 additional 32ms frames (> 512!) while draining socket concurrently
+        seen_utts: list[dict[str, Any]] = []
+        for idx in range(2, 522):
+            ws.send_bytes(encode_v3_audio_frame(1, idx, pcm_32ms, track="mic", capture_wall_ms=t0 + 2000 + idx * 32))
+
+        ws.send_json({"type": "session_end"})
+        ended = None
+        for _ in range(100):
+            msg = ws.receive_json()
+            if msg["type"] == "utterance":
+                seen_utts.append(msg["utterance"])
+            elif msg["type"] == "session_ended":
+                ended = msg
+                break
+        assert ended is not None
+        assert ended["last_acked_seq"] == 521
+        assert ended["audio_gap_count"] == 0
+        # Delayed topic 1 utterance MUST NEVER be delivered or relabeled as topic_epoch=2!
+        assert all(u["text"] != "第1轮被延迟520帧的旧台词" for u in seen_utts)
+        assert all(u["topic_epoch"] == 2 for u in seen_utts)

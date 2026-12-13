@@ -17,6 +17,7 @@ import com.telecue.app.cue.LiveCue
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.SessionEntity
 import com.telecue.app.data.db.TelecueDatabase
+import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
@@ -32,6 +33,7 @@ import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.session.SessionController
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -84,7 +86,9 @@ class V2Slice1DualTrackAndInsightTest {
         val resetFlags = mutableListOf<Boolean>()
         val connectCalls = mutableListOf<Triple<Int, Int, List<UtteranceEntity>>>()
         val ambientModesSent = mutableListOf<Boolean>()
+        val wireTrace = mutableListOf<String>()
         var rejectV3Handshake: Boolean = false
+        var manualHandshakeAck: Boolean = false
 
         override suspend fun connect(
             sessionId: String,
@@ -104,20 +108,23 @@ class V2Slice1DualTrackAndInsightTest {
         ): GatewayConnectionHandle {
             gen += 1
             connectCalls.add(Triple(protocolVersion, topicEpoch, recentUtterances))
+            wireTrace.add("connect(proto=$protocolVersion,topic=$topicEpoch,ctx=$contextVersion)")
             val c = Channel<GatewayEvent>(Channel.UNLIMITED)
             channel = c
             c.trySend(GatewayEvent.Connected)
-            if (rejectV3Handshake && protocolVersion >= 3) {
-                c.trySend(GatewayEvent.GatewayError("invalid_session_start", "protocol_version<=2 required"))
-            } else {
-                c.trySend(
-                    GatewayEvent.SessionAck(
-                        sessionId = sessionId,
-                        contextVersion = contextVersion,
-                        protocolVersion = protocolVersion,
-                        streamEpoch = streamEpoch,
-                    ),
-                )
+            if (!manualHandshakeAck) {
+                if (rejectV3Handshake && protocolVersion >= 3) {
+                    c.trySend(GatewayEvent.GatewayError("invalid_session_start", "protocol_version<=2 required"))
+                } else {
+                    c.trySend(
+                        GatewayEvent.SessionAck(
+                            sessionId = sessionId,
+                            contextVersion = contextVersion,
+                            protocolVersion = protocolVersion,
+                            streamEpoch = streamEpoch,
+                        ),
+                    )
+                }
             }
             return GatewayConnectionHandle(sessionId, gen, c.receiveAsFlow())
         }
@@ -126,6 +133,7 @@ class V2Slice1DualTrackAndInsightTest {
 
         override suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean {
             v2SentSeqs.add(audioSeq)
+            wireTrace.add("audio_v2(seq=$audioSeq)")
             channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
             return true
         }
@@ -138,6 +146,7 @@ class V2Slice1DualTrackAndInsightTest {
             captureWallMs: Long,
         ): Boolean {
             dualSent.add(SentDualFrame(streamEpoch, audioSeq, track, captureWallMs))
+            wireTrace.add("audio_v3(seq=$audioSeq,track=${track.name})")
             channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
             return true
         }
@@ -150,10 +159,12 @@ class V2Slice1DualTrackAndInsightTest {
 
         override suspend fun updateContextVersion(contextVersion: Int) {
             resetFlags.add(true)
+            wireTrace.add("ctx_update(ctx=$contextVersion,reset=true)")
         }
 
         override suspend fun updateContextVersion(contextVersion: Int, resetTopic: Boolean) {
             resetFlags.add(resetTopic)
+            wireTrace.add("ctx_update(ctx=$contextVersion,reset=$resetTopic)")
         }
 
         override suspend fun endSession() {
@@ -650,5 +661,166 @@ class V2Slice1DualTrackAndInsightTest {
             assertEquals(1, c.getInt(2))
         }
         helper.close()
+    }
+
+    @Test
+    fun `B17 and B18 - async invalid_session_start with suspending DAO completes v2 downgrade and excludes media utterances`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway().apply { manualHandshakeAck = true }
+        val realUttDao = db.utteranceDao()
+        // Suspending DAO wrapper to prove eventsJob cancellation NEVER cancels downgrade reconnect (B17)!
+        val suspendingUttDao = object : UtteranceDao by realUttDao {
+            override suspend fun listForSession(sessionId: String): List<UtteranceEntity> {
+                delay(25L)
+                return realUttDao.listForSession(sessionId)
+            }
+        }
+
+        // Pre-seed playback/MEDIA + mic/UNCERTAIN utterances in Room for B18 verification
+        realUttDao.upsert(
+            UtteranceEntity(
+                utteranceId = "u_pb_prior",
+                sessionId = "sess_b17_b18",
+                text = "耳机媒体历史",
+                speakerRole = "MEDIA",
+                startMs = 0L,
+                endMs = 1000L,
+                isFinal = true,
+                track = "playback",
+                topicEpoch = 1,
+            ),
+        )
+        realUttDao.upsert(
+            UtteranceEntity(
+                utteranceId = "u_mic_prior",
+                sessionId = "sess_b17_b18",
+                text = "麦克风真实对话历史",
+                speakerRole = "UNCERTAIN",
+                startMs = 1000L,
+                endMs = 2000L,
+                isFinal = true,
+                track = "mic",
+                topicEpoch = 1,
+            ),
+        )
+
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = suspendingUttDao,
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+        )
+
+        controller.startSession(this, "sess_b17_b18")
+        advanceTimeBy(40L)
+        advanceUntilIdle()
+        assertEquals(listOf(3), gateway.connectCalls.map { it.first })
+
+        // Deliver invalid_session_start ASYNCHRONOUSLY after eventsJob is already collecting!
+        gateway.channel?.trySend(GatewayEvent.GatewayError("invalid_session_start", "legacy v2 server"))
+        advanceTimeBy(40L)
+        advanceUntilIdle()
+
+        // Second connect MUST have completed despite suspending listForSession()!
+        assertEquals(listOf(3, 2), gateway.connectCalls.map { it.first })
+        val v2Restored = gateway.connectCalls.last().third
+        assertEquals(listOf("u_mic_prior"), v2Restored.map { it.utteranceId })
+
+        // Complete v2 SessionAck
+        gateway.channel?.trySend(GatewayEvent.SessionAck("sess_b17_b18", 1, protocolVersion = 2, streamEpoch = 2))
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.connected)
+
+        // Also verify OkHttpGatewayClient.buildSessionStartJson omits media utterances when protocolVersion = 2
+        val wireV2 = OkHttpGatewayClient("ws://127.0.0.1:8000").buildSessionStartJson(
+            profile = SellerProfile(),
+            contextVersion = 1,
+            recentUtterances = realUttDao.listForSession("sess_b17_b18"),
+            protocolVersion = 2,
+        )
+        assertFalse(wireV2.contains("u_pb_prior"))
+        assertFalse(wireV2.contains("\"media\""))
+        assertTrue(wireV2.contains("u_mic_prior"))
+
+        controller.endSession()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `B15 and B16 - delayed old-topic utterance preserves original topicEpoch and offline PCM replays reset boundary in order`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway()
+        val fastVadCfg = VadConfig(speechThreshold = 0.5f, preSpeechFrames = 0, postSpeechFrames = 1, streamEmitChunkFrames = 1)
+
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            vadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            playbackVadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            backoffPolicy = ExponentialBackoffPolicy(initialDelayMs = 100L, maxDelayMs = 200L),
+            tickIntervalMs = 0L,
+        )
+
+        controller.startSession(this, "sess_b15_b16")
+        advanceUntilIdle()
+
+        // Advance to topicEpoch = 2, then receive delayed UtteranceReceived originating from topicEpoch = 1 (B15)!
+        controller.advanceTopicContext()
+        advanceUntilIdle()
+
+        gateway.channel?.trySend(
+            GatewayEvent.UtteranceReceived(
+                utteranceId = "u_delayed_ep1",
+                text = "迟到的第一话题语音",
+                startMs = 0L,
+                endMs = 500L,
+                isFinal = true,
+                track = "mic",
+                captureWallMs = 1797135555123L,
+                topicEpoch = 1,
+            ),
+        )
+        advanceUntilIdle()
+
+        val savedOld = db.utteranceDao().listForSession("sess_b15_b16").single { it.utteranceId == "u_delayed_ep1" }
+        assertEquals(1, savedOld.topicEpoch)
+        assertEquals(1797135555123L, savedOld.captureWallMs)
+        assertTrue(controller.uiState.value.liveTranscriptLines.isEmpty())
+
+        // B16: Disconnect (enter offline buffering during 100ms backoff), speak seq 1 in topicEpoch=2,
+        // advanceTopicContext() offline (-> topicEpoch=3, ctx=3), speak seq 2 in topicEpoch=3, then let reconnect fire!
+        gateway.wireTrace.clear()
+        gateway.channel?.trySend(GatewayEvent.Disconnected("offline_tunnel"))
+        advanceTimeBy(10L)
+
+        val loud = ByteArray(1024) { if (it % 2 == 1) 0x40 else 0x00 }
+        audio.frames.emit(AudioFrame(loud, timestampMs = 5000L, track = AudioTrackKind.MIC))
+        advanceTimeBy(5L)
+        controller.advanceTopicContext()
+        audio.frames.emit(AudioFrame(loud, timestampMs = 6000L, track = AudioTrackKind.MIC))
+
+        // Let 100ms reconnect timer fire and flushBufferedAudio execute!
+        advanceTimeBy(150L)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "connect(proto=3,topic=2,ctx=2)",
+                "audio_v3(seq=1,track=MIC)",
+                "ctx_update(ctx=3,reset=true)",
+                "audio_v3(seq=2,track=MIC)",
+            ),
+            gateway.wireTrace,
+        )
+
+        controller.endSession()
+        advanceUntilIdle()
     }
 }
