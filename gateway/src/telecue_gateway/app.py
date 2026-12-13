@@ -418,10 +418,19 @@ def create_app(
         safe_limit = max(1, min(50, limit))
         if not q.strip():
             t0 = time.perf_counter()
-            items = vault.list_active_memories(limit=safe_limit, category=clean_cat)
+            items = await asyncio.to_thread(
+                vault.list_active_memories,
+                limit=safe_limit,
+                category=clean_cat,
+            )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         else:
-            items, elapsed_ms = vault.search(q.strip(), limit=safe_limit, category=clean_cat)
+            items, elapsed_ms = await asyncio.to_thread(
+                vault.search,
+                q.strip(),
+                limit=safe_limit,
+                category=clean_cat,
+            )
         return {
             "items": [m.model_dump() for m in items],
             "elapsed_ms": elapsed_ms,
@@ -430,15 +439,21 @@ def create_app(
     @app.post("/api/v1/memories/{memory_id}/revoke")
     async def revoke_memory(
         memory_id: str,
+        session_id: str | None = None,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        item = await asyncio.to_thread(vault.revoke_memory, memory_id)
+        item = await asyncio.to_thread(vault.revoke_memory, memory_id, session_id=session_id)
         if item is not None:
             safe_logger.log("memory_revoked", memory_id=memory_id, session_id=item.session_id)
+        status_label = (
+            "not_found"
+            if item is None
+            else ("revoked" if item.status == "revoked" else "contribution_revoked")
+        )
         return {
-            "status": "revoked" if item is not None else "not_found",
+            "status": status_label,
             "memory": item.model_dump() if item is not None else None,
         }
 

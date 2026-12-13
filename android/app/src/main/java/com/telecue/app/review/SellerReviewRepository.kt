@@ -14,8 +14,10 @@ import com.telecue.app.domain.SellerProfile
 import com.telecue.app.network.GatewayMemorySyncBatch
 import com.telecue.app.network.SecondBrainInsightCard
 import com.telecue.app.network.SyncedInsightCardDelta
+import com.telecue.app.network.SyncedSecondBrainMemory
 import com.telecue.app.network.buildTunSafeOkHttpClient
 import com.telecue.app.network.parseSyncedMemoryJsonObject
+import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -109,6 +111,11 @@ interface ReviewGatewayApi {
     ): GatewayMemorySyncBatch? = null
 
     suspend fun revokeMemory(memoryId: String): Boolean = false
+
+    suspend fun revokeMemoryReturningUpdated(
+        memoryId: String,
+        sessionId: String? = null,
+    ): Pair<Boolean, SyncedSecondBrainMemory?> = revokeMemory(memoryId) to null
 
     suspend fun deleteGatewaySession(sessionId: String): Boolean = false
 }
@@ -323,20 +330,41 @@ class OkHttpReviewGatewayApi(
         }.getOrNull()
     }
 
-    override suspend fun revokeMemory(memoryId: String): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun revokeMemory(memoryId: String): Boolean =
+        revokeMemoryReturningUpdated(memoryId, sessionId = null).first
+
+    override suspend fun revokeMemoryReturningUpdated(
+        memoryId: String,
+        sessionId: String?,
+    ): Pair<Boolean, SyncedSecondBrainMemory?> = withContext(Dispatchers.IO) {
         val cleanId = memoryId.trim()
+        val cleanSid = sessionId?.trim().orEmpty()
         val base = baseHttpUrlProvider().trim().trimEnd('/')
-        if (cleanId.isEmpty() || base.isEmpty()) return@withContext false
+        if (cleanId.isEmpty() || base.isEmpty()) return@withContext (false to null)
+        val query = if (cleanSid.isNotEmpty()) {
+            "?session_id=${URLEncoder.encode(cleanSid, "UTF-8")}"
+        } else {
+            ""
+        }
         val reqBuilder = Request.Builder()
-            .url("$base/api/v1/memories/$cleanId/revoke")
+            .url("$base/api/v1/memories/$cleanId/revoke$query")
             .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
         }
         runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp -> resp.isSuccessful }
-        }.getOrDefault(false)
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use (false to null)
+                val raw = resp.body?.string().orEmpty()
+                val updatedMem = runCatching {
+                    val root = json.parseToJsonElement(raw).jsonObject
+                    val memObj = root["memory"]?.jsonObject
+                    if (memObj != null) parseSyncedMemoryJsonObject(memObj) else null
+                }.getOrNull()
+                true to updatedMem
+            }
+        }.getOrDefault(false to null)
     }
 
     override suspend fun deleteGatewaySession(sessionId: String): Boolean = withContext(Dispatchers.IO) {

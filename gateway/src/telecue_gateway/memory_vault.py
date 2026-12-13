@@ -49,6 +49,7 @@ class MemoryItem(BaseModel):
     memory_id: str
     cursor_seq: int = Field(ge=1)
     session_id: str
+    trigger_session_id: str = ""
     contributing_session_ids: list[str] = Field(default_factory=list)
     category: MemoryCategory = "knowledge_insight"
     title: str = ""
@@ -162,14 +163,21 @@ class MemoryVault:
         self._db_path = str(db_path)
         self._vault_dir = Path(vault_dir) if vault_dir else None
         self._lock = threading.RLock()
+        self._read_lock = threading.RLock()
         self._mirror_lock = threading.Lock()
         self._mirror_hashes: dict[str, str] = {}
         if self._db_path != ":memory:":
             Path(self._db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._read_conn: sqlite3.Connection | None = None
         self._vault_id = ""
         self._init_schema()
+        if self._db_path != ":memory:":
+            self._read_conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            self._read_conn.row_factory = sqlite3.Row
+            self._read_conn.execute("PRAGMA query_only=ON")
+            self._read_conn.execute("PRAGMA busy_timeout=5000")
         if self._vault_dir is not None:
             self._vault_dir.mkdir(parents=True, exist_ok=True)
             self.sync_markdown_mirror()
@@ -277,6 +285,10 @@ class MemoryVault:
             self._conn.commit()
 
     def close(self) -> None:
+        with self._read_lock:
+            if self._read_conn is not None:
+                self._read_conn.close()
+                self._read_conn = None
         with self._lock:
             self._conn.close()
 
@@ -286,14 +298,14 @@ class MemoryVault:
         return int(row["val"]) if row is not None else 1
 
     def _compact_deleted_storage_locked(self) -> None:
-        """Optimize FTS5 segments and checkpoint WAL so deleted/revoked text does not linger (P3-1)."""
+        """Optimize FTS5 segments and run non-blocking PASSIVE WAL checkpoint (P3-1 / P2-B)."""
         try:
             self._conn.execute("INSERT INTO memory_items_fts(memory_items_fts) VALUES('optimize')")
         except sqlite3.DatabaseError:
             pass
         if self._db_path != ":memory:":
             try:
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.DatabaseError:
                 pass
 
@@ -329,8 +341,10 @@ class MemoryVault:
         clean_sid = session_id.strip()
         if not clean_sid:
             return False
-        with self._lock:
-            row = self._conn.execute(
+        read_lock = self._read_lock if self._read_conn is not None else self._lock
+        conn = self._read_conn if self._read_conn is not None else self._conn
+        with read_lock:
+            row = conn.execute(
                 "SELECT 1 FROM deleted_sessions WHERE session_id = ? LIMIT 1",
                 (clean_sid,),
             ).fetchone()
@@ -403,9 +417,11 @@ class MemoryVault:
             return [], round((time.perf_counter() - t0) * 1000.0, 3)
 
         fts_expr = " OR ".join(f'"{tok}"' for tok in query_tokens)
-        with self._lock:
+        read_lock = self._read_lock if self._read_conn is not None else self._lock
+        conn = self._read_conn if self._read_conn is not None else self._conn
+        with read_lock:
             if category is not None:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT m.*
                     FROM memory_items_fts f
@@ -419,7 +435,7 @@ class MemoryVault:
                     (fts_expr, category, max(1, limit)),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT m.*
                     FROM memory_items_fts f
@@ -563,7 +579,9 @@ class MemoryVault:
             if all_pb_grams:
                 pb_exclusive_overlap = len((mem_grams & all_pb_grams) - all_mic_grams)
                 mic_overlap = len(mem_grams & all_mic_grams)
-                if pb_exclusive_overlap > 0 and pb_exclusive_overlap >= mic_overlap:
+                # R2-P2: Even if the LLM repeats mic words to pad mic_overlap, ANY >=2 playback-only bigrams
+                # (or playback-only >= mic_overlap) cannot enter client_project/preference_fact/action_todo!
+                if pb_exclusive_overlap >= 2 or (pb_exclusive_overlap > 0 and pb_exclusive_overlap >= mic_overlap):
                     if norm_cat in ("client_project", "preference_fact", "action_todo"):
                         return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
                     norm_cat = "media_insight"
@@ -626,13 +644,15 @@ class MemoryVault:
         ]
         pb_utts = [u for u in non_empty_utts if u.track == "playback" or u.speaker == "media"]
 
-        # P2-1: Trivial mic fillers ("嗯") must NEVER launder playback media notes into session_memory!
+        # P2-1 / R2-P3: Use >= tie-breaking consistently with upsert_from_agent so playback ties classify as media_insight!
         note_grams = set(build_cjk_fts_grams(f"{clean_title} {clean_summary} {source_excerpt}"))
         mic_grams = set(build_cjk_fts_grams(" ".join(u.text for u in substantive_mic_utts)))
         pb_grams = set(build_cjk_fts_grams(" ".join(u.text for u in pb_utts)))
+        pb_exclusive = len((note_grams & pb_grams) - mic_grams)
         pb_dominated = bool(pb_utts) and (
             not substantive_mic_utts
-            or len((note_grams & pb_grams) - mic_grams) > len(note_grams & mic_grams)
+            or pb_exclusive >= 2
+            or (pb_exclusive > 0 and pb_exclusive >= len(note_grams & mic_grams))
         )
 
         effective_track: AudioTrack = "playback" if pb_dominated else "mic"
@@ -735,8 +755,7 @@ class MemoryVault:
                             "ts_ms": ts_ms,
                         }
                     )
-                    if len(contribs) > _MAX_CONTRIBUTIONS_PER_MEMORY:
-                        contribs = contribs[-_MAX_CONTRIBUTIONS_PER_MEMORY:]
+                    contribs = self._compact_contributions_preserving_sessions(contribs)
                     item = self._rebuild_and_update_memory_from_contributions_locked(
                         rowid=rowid,
                         memory_id=cand.memory_id,
@@ -746,6 +765,7 @@ class MemoryVault:
                         created_at_ms=int(row["created_at_ms"]),
                         updated_at_ms=ts_ms,
                         contributions=contribs,
+                        trigger_session_id=session_id,
                     )
                     self._conn.commit()
                     needs_mirror = True
@@ -813,6 +833,7 @@ class MemoryVault:
                         memory_id=memory_id,
                         cursor_seq=cursor_seq,
                         session_id=session_id,
+                        trigger_session_id=session_id,
                         contributing_session_ids=[session_id],
                         category=category,
                         title=title,
@@ -832,6 +853,38 @@ class MemoryVault:
             self.sync_markdown_mirror()
         return result_outcome
 
+    @staticmethod
+    def _compact_contributions_preserving_sessions(
+        contributions: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Consolidate repeated updates from the same session before capping so chatty sessions never evict older sessions (R2-P3)."""
+        if len(contributions) <= _MAX_CONTRIBUTIONS_PER_MEMORY:
+            return contributions
+        by_sid: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for c in contributions:
+            sid = str(c.get("session_id") or "")
+            if sid not in by_sid:
+                order.append(sid)
+                by_sid[sid] = dict(c)
+            else:
+                prev = by_sid[sid]
+                prev_sum = _single_line(str(prev.get("summary") or ""), 240)
+                new_sum = _single_line(str(c.get("summary") or ""), 240)
+                if new_sum and new_sum not in prev_sum:
+                    prev["summary"] = _single_line(f"{prev_sum}；{new_sum}" if prev_sum else new_sum, 360)
+                merged_tags = list(
+                    dict.fromkeys([*(prev.get("tags") or []), *(c.get("tags") or [])])
+                )[:8]
+                prev["tags"] = merged_tags
+                if c.get("source_utterance_id"):
+                    prev["source_utterance_id"] = c["source_utterance_id"]
+                if c.get("source_quote"):
+                    prev["source_quote"] = c["source_quote"]
+                prev["ts_ms"] = c.get("ts_ms", prev.get("ts_ms", 0))
+        consolidated = [by_sid[s] for s in order]
+        return consolidated[-max(_MAX_CONTRIBUTIONS_PER_MEMORY, len(consolidated)):]
+
     def _rebuild_and_update_memory_from_contributions_locked(
         self,
         *,
@@ -843,8 +896,9 @@ class MemoryVault:
         created_at_ms: int,
         updated_at_ms: int,
         contributions: list[dict[str, Any]],
+        trigger_session_id: str = "",
     ) -> MemoryItem:
-        bounded = contributions[-_MAX_CONTRIBUTIONS_PER_MEMORY:]
+        bounded = self._compact_contributions_preserving_sessions(contributions)
         primary_sid = str(bounded[0]["session_id"])
         session_ids = list(dict.fromkeys(str(c["session_id"]) for c in bounded if c.get("session_id")))
         primary_title = _single_line(str(bounded[0].get("title") or "第二大脑记忆"), 96)
@@ -937,6 +991,7 @@ class MemoryVault:
             memory_id=memory_id,
             cursor_seq=cursor_seq,
             session_id=primary_sid,
+            trigger_session_id=trigger_session_id or primary_sid,
             contributing_session_ids=session_ids,
             category=category,
             title=primary_title,
@@ -951,9 +1006,16 @@ class MemoryVault:
             updated_at_ms=updated_at_ms,
         )
 
-    def revoke_memory(self, memory_id: str, *, now_ms: int | None = None) -> MemoryItem | None:
-        """One-tap undo/revoke: wipes text + episode quote, drops from FTS5, compacts WAL, updates Markdown."""
+    def revoke_memory(
+        self,
+        memory_id: str,
+        *,
+        session_id: str | None = None,
+        now_ms: int | None = None,
+    ) -> MemoryItem | None:
+        """Undo/revoke a memory: when `session_id` is supplied, strips ONLY that session's contribution (R2-P1)."""
         clean_id = memory_id.strip()
+        clean_scope_sid = (session_id or "").strip()
         if not clean_id:
             return None
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -970,40 +1032,83 @@ class MemoryVault:
             if row["status"] == "revoked":
                 return self._row_to_memory_item(row)
             rowid = int(row["rowid"])
-            sids = set(json.loads(row["contributing_sessions_json"] or "[]"))
-            if row["session_id"]:
-                sids.add(str(row["session_id"]))
-            utt_ids = set(json.loads(row["source_utterance_ids_json"] or "[]"))
-            self._scrub_episode_utterances_locked(session_ids=sids, utterance_ids=utt_ids, now_ms=ts_ms)
+            all_contribs = list(json.loads(row["contributions_json"] or "[]"))
 
-            cursor_seq = self._next_cursor_locked()
-            self._conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?", (rowid,))
-            self._conn.execute(
-                """
-                UPDATE memory_items
-                SET cursor_seq = ?,
-                    contributing_sessions_json = '[]',
-                    contributions_json = '[]',
-                    title = '',
-                    summary = '',
-                    tags_json = '[]',
-                    source_utterance_ids_json = '[]',
-                    source_quote = '',
-                    grams = '',
-                    status = 'revoked',
-                    updated_at_ms = ?
-                WHERE memory_id = ?
-                """,
-                (cursor_seq, ts_ms, clean_id),
-            )
-            self._compact_deleted_storage_locked()
-            self._conn.commit()
-            needs_mirror = True
-            updated = self._conn.execute(
-                "SELECT * FROM memory_items WHERE memory_id = ?",
-                (clean_id,),
-            ).fetchone()
-            result = self._row_to_memory_item(updated) if updated is not None else None
+            if clean_scope_sid:
+                removed_contribs = [
+                    c for c in all_contribs if str(c.get("session_id") or "") == clean_scope_sid
+                ]
+                remaining_contribs = [
+                    c for c in all_contribs if str(c.get("session_id") or "") != clean_scope_sid
+                ]
+                if not removed_contribs and str(row["session_id"] or "") != clean_scope_sid:
+                    return self._row_to_memory_item(row)
+                removed_utts = {
+                    str(c.get("source_utterance_id") or "").strip()
+                    for c in removed_contribs
+                    if str(c.get("source_utterance_id") or "").strip()
+                }
+                self._scrub_episode_utterances_locked(
+                    session_ids={clean_scope_sid},
+                    utterance_ids=removed_utts,
+                    now_ms=ts_ms,
+                )
+                if remaining_contribs:
+                    result = self._rebuild_and_update_memory_from_contributions_locked(
+                        rowid=rowid,
+                        memory_id=clean_id,
+                        category=_normalize_category(str(row["category"])),
+                        source_track="playback" if row["source_track"] == "playback" else "mic",
+                        trust_level=(
+                            "external_unverified"
+                            if row["trust_level"] == "external_unverified"
+                            else "session_memory"
+                        ),
+                        created_at_ms=int(row["created_at_ms"]),
+                        updated_at_ms=ts_ms,
+                        contributions=remaining_contribs,
+                    )
+                    self._compact_deleted_storage_locked()
+                    self._conn.commit()
+                    needs_mirror = True
+                else:
+                    clean_scope_sid = ""
+
+            if not clean_scope_sid:
+                sids = set(json.loads(row["contributing_sessions_json"] or "[]"))
+                if row["session_id"]:
+                    sids.add(str(row["session_id"]))
+                utt_ids = set(json.loads(row["source_utterance_ids_json"] or "[]"))
+                self._scrub_episode_utterances_locked(session_ids=sids, utterance_ids=utt_ids, now_ms=ts_ms)
+
+                cursor_seq = self._next_cursor_locked()
+                self._conn.execute("DELETE FROM memory_items_fts WHERE rowid = ?", (rowid,))
+                self._conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET cursor_seq = ?,
+                        contributing_sessions_json = '[]',
+                        contributions_json = '[]',
+                        title = '',
+                        summary = '',
+                        tags_json = '[]',
+                        source_utterance_ids_json = '[]',
+                        source_quote = '',
+                        grams = '',
+                        status = 'revoked',
+                        updated_at_ms = ?
+                    WHERE memory_id = ?
+                    """,
+                    (cursor_seq, ts_ms, clean_id),
+                )
+                self._compact_deleted_storage_locked()
+                self._conn.commit()
+                needs_mirror = True
+                updated = self._conn.execute(
+                    "SELECT * FROM memory_items WHERE memory_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                result = self._row_to_memory_item(updated) if updated is not None else None
 
         if needs_mirror:
             self.sync_markdown_mirror()

@@ -550,9 +550,15 @@ fun TelecueShellScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         OutlinedButton(
                                             onClick = {
+                                                val undoSid = autoMem.triggerSessionId.ifBlank {
+                                                    liveUi.session.sessionId.orEmpty()
+                                                }.ifBlank { null }
                                                 uiScope.launch {
-                                                    container.revokeSecondBrainMemory(autoMem.memoryId)
-                                                    noteBanner = "已撤销记忆：${autoMem.title}"
+                                                    container.revokeSecondBrainMemory(
+                                                        memoryId = autoMem.memoryId,
+                                                        scopeSessionId = undoSid,
+                                                    )
+                                                    noteBanner = "已撤销本次自动记录：${autoMem.title}"
                                                 }
                                             },
                                         ) {

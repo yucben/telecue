@@ -445,7 +445,9 @@ class SessionController(
 
     fun purgeSessionCards(sessionId: String) {
         val updated = _uiState.value.insightCards.filterNot { it.sessionId == sessionId }
-        val clearedAutoMem = _uiState.value.latestAutoSavedMemory?.takeUnless { it.sessionId == sessionId }
+        val clearedAutoMem = _uiState.value.latestAutoSavedMemory?.takeUnless {
+            it.sessionId == sessionId || it.triggerSessionId == sessionId
+        }
         _uiState.value = _uiState.value.copy(
             insightCards = updated,
             latestAutoSavedMemory = clearedAutoMem,
@@ -1759,11 +1761,16 @@ class SessionController(
                 }
             }
             is GatewayEvent.MemorySavedReceived -> {
+                val memWithTrigger = if (event.memory.triggerSessionId.isNotBlank()) {
+                    event.memory
+                } else {
+                    event.memory.copy(triggerSessionId = sessionId)
+                }
                 // P3-3: Never display the auto-saved banner if DailyMemoryRepository rejected a locally revoked/deleted memory!
-                val accepted = onMemorySavedReceived?.invoke(event.memory) ?: true
-                if (accepted && event.memory.status == "active" && event.memory.title.isNotBlank()) {
-                    _uiState.value = _uiState.value.copy(latestAutoSavedMemory = event.memory)
-                } else if (_uiState.value.latestAutoSavedMemory?.memoryId == event.memory.memoryId) {
+                val accepted = onMemorySavedReceived?.invoke(memWithTrigger) ?: true
+                if (accepted && memWithTrigger.status == "active" && memWithTrigger.title.isNotBlank()) {
+                    _uiState.value = _uiState.value.copy(latestAutoSavedMemory = memWithTrigger)
+                } else if (_uiState.value.latestAutoSavedMemory?.memoryId == memWithTrigger.memoryId) {
                     _uiState.value = _uiState.value.copy(latestAutoSavedMemory = null)
                 }
             }

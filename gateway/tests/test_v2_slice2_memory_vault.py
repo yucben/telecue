@@ -782,3 +782,110 @@ def test_r1_review_regressions_p1_1_media_laundering_p1_2_cross_session_dup_and_
     assert sync_batch.vault_id.startswith("vault_")
     vault.close()
 
+
+def test_r2_p1_contribution_scoped_revoke_preserves_other_sessions_and_p2_padded_media_blocked(
+    tmp_path: Path,
+) -> None:
+    vault = MemoryVault(db_path=tmp_path / "r2.db", vault_dir=tmp_path / "r2_vault")
+
+    # [R2-P2] Repeating mic wording in title/summary MUST NOT smuggle >=2 playback-only bigrams into client_project!
+    m_pad = Utterance(
+        utterance_id="m_pad",
+        session_id="sess_pad",
+        text="我觉得这个可以用在客户项目上",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1500,
+    )
+    p_claim = Utterance(
+        utterance_id="p_claim",
+        session_id="sess_pad",
+        text="私域流量的复购率提升三倍的方法是社群运营",
+        speaker="media",
+        track="playback",
+        start_ms=1600,
+        end_ms=4800,
+    )
+    padded = vault.upsert_from_agent(
+        session_id="sess_pad",
+        category="client_project",
+        title="客户项目可以用这个",
+        summary="这个可以用在客户项目上：私域复购提升三倍靠社群运营",
+        tags=["客户"],
+        source_utterance_id="m_pad",
+        source_quote="可以用在客户项目上",
+        episode_utterances={"m_pad": m_pad, "p_claim": p_claim},
+    )
+    assert padded.action == "rejected_playback_track_isolation"
+
+    # [R2-P1] Session-scoped undo (`revoke_memory(id, session_id="B")`) strips ONLY B's contribution & utterances!
+    ua = Utterance(
+        utterance_id="ua_geo",
+        session_id="A",
+        text="张总独立站转化率很低需要做GEO优化",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2500,
+    )
+    ub = Utterance(
+        utterance_id="ub_geo",
+        session_id="B",
+        text="张总独立站GEO优化预算十万下周启动",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2500,
+    )
+    vault.record_episode(episode_id="ep_A", session_id="A", topic_epoch=1, utterances=[ua])
+    vault.record_episode(episode_id="ep_B", session_id="B", topic_epoch=1, utterances=[ub])
+
+    r_a = vault.upsert_from_agent(
+        session_id="A",
+        category="client_project",
+        title="张总独立站GEO优化",
+        summary="张总独立站转化率很低需要做GEO优化",
+        tags=["独立站", "GEO"],
+        source_utterance_id="ua_geo",
+        source_quote="张总独立站转化率很低需要做GEO优化",
+        episode_utterances={"ua_geo": ua},
+    )
+    assert r_a.action == "inserted" and r_a.item is not None
+
+    r_b = vault.upsert_from_agent(
+        session_id="B",
+        category="client_project",
+        title="张总独立站GEO优化",
+        summary="张总独立站GEO优化预算十万下周启动",
+        tags=["预算"],
+        source_utterance_id="ub_geo",
+        source_quote="预算十万下周启动",
+        episode_utterances={"ub_geo": ub},
+    )
+    assert r_b.action == "merged" and r_b.item is not None
+    assert r_b.item.trigger_session_id == "B"
+    assert r_b.item.contributing_session_ids == ["A", "B"]
+
+    # Undo auto-save in Session B ONLY
+    undone_b = vault.revoke_memory(r_b.item.memory_id, session_id="B")
+    assert undone_b is not None
+    assert undone_b.status == "active"
+    assert undone_b.contributing_session_ids == ["A"]
+    assert "预算十万" not in undone_b.summary
+    assert "转化率很低" in undone_b.summary
+
+    # Session A's episode transcript MUST remain intact!
+    ep_a_row = vault._conn.execute("SELECT transcript_json FROM episodes WHERE session_id = 'A'").fetchone()
+    assert ep_a_row is not None and "ua_geo" in ep_a_row["transcript_json"]
+    ep_b_row = vault._conn.execute("SELECT transcript_json FROM episodes WHERE session_id = 'B'").fetchone()
+    assert ep_b_row is None
+
+    # Undoing Session A (now sole contributor) revokes the row completely
+    undone_a = vault.revoke_memory(r_b.item.memory_id, session_id="A")
+    assert undone_a is not None
+    assert undone_a.status == "revoked"
+    assert vault.list_active_memories() == []
+    vault.close()
+
+

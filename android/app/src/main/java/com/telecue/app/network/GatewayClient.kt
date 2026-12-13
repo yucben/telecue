@@ -140,6 +140,7 @@ data class SyncedSecondBrainMemory(
     val memoryId: String,
     val cursorSeq: Long = 0L,
     val sessionId: String,
+    val triggerSessionId: String = "",
     val contributingSessionIds: List<String> = emptyList(),
     val category: String = "knowledge_insight",
     val title: String = "",
@@ -953,6 +954,7 @@ internal fun parseSyncedMemoryJsonObject(m: JsonObject): SyncedSecondBrainMemory
         memoryId = m["memory_id"]?.jsonPrimitive?.content.orEmpty(),
         cursorSeq = m["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
         sessionId = m["session_id"]?.jsonPrimitive?.content.orEmpty(),
+        triggerSessionId = m["trigger_session_id"]?.jsonPrimitive?.content.orEmpty(),
         contributingSessionIds = m["contributing_session_ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
             ?: emptyList(),
         category = m["category"]?.jsonPrimitive?.content ?: "knowledge_insight",

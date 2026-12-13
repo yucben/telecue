@@ -65,8 +65,12 @@ interface MemorySyncCursorStore {
     fun removePendingDeletedSession(sessionId: String)
     fun getLocallyRevokedMemories(): Set<String>
     fun recordLocallyRevokedMemory(memoryId: String)
+    fun recordPendingScopedRevoke(memoryId: String, sessionId: String) {}
     fun getPendingRevokedMemories(): Set<String>
-    fun removePendingRevokedMemory(memoryId: String)
+    fun removePendingRevokedMemory(token: String)
+    fun recordMemoryContributors(memoryId: String, sessionIds: List<String>) {}
+    fun removeMemoryContributors(memoryId: String) {}
+    fun getMemoriesContributingFrom(sessionId: String): Set<String> = emptySet()
 }
 
 class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
@@ -76,6 +80,7 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
     private val pendingDeletedSessions = LinkedHashSet<String>()
     private val locallyRevokedMemories = LinkedHashSet<String>()
     private val pendingRevokedMemories = LinkedHashSet<String>()
+    private val contributorsByMemory = LinkedHashMap<String, Set<String>>()
 
     @Synchronized
     override fun getVaultId(): String = vaultId
@@ -101,7 +106,7 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         val clean = sessionId.trim()
         if (clean.isEmpty()) return
         locallyDeletedSessions.add(clean)
-        while (locallyDeletedSessions.size > 250) {
+        while (locallyDeletedSessions.size > 4096) {
             val oldest = locallyDeletedSessions.first()
             locallyDeletedSessions.remove(oldest)
         }
@@ -124,7 +129,7 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         val clean = memoryId.trim()
         if (clean.isEmpty()) return
         locallyRevokedMemories.add(clean)
-        while (locallyRevokedMemories.size > 500) {
+        while (locallyRevokedMemories.size > 8192) {
             val oldest = locallyRevokedMemories.first()
             locallyRevokedMemories.remove(oldest)
         }
@@ -132,11 +137,45 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
     }
 
     @Synchronized
+    override fun recordPendingScopedRevoke(memoryId: String, sessionId: String) {
+        val cleanMid = memoryId.trim()
+        val cleanSid = sessionId.trim()
+        if (cleanMid.isEmpty() || cleanSid.isEmpty()) return
+        pendingRevokedMemories.add("$cleanMid@$cleanSid")
+    }
+
+    @Synchronized
     override fun getPendingRevokedMemories(): Set<String> = pendingRevokedMemories.toSet()
 
     @Synchronized
-    override fun removePendingRevokedMemory(memoryId: String) {
-        pendingRevokedMemories.remove(memoryId.trim())
+    override fun removePendingRevokedMemory(token: String) {
+        pendingRevokedMemories.remove(token.trim())
+    }
+
+    @Synchronized
+    override fun recordMemoryContributors(memoryId: String, sessionIds: List<String>) {
+        val cleanMid = memoryId.trim()
+        if (cleanMid.isEmpty()) return
+        val sids = sessionIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (sids.isEmpty()) {
+            contributorsByMemory.remove(cleanMid)
+        } else {
+            contributorsByMemory[cleanMid] = sids
+        }
+    }
+
+    @Synchronized
+    override fun removeMemoryContributors(memoryId: String) {
+        contributorsByMemory.remove(memoryId.trim())
+    }
+
+    @Synchronized
+    override fun getMemoriesContributingFrom(sessionId: String): Set<String> {
+        val cleanSid = sessionId.trim()
+        if (cleanSid.isEmpty()) return emptySet()
+        return contributorsByMemory.entries
+            .filter { cleanSid in it.value }
+            .mapTo(linkedSetOf()) { it.key }
     }
 }
 
@@ -166,8 +205,8 @@ class SharedPrefsMemorySyncCursorStore(
     override fun recordLocallyDeletedSession(sessionId: String) {
         val clean = sessionId.trim()
         if (clean.isEmpty()) return
-        val deleted = (readList(KEY_DELETED_SESSIONS) + clean).distinct().takeLast(250)
-        val pending = (readList(KEY_PENDING_DELETE_SESSIONS) + clean).distinct().takeLast(250)
+        val deleted = (readList(KEY_DELETED_SESSIONS) + clean).distinct().takeLast(4096)
+        val pending = (readList(KEY_PENDING_DELETE_SESSIONS) + clean).distinct().takeLast(4096)
         // P3-2: Synchronous commit() prevents crash-window loss of deletion tombstones & outbox.
         prefs.edit()
             .putString(KEY_DELETED_SESSIONS, dailyJson.encodeToString(deleted))
@@ -192,8 +231,8 @@ class SharedPrefsMemorySyncCursorStore(
     override fun recordLocallyRevokedMemory(memoryId: String) {
         val clean = memoryId.trim()
         if (clean.isEmpty()) return
-        val revoked = (readList(KEY_REVOKED_MEMORIES) + clean).distinct().takeLast(500)
-        val pending = (readList(KEY_PENDING_REVOKE_MEMORIES) + clean).distinct().takeLast(500)
+        val revoked = (readList(KEY_REVOKED_MEMORIES) + clean).distinct().takeLast(8192)
+        val pending = (readList(KEY_PENDING_REVOKE_MEMORIES) + clean).distinct().takeLast(8192)
         // P3-2: Synchronous commit() prevents crash-window loss of revocation tombstones & outbox.
         prefs.edit()
             .putString(KEY_REVOKED_MEMORIES, dailyJson.encodeToString(revoked))
@@ -202,13 +241,59 @@ class SharedPrefsMemorySyncCursorStore(
     }
 
     @Synchronized
+    override fun recordPendingScopedRevoke(memoryId: String, sessionId: String) {
+        val cleanMid = memoryId.trim()
+        val cleanSid = sessionId.trim()
+        if (cleanMid.isEmpty() || cleanSid.isEmpty()) return
+        val pending = (readList(KEY_PENDING_REVOKE_MEMORIES) + "$cleanMid@$cleanSid").distinct().takeLast(8192)
+        prefs.edit().putString(KEY_PENDING_REVOKE_MEMORIES, dailyJson.encodeToString(pending)).commit()
+    }
+
+    @Synchronized
     override fun getPendingRevokedMemories(): Set<String> = readList(KEY_PENDING_REVOKE_MEMORIES).toSet()
 
     @Synchronized
-    override fun removePendingRevokedMemory(memoryId: String) {
-        val clean = memoryId.trim()
+    override fun removePendingRevokedMemory(token: String) {
+        val clean = token.trim()
         val pending = readList(KEY_PENDING_REVOKE_MEMORIES).filterNot { it == clean }
         prefs.edit().putString(KEY_PENDING_REVOKE_MEMORIES, dailyJson.encodeToString(pending)).commit()
+    }
+
+    @Synchronized
+    override fun recordMemoryContributors(memoryId: String, sessionIds: List<String>) {
+        val cleanMid = memoryId.trim()
+        if (cleanMid.isEmpty()) return
+        val map = readContributorsMap().toMutableMap()
+        val sids = sessionIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (sids.isEmpty()) {
+            map.remove(cleanMid)
+        } else {
+            map[cleanMid] = sids
+        }
+        prefs.edit().putString(KEY_MEMORY_CONTRIBUTORS, dailyJson.encodeToString(map)).commit()
+    }
+
+    @Synchronized
+    override fun removeMemoryContributors(memoryId: String) {
+        val cleanMid = memoryId.trim()
+        val map = readContributorsMap().toMutableMap()
+        if (map.remove(cleanMid) != null) {
+            prefs.edit().putString(KEY_MEMORY_CONTRIBUTORS, dailyJson.encodeToString(map)).commit()
+        }
+    }
+
+    @Synchronized
+    override fun getMemoriesContributingFrom(sessionId: String): Set<String> {
+        val cleanSid = sessionId.trim()
+        if (cleanSid.isEmpty()) return emptySet()
+        return readContributorsMap().entries
+            .filter { cleanSid in it.value }
+            .mapTo(linkedSetOf()) { it.key }
+    }
+
+    private fun readContributorsMap(): Map<String, List<String>> {
+        val raw = prefs.getString(KEY_MEMORY_CONTRIBUTORS, null)?.takeIf { it.isNotBlank() } ?: return emptyMap()
+        return runCatching { dailyJson.decodeFromString<Map<String, List<String>>>(raw) }.getOrDefault(emptyMap())
     }
 
     private fun readList(key: String): List<String> {
@@ -223,6 +308,7 @@ class SharedPrefsMemorySyncCursorStore(
         private const val KEY_PENDING_DELETE_SESSIONS = "gateway_pending_delete_sessions_v2"
         private const val KEY_REVOKED_MEMORIES = "gateway_locally_revoked_memories_v2"
         private const val KEY_PENDING_REVOKE_MEMORIES = "gateway_pending_revoke_memories_v2"
+        private const val KEY_MEMORY_CONTRIBUTORS = "gateway_memory_contributors_map_v2"
     }
 }
 
@@ -624,6 +710,9 @@ class DailyMemoryRepository(
     ) = ledgerMutex.withLock {
         // P3-2: Persist deletion tombstone & Gateway outbox BEFORE Room delete so crash windows never lose it.
         syncCursorStore.recordLocallyDeletedSession(sessionId)
+        // R2-P2: Also purge any cross-session merged `second_brain` facts whose contributors included
+        // this deleted session so deleted-session text NEVER lingers in Room while offline!
+        val taintedMergedMemoryIds = syncCursorStore.getMemoriesContributingFrom(sessionId)
         val existingSession = sessionDao.getById(sessionId)
         val affectedSnapshots = dailyReviewDao.listAll().filter { snap ->
             decodeList(snap.sessionIdsJson).contains(sessionId)
@@ -636,6 +725,10 @@ class DailyMemoryRepository(
             reviewJobDao.deleteForSession(sessionId)
             commitmentLedgerDao.deleteForSession(sessionId)
             memoryFactDao.deleteForSession(sessionId)
+            for (mid in taintedMergedMemoryIds) {
+                memoryFactDao.deleteById(mid)
+                syncCursorStore.removeMemoryContributors(mid)
+            }
             // Purge stale daily_reviews rows atomically inside the SAME transaction so crash never leaks (P0-12C).
             for (snap in affectedSnapshots) {
                 dailyReviewDao.deleteByDate(snap.localDate)
@@ -674,23 +767,46 @@ class DailyMemoryRepository(
     }
 
     /**
-     * One-tap undo/revoke for a Second Brain memory: removes locally immediately and queues
-     * Gateway revocation outbox so offline undo never resurrects on subsequent cursor sync.
+     * One-tap undo/revoke for a Second Brain memory:
+     * - When [scopeSessionId] is supplied (Live auto-save undo, R2-P1), revokes ONLY that session's
+     *   contribution so earlier sessions' merged memories and utterances survive untouched.
+     * - When [scopeSessionId] is null (explicit delete from Second Brain library), revokes globally.
      */
     suspend fun revokeMemoryFact(
         factId: String,
         gatewayApi: ReviewGatewayApi? = null,
+        scopeSessionId: String? = null,
     ): Boolean {
         val cleanId = factId.trim()
+        val cleanScopeSid = scopeSessionId?.trim().orEmpty()
         if (cleanId.isEmpty()) return false
+        val outboxToken = if (cleanScopeSid.isNotEmpty()) "$cleanId@$cleanScopeSid" else cleanId
         ledgerMutex.withLock {
             memoryFactDao.deleteById(cleanId)
-            syncCursorStore.recordLocallyRevokedMemory(cleanId)
+            syncCursorStore.removeMemoryContributors(cleanId)
+            if (cleanScopeSid.isNotEmpty()) {
+                syncCursorStore.recordPendingScopedRevoke(cleanId, cleanScopeSid)
+            } else {
+                syncCursorStore.recordLocallyRevokedMemory(cleanId)
+            }
         }
         if (!cleanId.startsWith("mem_")) {
-            syncCursorStore.removePendingRevokedMemory(cleanId)
-        } else if (gatewayApi != null && gatewayApi.revokeMemory(cleanId)) {
-            syncCursorStore.removePendingRevokedMemory(cleanId)
+            syncCursorStore.removePendingRevokedMemory(outboxToken)
+            return true
+        }
+        if (gatewayApi != null) {
+            val (ok, updatedMem) = gatewayApi.revokeMemoryReturningUpdated(
+                memoryId = cleanId,
+                sessionId = cleanScopeSid.ifEmpty { null },
+            )
+            if (ok) {
+                ledgerMutex.withLock {
+                    syncCursorStore.removePendingRevokedMemory(outboxToken)
+                    if (cleanScopeSid.isNotEmpty() && updatedMem != null && updatedMem.status == "active") {
+                        applySyncedMemoryLocked(updatedMem)
+                    }
+                }
+            }
         }
         return true
     }
@@ -712,9 +828,20 @@ class DailyMemoryRepository(
                 return@withLock 0
             }
         }
-        for (pendingMid in syncCursorStore.getPendingRevokedMemories()) {
-            if (gatewayApi.revokeMemory(pendingMid)) {
-                syncCursorStore.removePendingRevokedMemory(pendingMid)
+        for (pendingToken in syncCursorStore.getPendingRevokedMemories()) {
+            val parts = pendingToken.split('@', limit = 2)
+            val mid = parts[0].trim()
+            val scopedSid = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+            val (ok, updatedMem) = gatewayApi.revokeMemoryReturningUpdated(mid, scopedSid)
+            if (ok) {
+                ledgerMutex.withLock {
+                    syncCursorStore.removePendingRevokedMemory(pendingToken)
+                    if (scopedSid != null && updatedMem != null && updatedMem.status == "active") {
+                        applySyncedMemoryLocked(updatedMem)
+                    }
+                }
+            } else {
+                return@withLock 0
             }
         }
 
@@ -727,13 +854,19 @@ class DailyMemoryRepository(
             val prevCursor = cursor
             val batch = gatewayApi.fetchMemorySync(afterCursor = cursor, limit = 100) ?: break
 
-            // P2-6: Detect recreated Gateway SQLite vault via vaultId epoch and reset cursor to 0 once.
+            // P2-6 / R2-P3: Detect recreated Gateway SQLite vault (or legacy cursor with blank vaultId)
+            // and purge stale `second_brain` Room facts before re-pulling from cursor 0!
             if (batch.vaultId.isNotBlank()) {
                 val storedVid = syncCursorStore.getVaultId()
-                if (storedVid.isNotBlank() && storedVid != batch.vaultId && !didResetVaultEpoch) {
+                val vaultChanged = (storedVid.isNotBlank() && storedVid != batch.vaultId) ||
+                    (storedVid.isBlank() && prevCursor > 0L)
+                if (vaultChanged && !didResetVaultEpoch) {
                     didResetVaultEpoch = true
-                    syncCursorStore.setVaultId(batch.vaultId)
-                    syncCursorStore.setCursor(0L)
+                    ledgerMutex.withLock {
+                        memoryFactDao.deleteAllSecondBrainFacts()
+                        syncCursorStore.setVaultId(batch.vaultId)
+                        syncCursorStore.setCursor(0L)
+                    }
                     cursor = 0L
                     if (prevCursor > 0L) {
                         pageCount -= 1
@@ -782,8 +915,12 @@ class DailyMemoryRepository(
         val cleanId = item.memoryId.trim()
         if (cleanId.isEmpty()) return false
         val revokedIds = syncCursorStore.getLocallyRevokedMemories()
-        if (item.status == "revoked" || cleanId in revokedIds) {
+        val hasPendingRevoke = syncCursorStore.getPendingRevokedMemories().any { tok ->
+            tok == cleanId || tok.startsWith("$cleanId@")
+        }
+        if (item.status == "revoked" || cleanId in revokedIds || hasPendingRevoke) {
             memoryFactDao.deleteById(cleanId)
+            syncCursorStore.removeMemoryContributors(cleanId)
             return false
         }
         val deletedSessions = syncCursorStore.getLocallyDeletedSessions()
@@ -794,6 +931,7 @@ class DailyMemoryRepository(
         val survivingSessions = candidateSessions.filterNot { it in deletedSessions }
         if (candidateSessions.isNotEmpty() && survivingSessions.isEmpty()) {
             memoryFactDao.deleteById(cleanId)
+            syncCursorStore.removeMemoryContributors(cleanId)
             return false
         }
         val primarySid = survivingSessions.firstOrNull() ?: item.sessionId.trim().ifEmpty { "second_brain" }
@@ -812,6 +950,7 @@ class DailyMemoryRepository(
                 createdAtMs = tsMs,
             ),
         )
+        syncCursorStore.recordMemoryContributors(cleanId, survivingSessions.ifEmpty { listOf(primarySid) })
         return true
     }
 

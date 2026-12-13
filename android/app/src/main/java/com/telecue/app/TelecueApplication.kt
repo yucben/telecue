@@ -239,9 +239,16 @@ class TelecueAppContainer(private val appContext: Context) {
             },
         )
 
-    suspend fun revokeSecondBrainMemory(memoryId: String): Boolean {
+    suspend fun revokeSecondBrainMemory(
+        memoryId: String,
+        scopeSessionId: String? = null,
+    ): Boolean {
         sessionController.clearLatestAutoSavedMemory(memoryId)
-        return dailyMemoryRepository.revokeMemoryFact(memoryId, reviewApi)
+        return dailyMemoryRepository.revokeMemoryFact(
+            factId = memoryId,
+            gatewayApi = reviewApi,
+            scopeSessionId = scopeSessionId,
+        )
     }
 
     suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()

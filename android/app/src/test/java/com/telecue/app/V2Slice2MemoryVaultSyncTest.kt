@@ -469,5 +469,72 @@ class V2Slice2MemoryVaultSyncTest {
         assertEquals("vault_new_instance", cursorStore.getVaultId())
         assertEquals(1L, cursorStore.getCursor())
         assertNotNull(db.memoryFactDao().getById("mem_fresh_vault_1"))
+        // [R2-P3] Old vault's stale second_brain facts were purged on vaultId change!
+        assertNull(db.memoryFactDao().getById("mem_merged_surviving"))
+    }
+
+    @Test
+    fun `r2_p1 scoped auto-save undo restores surviving session memory and r2_p2 offline delete purges tainted merge`() = runTest {
+        db.sessionDao().upsert(SessionEntity("sess_A", "A", "ENDED", "NONE", 1000L, 2000L))
+        db.sessionDao().upsert(SessionEntity("sess_B", "B", "ACTIVE", "NONE", 3000L, null))
+
+        // Session B merges into Session A's memory and pushes live memory_saved
+        val mergedPush = SyncedSecondBrainMemory(
+            memoryId = "mem_ab_1",
+            cursorSeq = 10L,
+            sessionId = "sess_A",
+            triggerSessionId = "sess_B",
+            contributingSessionIds = listOf("sess_A", "sess_B"),
+            category = "client_project",
+            title = "张总独立站GEO项目",
+            summary = "张总独立站需要GEO优化；预算十万下周启动",
+            tags = listOf("独立站", "GEO"),
+            sourceQuote = "预算十万",
+            status = "active",
+            createdAtMs = 1500L,
+            updatedAtMs = 3500L,
+        )
+        assertTrue(memoryRepo.applyLiveSyncedMemory(mergedPush))
+        assertTrue(db.memoryFactDao().getById("mem_ab_1")!!.summary.contains("预算十万"))
+
+        val scopedRevokeCalls = mutableListOf<Pair<String, String?>>()
+        val rebuiltSessionAOnly = mergedPush.copy(
+            cursorSeq = 11L,
+            triggerSessionId = "sess_A",
+            contributingSessionIds = listOf("sess_A"),
+            summary = "张总独立站需要GEO优化",
+            sourceQuote = "需要GEO优化",
+            updatedAtMs = 3600L,
+        )
+        val scopedRevokeApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> {
+                scopedRevokeCalls.add(memoryId to sessionId)
+                return true to rebuiltSessionAOnly
+            }
+        }
+
+        // Tapping "撤销" in Session B sends ?session_id=sess_B and immediately restores Session A's clean memory!
+        memoryRepo.revokeMemoryFact("mem_ab_1", gatewayApi = scopedRevokeApi, scopeSessionId = "sess_B")
+        assertEquals(listOf("mem_ab_1" to "sess_B"), scopedRevokeCalls)
+        val restoredA = db.memoryFactDao().getById("mem_ab_1")
+        assertNotNull(restoredA)
+        assertTrue(restoredA!!.summary.contains("需要GEO优化"))
+        assertTrue(!restoredA.summary.contains("预算十万"))
+
+        // Re-apply merged [sess_A, sess_B], then delete sess_B OFFLINE -> tainted merged row is purged immediately!
+        assertTrue(memoryRepo.applyLiveSyncedMemory(mergedPush))
+        assertNotNull(db.memoryFactDao().getById("mem_ab_1"))
+        memoryRepo.deleteSessionCascade("sess_B", nowMs = 4000L)
+        assertNull(db.memoryFactDao().getById("mem_ab_1"))
     }
 }
