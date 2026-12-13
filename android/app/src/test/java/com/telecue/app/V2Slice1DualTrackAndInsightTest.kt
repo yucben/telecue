@@ -89,6 +89,7 @@ class V2Slice1DualTrackAndInsightTest {
         val wireTrace = mutableListOf<String>()
         var rejectV3Handshake: Boolean = false
         var manualHandshakeAck: Boolean = false
+        var autoAckAudio: Boolean = true
 
         override suspend fun connect(
             sessionId: String,
@@ -135,7 +136,9 @@ class V2Slice1DualTrackAndInsightTest {
         override suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean {
             v2SentSeqs.add(audioSeq)
             wireTrace.add("audio_v2(seq=$audioSeq)")
-            channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
+            if (autoAckAudio) {
+                channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
+            }
             return true
         }
 
@@ -148,7 +151,9 @@ class V2Slice1DualTrackAndInsightTest {
         ): Boolean {
             dualSent.add(SentDualFrame(streamEpoch, audioSeq, track, captureWallMs))
             wireTrace.add("audio_v3(seq=$audioSeq,track=${track.name})")
-            channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
+            if (autoAckAudio) {
+                channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
+            }
             return true
         }
 
@@ -996,5 +1001,117 @@ class V2Slice1DualTrackAndInsightTest {
         )
         val recent8 = db.utteranceDao().listForSession("sess_b31").takeLast(8)
         assertEquals("mic_latest_q", recent8.last().utteranceId)
+    }
+
+    @Test
+    fun `R4_B02 and NB6 NB7 - offline mute-unmute cycle without muted audio emits generation barrier and PAUSED retains insight cards`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway().apply { autoAckAudio = false }
+        val fastVadCfg = VadConfig(speechThreshold = 0.5f, preSpeechFrames = 0, postSpeechFrames = 1, streamEmitChunkFrames = 1)
+        val bootCard = SecondBrainInsightCard(
+            cardId = "boot_orphan_card",
+            traceId = "tr_boot",
+            sessionId = "deleted_old_sess",
+            triggerTurnId = "turn_boot",
+            kind = "proactive_insight",
+            headline = "启动遗留孤儿卡片",
+            summary = "应被清理",
+            contextVersion = 1,
+        )
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            vadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            playbackVadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            backoffPolicy = ExponentialBackoffPolicy(initialDelayMs = 100L, maxDelayMs = 200L),
+            tickIntervalMs = 0L,
+            initialInsightCards = listOf(bootCard),
+        )
+
+        controller.startSession(this, "sess_r4")
+        advanceUntilIdle()
+        val loud = ByteArray(1024) { if (it % 2 == 1) 0x40 else 0x00 }
+
+        // 1) Sub-case A: Speak online (seq=1, unacked, gen=1), drop network, mute (gen=2) & unmute (gen=3) with NO audio in between,
+        // then speak (seq=2, gen=3) and reconnect -> MUST emit ambient_mode(true) between seq=1 and seq=2!
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1000L, track = AudioTrackKind.MIC))
+        advanceUntilIdle()
+        gateway.wireTrace.clear()
+        gateway.channel?.trySend(GatewayEvent.Disconnected("offline_1"))
+        advanceTimeBy(10L)
+
+        controller.setAmbientAutoEnabled(false)
+        controller.setAmbientAutoEnabled(true)
+        audio.frames.emit(AudioFrame(loud, timestampMs = 2000L, track = AudioTrackKind.MIC))
+
+        advanceTimeBy(150L)
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                "connect(proto=3,topic=1,ctx=1,ambient=true)",
+                "audio_v3(seq=1,track=MIC)",
+                "ambient_mode(true)",
+                "audio_v3(seq=2,track=MIC)",
+            ),
+            gateway.wireTrace,
+        )
+
+        // Acknowledge seq 1..2 on active streamEpoch=2 so only seq=3 is replayed next.
+        gateway.channel?.trySend(GatewayEvent.AudioAck(streamEpoch = 2, ackedSeq = 2L))
+        advanceUntilIdle()
+
+        // 2) Sub-case B: Speak online (seq=3, unacked, gen=3), drop network, mute (gen=4) & unmute (gen=5) with NO audio in gen=4 or gen=5,
+        // then reconnect -> MUST emit trailing ambient_mode(true) after flushing seq=3!
+        audio.frames.emit(AudioFrame(loud, timestampMs = 3000L, track = AudioTrackKind.MIC))
+        advanceUntilIdle()
+        gateway.wireTrace.clear()
+        gateway.channel?.trySend(GatewayEvent.Disconnected("offline_2"))
+        advanceTimeBy(10L)
+
+        controller.setAmbientAutoEnabled(false)
+        controller.setAmbientAutoEnabled(true)
+
+        advanceTimeBy(150L)
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                "connect(proto=3,topic=1,ctx=1,ambient=true)",
+                "audio_v3(seq=3,track=MIC)",
+                "ambient_mode(true)",
+            ),
+            gateway.wireTrace,
+        )
+
+        // 3) NB6 + NB7: Pause session -> in-flight InsightCardReceived while PAUSED is retained,
+        // and startup reconciliation only purges startup card IDs without deleting newly arrived live cards!
+        controller.pauseManual()
+        advanceUntilIdle()
+        gateway.channel?.trySend(
+            GatewayEvent.InsightCardReceived(
+                SecondBrainInsightCard(
+                    cardId = "live_paused_card",
+                    traceId = "tr_paused",
+                    sessionId = "sess_r4",
+                    triggerTurnId = "turn_paused",
+                    kind = "voice_answer",
+                    headline = "暂停前语音提问的回答",
+                    summary = "不应丢失",
+                    contextVersion = 1,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        controller.retainValidSessionCards(
+            validSessionIds = emptySet(),
+            onlyAmongCardIds = setOf("boot_orphan_card"),
+        )
+        assertEquals(listOf("live_paused_card"), controller.uiState.value.insightCards.map { it.cardId })
+
+        controller.endSession()
+        advanceUntilIdle()
     }
 }

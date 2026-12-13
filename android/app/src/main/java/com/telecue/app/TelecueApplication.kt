@@ -123,6 +123,8 @@ class TelecueAppContainer(private val appContext: Context) {
     )
 
     private val inboxJson = Json { ignoreUnknownKeys = true }
+    private val startupInsightInbox: List<SecondBrainInsightCard> = loadPersistedInsightInbox()
+    private val startupInsightCardIds: Set<String> = startupInsightInbox.map { it.cardId }.toSet()
 
     val sessionController: SessionController = SessionController(
         audioSource = audioSource,
@@ -156,7 +158,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 TelecueNotificationHelper.postHeadsUpInsight(appContext, title, body, activeSid)
             }
         },
-        initialInsightCards = loadPersistedInsightInbox(),
+        initialInsightCards = startupInsightInbox,
         onInsightCardsChanged = { cards -> savePersistedInsightInbox(cards) },
     )
 
@@ -193,7 +195,7 @@ class TelecueAppContainer(private val appContext: Context) {
             sessionRuntime.recoverAfterProcessRestart()
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
             val validSids = database.sessionDao().observeAll().first().map { it.sessionId }.toSet()
-            sessionController.retainValidSessionCards(validSids)
+            sessionController.retainValidSessionCards(validSids, onlyAmongCardIds = startupInsightCardIds)
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(

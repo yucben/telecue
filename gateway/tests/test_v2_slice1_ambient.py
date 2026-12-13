@@ -1198,3 +1198,84 @@ async def test_b23_b24_b27_b28_b30_and_n13_n16_round3_regressions() -> None:
             if m["type"] == "session_ended":
                 break
         assert len(triage_llm.fast_requests) == reqs_before_end
+
+
+def test_r4_b01_discount_word_boundaries_and_r4_b02_offline_mute_unmute_barrier() -> None:
+    now_ms = int(time.time() * 1000)
+
+    # 1) R4-B01: "8折半年付" / "八折 半年" / "打八折半价" MUST NOT misparse 8折 as 8.5折 or swallow 半价!
+    p_85 = SellerProfile(pricing_boundaries=["最低可给八五折"])
+    assert validate_cue_commercial_safety(["可以打8折半年付清"], p_85, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["打八折 半年内有效"], p_85, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["打八折半个月起签"], p_85, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["最低可以给八折半优惠"], p_85, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["年付可给八折半成交"], p_85, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["可以打八五折半年付清"], p_85, now_ms=now_ms).downgraded is False
+
+    # Even when 8折 IS approved, "打八折半价" / "打八折半买半送" must still flag the separate 5折 commitment!
+    p_80 = SellerProfile(pricing_boundaries=["最低可给八折"])
+    assert validate_cue_commercial_safety(["可以打八折半年付清"], p_80, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["可以打八折半价"], p_80, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可以打八折半买半送"], p_80, now_ms=now_ms).downgraded is True
+
+    # 2) R4-B02 + NB2 + NB3: Explicit true->true ambient_mode barrier suppresses pre-barrier speech!
+    req_idx = 0
+
+    class DelayedCommercialAsrTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal req_idx
+            await request.aread()
+            req_idx += 1
+            cur = req_idx
+            if cur == 1:
+                await asyncio.sleep(0.12)
+                return httpx.Response(200, json={"text": "最低多少钱能做？"})
+            return httpx.Response(200, json={"text": "太贵了能便宜点吗？"})
+
+    asr = OpenAITranscriptionsAsrProvider(
+        http_url="http://127.0.0.1:3425/v1",
+        api_key="test-key",
+        model="mock-http-asr",
+        chunk_ms=2000,
+        idle_flush_ms=60,
+        transport=DelayedCommercialAsrTransport(),
+    )
+    llm = AmbientFakeLlmProvider()
+    app = create_app(asr_provider=asr, llm_provider=llm, ambient_settle_ms=30)
+    client = TestClient(app)
+    pcm_2s = b"\x00\x00" * 32000
+
+    with client.websocket_connect("/ws/sessions/sess_r4_b02") as ws:
+        ws.send_json({"type": "session_start", "protocol_version": 3, "stream_epoch": 1, "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+
+        # Send pre-mute speech (gen 0), then replay true->true ambient_mode generation barrier before ASR finishes!
+        ws.send_bytes(encode_v3_audio_frame(1, 1, pcm_2s, track="mic", capture_wall_ms=1797150002000))
+        time.sleep(0.02)
+        ws.send_json({"type": "ambient_mode", "enabled": True})
+
+        acked = 0
+        while acked < 1:
+            msg = ws.receive_json()
+            assert msg["type"] not in ("cue_delta", "cue_final")
+            if msg["type"] == "audio_ack":
+                acked = max(acked, msg["acked_seq"])
+        time.sleep(0.08)
+        assert len(llm.fast_requests) == 0
+
+        # NB2: Equal topic_epoch=1 with reset_topic=True must NOT overshoot Gateway topic_epoch to 2!
+        ws.send_json({"type": "context_update", "context_version": 2, "reset_topic": True, "topic_epoch": 1})
+        # Subsequent post-barrier speech (seq=2) must stay in topic_epoch=1 AND trigger FAST_RESCUE!
+        ws.send_bytes(encode_v3_audio_frame(1, 2, pcm_2s, track="mic", capture_wall_ms=1797150005000))
+        got_ep1_utt = False
+        got_cue = False
+        for _ in range(15):
+            msg = ws.receive_json()
+            if msg["type"] == "utterance" and msg["utterance"]["text"] == "太贵了能便宜点吗？":
+                assert msg["utterance"]["topic_epoch"] == 1
+                got_ep1_utt = True
+            elif msg["type"] == "cue_final":
+                got_cue = True
+                break
+        assert got_ep1_utt and got_cue
+        assert len(llm.fast_requests) == 1

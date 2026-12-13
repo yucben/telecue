@@ -6,12 +6,17 @@ from dataclasses import dataclass
 
 from telecue_gateway.domain import SellerProfile
 
-# Concrete commercial commitments: unified Arabic/Chinese discount grammar + trailing 折半 + strict boundaries (B02/B19/B23).
+# Concrete commercial commitments: unified Arabic/Chinese discount grammar + word-safe trailing 折半 + strict boundaries (B02/B19/B23/R4-B01).
 _DISCOUNT_NUM_CHARS = r"\d.一二三四五六七八九十零两半点"
+_HALF_COMPOUND_HEAD_RE = (
+    r"年|载|月|个|周|星期|天|日|宿|夜|小时|钟头|分钟|秒|季|学期|期|程|途|路"
+    r"|价|费|款|额|数|套|单|仓|席|场|幅|版|页|边|壁"
+    r"|成品|成(?!交)|自动|托管|定制|私有|开放|封闭|导体|岛|径|买|卖半|送"
+)
 _DISCOUNT_RE = re.compile(
-    rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:\s*半)?"
+    rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半(?!{_HALF_COMPOUND_HEAD_RE}))?"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
-    r"|免费赠送|全免|免单|半价)",
+    r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
     re.IGNORECASE,
 )
 
@@ -33,7 +38,7 @@ _CN_DIGIT_MAP: dict[str, int] = {
 def _canonical_discount_token(raw: str) -> str | None:
     """Normalize equivalent Chinese/Arabic/mixed discount expressions to exact 4-decimal folded value; return None if invalid/ambiguous (B19/B23)."""
     s = re.sub(r"\s+", "", raw).lower()
-    if s in ("半价", "打半折", "半折"):
+    if s in ("半价", "打半折", "半折", "半买半送", "半卖半送", "买一送一"):
         return "discount:5.0000"
     if s in ("免费赠送", "全免", "免单"):
         return f"discount:{s}"

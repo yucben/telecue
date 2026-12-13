@@ -387,13 +387,19 @@ class SessionController(
     }
 
     suspend fun setAmbientAutoEnabled(enabled: Boolean) {
-        val activeSid = _uiState.value.session.sessionId
+        var activeSid: String? = null
+        var isActive = false
+        val newAmbientGen: Int
         vadMutex.withLock {
+            val currentSession = _uiState.value.session
+            activeSid = currentSession.sessionId
+            isActive = currentSession.status == SessionStatus.ACTIVE
             // B25 / B26: Flush any pending VAD frames under the PREVIOUS ambient state before toggling!
-            if (_uiState.value.session.status == SessionStatus.ACTIVE) {
+            if (isActive) {
                 flushAndBoundaryResetVadLocked()
             }
             activeAmbientGeneration += 1
+            newAmbientGen = activeAmbientGeneration
             if (!enabled) {
                 cueArbiter.clearNonManualIfActive(activeManualTraceIds)
             }
@@ -405,12 +411,12 @@ class SessionController(
                 assistedSuggestion = if (!enabled) null else _uiState.value.assistedSuggestion,
             )
         }
-        if (activeSid != null && _uiState.value.session.status == SessionStatus.ACTIVE) {
-            drainOrBufferVadAudio(activeSid, allowTransmit = asrReady)
+        if (activeSid != null && isActive) {
+            drainOrBufferVadAudio(activeSid!!, allowTransmit = asrReady)
         }
         if (asrReady && _uiState.value.connected) {
             handshakeWireAmbientEnabled = enabled
-            handshakeWireAmbientGen = activeAmbientGeneration
+            handshakeWireAmbientGen = newAmbientGen
             gatewayClient.setAmbientAutoMode(enabled)
         }
     }
@@ -427,8 +433,13 @@ class SessionController(
         onInsightCardsChanged?.invoke(updated)
     }
 
-    fun retainValidSessionCards(validSessionIds: Set<String>) {
-        val updated = _uiState.value.insightCards.filter { it.sessionId in validSessionIds }
+    fun retainValidSessionCards(
+        validSessionIds: Set<String>,
+        onlyAmongCardIds: Set<String>? = null,
+    ) {
+        val updated = _uiState.value.insightCards.filter { card ->
+            (onlyAmongCardIds != null && card.cardId !in onlyAmongCardIds) || card.sessionId in validSessionIds
+        }
         if (updated.size != _uiState.value.insightCards.size) {
             _uiState.value = _uiState.value.copy(insightCards = updated)
             onInsightCardsChanged?.invoke(updated)
@@ -494,14 +505,16 @@ class SessionController(
     }
 
     suspend fun advanceTopicContext() {
-        val current = _uiState.value.session
-        if (current.status != SessionStatus.ACTIVE) return
+        if (_uiState.value.session.status != SessionStatus.ACTIVE) return
+        val activeSid: String?
         val nextVer: Int
         val newTopicEpoch: Int
-        // B25: Serialize with startAudioPump VAD compute, flush pending partial speech under OLD topicEpoch,
-        // clear pre-speech rings on both tracks, and advance topicEpoch atomically under vadMutex!
+        // B25 / R4-NB1: Re-read session snapshot INSIDE vadMutex so concurrent profile/pause updates are never clobbered!
         vadMutex.withLock {
+            val current = _uiState.value.session
+            if (current.status != SessionStatus.ACTIVE) return
             flushAndBoundaryResetVadLocked()
+            activeSid = current.sessionId
             nextVer = current.contextVersion + 1
             activeTopicEpoch += 1
             newTopicEpoch = activeTopicEpoch
@@ -516,7 +529,7 @@ class SessionController(
                 livePartialText = null,
             )
         }
-        current.sessionId?.let { sid ->
+        activeSid?.let { sid ->
             drainOrBufferVadAudio(sid, allowTransmit = asrReady)
         }
         if (asrReady && _uiState.value.connected) {
@@ -524,7 +537,7 @@ class SessionController(
             handshakeWireContextVersion = nextVer
             gatewayClient.updateContextVersion(nextVer, resetTopic = true, topicEpoch = newTopicEpoch)
         }
-        current.sessionId?.let { id ->
+        activeSid?.let { id ->
             sessionDao.getById(id)?.let { entity ->
                 sessionDao.upsert(entity.copy(contextVersion = nextVer, topicEpoch = newTopicEpoch))
             }
@@ -1317,16 +1330,14 @@ class SessionController(
                     topicEpoch = handshakeWireTopicEpoch,
                 )
             }
-            // B26: Replay originating ambient mute state BEFORE transmitting affected buffered/unacked chunks!
+            // B26 / R4-B02: Replay originating ambient mute state & generation barriers (including offline mute+unmute
+            // cycles with no muted audio in between) BEFORE transmitting subsequent buffered/unacked chunks!
             if (negotiatedProtocolVersion >= 3 &&
                 (nextChunk.ambientEnabled != handshakeWireAmbientEnabled || nextChunk.ambientGeneration != handshakeWireAmbientGen)
             ) {
-                val modeChanged = nextChunk.ambientEnabled != handshakeWireAmbientEnabled
                 handshakeWireAmbientEnabled = nextChunk.ambientEnabled
                 handshakeWireAmbientGen = nextChunk.ambientGeneration
-                if (modeChanged || !handshakeWireAmbientEnabled) {
-                    gatewayClient.setAmbientAutoMode(handshakeWireAmbientEnabled)
-                }
+                gatewayClient.setAmbientAutoMode(handshakeWireAmbientEnabled)
             }
             val sent = transmitSegment(
                 sessionId,
@@ -1387,9 +1398,12 @@ class SessionController(
                 )
             }
             val targetAmbient = _uiState.value.ambientAutoEnabled
-            if (negotiatedProtocolVersion >= 3 && handshakeWireAmbientEnabled != targetAmbient) {
+            val targetAmbientGen = activeAmbientGeneration
+            if (negotiatedProtocolVersion >= 3 &&
+                (handshakeWireAmbientEnabled != targetAmbient || handshakeWireAmbientGen != targetAmbientGen)
+            ) {
                 handshakeWireAmbientEnabled = targetAmbient
-                handshakeWireAmbientGen = activeAmbientGeneration
+                handshakeWireAmbientGen = targetAmbientGen
                 gatewayClient.setAmbientAutoMode(targetAmbient)
             }
             val retainedLossWarning =
@@ -1648,7 +1662,8 @@ class SessionController(
                 }
             }
             is GatewayEvent.CueDelta -> {
-                if (isEndingSession || _uiState.value.session.status != SessionStatus.ACTIVE) return
+                val status = _uiState.value.session.status
+                if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled && event.traceId !in activeManualTraceIds) {
                     return
                 }
@@ -1662,14 +1677,16 @@ class SessionController(
                 _uiState.value = _uiState.value.copy(cueSlot = cueArbiter.slotState)
             }
             is GatewayEvent.InsightLoading -> {
-                if (isEndingSession || _uiState.value.session.status != SessionStatus.ACTIVE) return
+                val status = _uiState.value.session.status
+                if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled) return
                 if (event.contextVersion >= cueArbiter.currentContextVersion) {
                     _uiState.value = _uiState.value.copy(insightLoadingMessage = event.message)
                 }
             }
             is GatewayEvent.InsightCardReceived -> {
-                if (isEndingSession || _uiState.value.session.status != SessionStatus.ACTIVE) return
+                val status = _uiState.value.session.status
+                if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled) return
                 if (event.card.contextVersion >= cueArbiter.currentContextVersion) {
                     val updatedCards = (listOf(event.card) + _uiState.value.insightCards)
@@ -1701,7 +1718,8 @@ class SessionController(
                 )
             }
             is GatewayEvent.CueFinal -> {
-                if (isEndingSession || _uiState.value.session.status != SessionStatus.ACTIVE) return
+                val status = _uiState.value.session.status
+                if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled && event.cue.source != CueSource.MANUAL) {
                     return
                 }

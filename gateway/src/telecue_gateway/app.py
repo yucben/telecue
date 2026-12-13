@@ -723,12 +723,15 @@ def create_app(
                                 recent_utterances.append(utt)
                             if len(recent_utterances) > 48:
                                 del recent_utterances[:-48]
-                        elapsed = (
-                            float(now_ms - first_unfinalized_audio_ts_ms)
-                            if first_unfinalized_audio_ts_ms is not None
-                            else None
-                        )
-                        first_unfinalized_audio_ts_ms = None
+                        if is_historical_topic:
+                            elapsed = None
+                        else:
+                            elapsed = (
+                                float(now_ms - first_unfinalized_audio_ts_ms)
+                                if first_unfinalized_audio_ts_ms is not None
+                                else None
+                            )
+                            first_unfinalized_audio_ts_ms = None
                         telemetry = LatencyTelemetry(
                             trace_id=event.utterance_id,
                             session_id=session_id,
@@ -982,10 +985,13 @@ def create_app(
 
                 elif msg_type == "ambient_mode":
                     if isinstance(msg.get("enabled"), bool):
+                        was_enabled = ambient_auto_enabled
                         ambient_auto_enabled = msg["enabled"]
                         explicit_ambient_muted = not ambient_auto_enabled
                         ambient_generation += 1
-                        if not ambient_auto_enabled:
+                        # R4-B02: Both muting AND explicit true->true generation barriers (offline mute+unmute replay)
+                        # must fence in-flight turns and cancel prior-generation automatic LLM cues.
+                        if (not ambient_auto_enabled) or was_enabled:
                             turn_aggregator.clear_and_cancel_active()
                             await coordinator.cancel_auto_only(
                                 session_id=session_id,
@@ -1011,6 +1017,11 @@ def create_app(
                         continue
                     reset_topic = msg.get("reset_topic") is not False
                     if requested_topic_epoch is not None and requested_topic_epoch < topic_epoch:
+                        await coordinator.update_context_version(
+                            new_ver,
+                            session_id=session_id,
+                            send_json=send_json,
+                        )
                         await send_json(
                             {
                                 "type": "error",
@@ -1019,13 +1030,15 @@ def create_app(
                             }
                         )
                         continue
-                    if reset_topic and (
-                        new_ver > coordinator.current_context_version
-                        or (requested_topic_epoch is not None and requested_topic_epoch > topic_epoch)
-                    ):
-                        # B24: Honor absolute topic_epoch across multi-step offline topic resets!
+                    should_advance_topic = reset_topic and (
+                        (requested_topic_epoch > topic_epoch)
+                        if requested_topic_epoch is not None
+                        else (new_ver > coordinator.current_context_version)
+                    )
+                    if should_advance_topic:
+                        # B24 / R4-NB2: Honor exact client-supplied topic_epoch without overshooting on equal epoch.
                         topic_epoch = (
-                            max(topic_epoch + 1, requested_topic_epoch)
+                            requested_topic_epoch
                             if requested_topic_epoch is not None
                             else (topic_epoch + 1)
                         )
