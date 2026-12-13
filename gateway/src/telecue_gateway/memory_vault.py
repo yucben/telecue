@@ -70,6 +70,7 @@ _QUERY_STOP_GRAMS: frozenset[str] = frozenset(
 
 class MemoryItem(BaseModel):
     memory_id: str
+    vault_id: str = ""
     cursor_seq: int = Field(ge=1)
     session_id: str
     trigger_session_id: str = ""
@@ -111,6 +112,7 @@ class MemoryUpsertOutcome(BaseModel):
         "merged",
         "noop_duplicate",
         "rejected_deleted_session",
+        "rejected_revoked_utterance",
         "rejected_empty",
         "rejected_missing_utterance",
         "rejected_invalid_quote",
@@ -150,11 +152,19 @@ def build_cjk_fts_grams(text: str) -> list[str]:
 
 
 def _strip_prose_punctuation_preserving_numbers(text: str) -> str:
-    """Strip prose punctuation & whitespace while preserving numeric separators/units (12.5 != 125, 1,000 != 1000, 50% != 50)."""
-    cleaned = re.sub(r"[\s，、；！？“”‘’（）【】《》()\[\]\"'!;?…]+", "", text)
-    # Remove '.', ',', ':', '/', '-', '~' ONLY when NOT adjacent to any digit!
+    """Strip prose punctuation while preserving numeric operators/units and preventing digit fusion ('12、34' != '1234', '12.5' != '125')."""
+    protected = re.sub(r"(?<=\d)(?![.,:/\-~]\d)[^\w\u4e00-\u9fff]+(?=\d)", "|", text)
+    cleaned = re.sub(r"[\s，、；！？“”‘’（）【】《》()\[\]\"'!;?…]+", "", protected)
     cleaned = re.sub(r"(?<!\d)[。.,:/\-~]+(?!\d)", "", cleaned)
     return cleaned
+
+
+def _extract_numeric_tokens(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:\.\d+)?%?", text.lower()))
+
+
+def _extract_firewall_tokens(text: str) -> set[str]:
+    return set(build_cjk_fts_grams(text)) | _extract_numeric_tokens(text)
 
 
 def verify_utterance_quote(quote: str, utterance_text: str, *, min_substantive_chars: int = 4) -> bool:
@@ -241,6 +251,13 @@ class MemoryVault:
                 CREATE TABLE IF NOT EXISTS deleted_sessions (
                     session_id TEXT PRIMARY KEY,
                     deleted_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS revoked_utterances (
+                    session_id TEXT NOT NULL,
+                    utterance_id TEXT NOT NULL,
+                    revoked_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (session_id, utterance_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS episodes (
@@ -350,18 +367,26 @@ class MemoryVault:
         utterance_ids: set[str],
         now_ms: int,
     ) -> None:
-        if not session_ids or not utterance_ids:
+        clean_sids = {s.strip() for s in session_ids if s and s.strip()}
+        clean_uids = {u.strip() for u in utterance_ids if u and u.strip() and u.strip() != "manual_note"}
+        if not clean_sids or not clean_uids:
             return
-        placeholders = ",".join("?" for _ in session_ids)
+        for sid in clean_sids:
+            for uid in clean_uids:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO revoked_utterances(session_id, utterance_id, revoked_at_ms) VALUES (?, ?, ?)",
+                    (sid, uid, now_ms),
+                )
+        placeholders = ",".join("?" for _ in clean_sids)
         rows = self._conn.execute(
             f"SELECT episode_id, transcript_json FROM episodes WHERE session_id IN ({placeholders})",
-            tuple(session_ids),
+            tuple(clean_sids),
         ).fetchall()
         for erow in rows:
             ep_id = str(erow["episode_id"])
             entries = json.loads(erow["transcript_json"] or "[]")
             kept = [
-                e for e in entries if str(e.get("utterance_id") or "") not in utterance_ids
+                e for e in entries if str(e.get("utterance_id") or "") not in clean_uids
             ]
             if not kept:
                 self._conn.execute("DELETE FROM episodes WHERE episode_id = ?", (ep_id,))
@@ -370,6 +395,28 @@ class MemoryVault:
                     "UPDATE episodes SET utterance_count = ?, transcript_json = ?, updated_at_ms = ? WHERE episode_id = ?",
                     (len(kept), json.dumps(kept, ensure_ascii=False), now_ms, ep_id),
                 )
+
+    def _get_revoked_utterance_ids_locked(self, session_id: str) -> set[str]:
+        clean_sid = session_id.strip()
+        if not clean_sid:
+            return set()
+        rows = self._conn.execute(
+            "SELECT utterance_id FROM revoked_utterances WHERE session_id = ?",
+            (clean_sid,),
+        ).fetchall()
+        return {str(r["utterance_id"]) for r in rows}
+
+    def filter_non_revoked_utterances(self, session_id: str, utterances: list[Utterance]) -> list[Utterance]:
+        clean_sid = session_id.strip()
+        if not clean_sid or not utterances:
+            return list(utterances)
+        with self._lock:
+            if self.is_session_deleted(clean_sid):
+                return []
+            revoked = self._get_revoked_utterance_ids_locked(clean_sid)
+        if not revoked:
+            return list(utterances)
+        return [u for u in utterances if u.utterance_id not in revoked]
 
     def is_session_deleted(self, session_id: str) -> bool:
         clean_sid = session_id.strip()
@@ -400,11 +447,15 @@ class MemoryVault:
         with self._lock:
             if self.is_session_deleted(clean_sid):
                 return False
+            revoked = self._get_revoked_utterance_ids_locked(clean_sid)
+            kept_utterances = [u for u in utterances if u.utterance_id not in revoked]
+            if not kept_utterances:
+                return False
             starts = [
                 u.capture_start_wall_ms if u.capture_start_wall_ms > 0 else (u.capture_wall_ms or ts_ms)
-                for u in utterances
+                for u in kept_utterances
             ]
-            ends = [u.capture_wall_ms if u.capture_wall_ms > 0 else ts_ms for u in utterances]
+            ends = [u.capture_wall_ms if u.capture_wall_ms > 0 else ts_ms for u in kept_utterances]
             transcript_payload = [
                 {
                     "utterance_id": u.utterance_id,
@@ -413,7 +464,7 @@ class MemoryVault:
                     "text": u.text,
                     "wall_ms": u.capture_wall_ms,
                 }
-                for u in utterances
+                for u in kept_utterances
             ]
             self._conn.execute(
                 """
@@ -428,7 +479,7 @@ class MemoryVault:
                     max(1, topic_epoch),
                     min(starts),
                     max(ends),
-                    len(utterances),
+                    len(kept_utterances),
                     json.dumps(transcript_payload, ensure_ascii=False),
                     ts_ms,
                 ),
@@ -633,27 +684,25 @@ class MemoryVault:
             if _single_line(str(t), 28)
         ][:6]
 
-        # P1-1 / R3-P1: Content-level playback laundering firewall across title, summary, AND tags!
-        mem_grams = set(build_cjk_fts_grams(f"{clean_title} {clean_summary} {' '.join(clean_tags)}"))
-        src_grams = set(build_cjk_fts_grams(src_utt.text))
-        all_mic_grams = set(
-            build_cjk_fts_grams(
-                " ".join(
-                    u.text
-                    for u in episode_utterances.values()
-                    if u.track == "mic" and u.speaker != "media" and not is_trivial_utterance(u.text)
-                )
-            )
+        # P1-1 / R3-P1 / R4-P1: Content-level playback laundering firewall across title, summary, tags, AND numbers!
+        combined_mem_text = f"{clean_title} {clean_summary} {' '.join(clean_tags)}"
+        all_mic_text = " ".join(
+            u.text
+            for u in episode_utterances.values()
+            if u.track == "mic" and u.speaker != "media" and not is_trivial_utterance(u.text)
         )
-        all_pb_grams = set(
-            build_cjk_fts_grams(
-                " ".join(
-                    u.text
-                    for u in episode_utterances.values()
-                    if u.track == "playback" or u.speaker == "media"
-                )
-            )
+        all_pb_text = " ".join(
+            u.text
+            for u in episode_utterances.values()
+            if u.track == "playback" or u.speaker == "media"
         )
+        mem_grams = _extract_firewall_tokens(combined_mem_text)
+        src_grams = _extract_firewall_tokens(src_utt.text)
+        all_mic_grams = _extract_firewall_tokens(all_mic_text)
+        all_pb_grams = _extract_firewall_tokens(all_pb_text)
+        mem_nums = _extract_numeric_tokens(combined_mem_text)
+        mic_nums = _extract_numeric_tokens(all_mic_text)
+        pb_nums = _extract_numeric_tokens(all_pb_text)
 
         if is_playback_source:
             if norm_cat in ("client_project", "preference_fact", "action_todo"):
@@ -669,9 +718,18 @@ class MemoryVault:
             if all_pb_grams:
                 pb_exclusive_overlap = len((mem_grams & all_pb_grams) - all_mic_grams)
                 mic_overlap = len(mem_grams & all_mic_grams)
-                # R2-P2: Even if the LLM repeats mic words to pad mic_overlap, ANY >=2 playback-only bigrams
-                # (or playback-only >= mic_overlap) cannot enter client_project/preference_fact/action_todo!
-                if pb_exclusive_overlap >= 2 or (pb_exclusive_overlap > 0 and pb_exclusive_overlap >= mic_overlap):
+                has_pb_exclusive_tag = any(
+                    bool(_extract_firewall_tokens(t) & all_pb_grams)
+                    and not bool(_extract_firewall_tokens(t) & all_mic_grams)
+                    for t in clean_tags
+                )
+                has_pb_exclusive_num = bool((mem_nums & pb_nums) - mic_nums)
+                if (
+                    pb_exclusive_overlap >= 2
+                    or (pb_exclusive_overlap > 0 and pb_exclusive_overlap >= mic_overlap)
+                    or has_pb_exclusive_tag
+                    or has_pb_exclusive_num
+                ):
                     if norm_cat in ("client_project", "preference_fact", "action_todo"):
                         return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
                     norm_cat = "media_insight"
@@ -690,6 +748,7 @@ class MemoryVault:
             tags=clean_tags,
             source_track=effective_track,
             source_utterance_id=clean_utt_id,
+            source_utterance_ids=[clean_utt_id] if clean_utt_id else [],
             source_quote=clean_quote,
             trust_level=trust_level,
             allow_cross_session_merge=True,
@@ -731,17 +790,28 @@ class MemoryVault:
         clean_tags = [_single_line(t, 28) for t in tags if _single_line(t, 28)][:6]
         clean_excerpt = _single_line(source_excerpt, 220)
 
-        # P2-1 / R2-P3 / R3-P1: Include tags in playback overlap & break ties consistently toward media_insight!
-        note_grams = set(
-            build_cjk_fts_grams(f"{clean_title} {clean_summary} {clean_excerpt} {' '.join(clean_tags)}")
-        )
-        mic_grams = set(build_cjk_fts_grams(" ".join(u.text for u in substantive_mic_utts)))
-        pb_grams = set(build_cjk_fts_grams(" ".join(u.text for u in pb_utts)))
+        # P2-1 / R2-P3 / R3-P1 / R4-P1: Include tags & numeric claims in playback overlap!
+        combined_note_text = f"{clean_title} {clean_summary} {clean_excerpt} {' '.join(clean_tags)}"
+        mic_text = " ".join(u.text for u in substantive_mic_utts)
+        pb_text = " ".join(u.text for u in pb_utts)
+        note_grams = _extract_firewall_tokens(combined_note_text)
+        mic_grams = _extract_firewall_tokens(mic_text)
+        pb_grams = _extract_firewall_tokens(pb_text)
+        note_nums = _extract_numeric_tokens(combined_note_text)
+        mic_nums = _extract_numeric_tokens(mic_text)
+        pb_nums = _extract_numeric_tokens(pb_text)
         pb_exclusive = len((note_grams & pb_grams) - mic_grams)
+        has_pb_exclusive_tag = any(
+            bool(_extract_firewall_tokens(t) & pb_grams) and not bool(_extract_firewall_tokens(t) & mic_grams)
+            for t in clean_tags
+        )
+        has_pb_exclusive_num = bool((note_nums & pb_nums) - mic_nums)
         pb_dominated = bool(pb_utts) and (
             not substantive_mic_utts
             or pb_exclusive >= 2
             or (pb_exclusive > 0 and pb_exclusive >= len(note_grams & mic_grams))
+            or has_pb_exclusive_tag
+            or has_pb_exclusive_num
         )
 
         effective_track: AudioTrack = "playback" if pb_dominated else "mic"
@@ -750,29 +820,46 @@ class MemoryVault:
         if pb_dominated and not clean_title.startswith(_MEDIA_PREFIX.strip()):
             clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
 
-        # R3-P1: Resolve exact utterance(s) matching source_excerpt / note terms so revoking the note
-        # scrubs the actual quoted utterance instead of an unrelated later utterance!
+        # R3-P1 / R4-P1: Resolve ALL utterances matching source_excerpt (including multi-utterance excerpts!)
+        # so revoking the note scrubs every quoted utterance without touching unrelated utterances!
         track_pool = pb_utts if pb_dominated else (substantive_mic_utts or non_empty_utts)
-        matched_utt_id: str | None = None
-        if clean_excerpt:
-            for u in reversed(track_pool):
-                if verify_utterance_quote(clean_excerpt, u.text, min_substantive_chars=2):
-                    matched_utt_id = u.utterance_id
-                    break
-        if matched_utt_id is None and track_pool:
+        matched_utt_ids: list[str] = []
+        if clean_excerpt and track_pool:
+            excerpt_clauses = [
+                seg.strip()
+                for seg in re.split(r"[\n/|；;，,。]+", clean_excerpt)
+                if len(re.sub(r"[^\w\u4e00-\u9fff]+", "", seg)) >= 3
+            ]
+            for u in track_pool:
+                if (
+                    verify_utterance_quote(clean_excerpt, u.text, min_substantive_chars=2)
+                    or verify_utterance_quote(u.text, clean_excerpt, min_substantive_chars=3)
+                    or any(
+                        verify_utterance_quote(seg, u.text, min_substantive_chars=3)
+                        or verify_utterance_quote(u.text, seg, min_substantive_chars=3)
+                        for seg in excerpt_clauses
+                    )
+                ):
+                    if u.utterance_id not in matched_utt_ids:
+                        matched_utt_ids.append(u.utterance_id)
+        if not matched_utt_ids and track_pool:
             best_score = 0
-            target_grams = set(build_cjk_fts_grams(f"{clean_excerpt} {clean_summary}"))
+            best_id: str | None = None
+            target_grams = _extract_firewall_tokens(f"{clean_excerpt} {clean_summary}")
             for u in reversed(track_pool):
-                overlap = len(target_grams & set(build_cjk_fts_grams(u.text)))
+                overlap = len(target_grams & _extract_firewall_tokens(u.text))
                 if overlap > best_score:
                     best_score = overlap
-                    matched_utt_id = u.utterance_id
-        resolved_utt_id = (
-            matched_utt_id
-            or (pb_utts[-1].utterance_id if pb_dominated and pb_utts else None)
-            or (substantive_mic_utts[-1].utterance_id if substantive_mic_utts else None)
-            or (non_empty_utts[-1].utterance_id if non_empty_utts else "manual_note")
-        )
+                    best_id = u.utterance_id
+            if best_id is not None:
+                matched_utt_ids.append(best_id)
+        if not matched_utt_ids:
+            fallback_id = (
+                (pb_utts[-1].utterance_id if pb_dominated and pb_utts else None)
+                or (substantive_mic_utts[-1].utterance_id if substantive_mic_utts else None)
+                or (non_empty_utts[-1].utterance_id if non_empty_utts else "manual_note")
+            )
+            matched_utt_ids = [fallback_id]
         # P2-3: Manual knowledge cards only deduplicate within the SAME session_id so per-session
         # undo/delete on Android never revokes or orphans another session's memory!
         outcome = self._persist_validated_memory(
@@ -782,7 +869,8 @@ class MemoryVault:
             summary=clean_summary,
             tags=clean_tags,
             source_track=effective_track,
-            source_utterance_id=resolved_utt_id,
+            source_utterance_id=matched_utt_ids[-1],
+            source_utterance_ids=matched_utt_ids,
             source_quote=clean_excerpt,
             trust_level=trust_level,
             allow_cross_session_merge=False,
@@ -800,6 +888,7 @@ class MemoryVault:
         tags: list[str],
         source_track: AudioTrack,
         source_utterance_id: str,
+        source_utterance_ids: list[str] | None = None,
         source_quote: str,
         trust_level: MemoryTrustLevel,
         allow_cross_session_merge: bool,
@@ -808,12 +897,35 @@ class MemoryVault:
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         needs_mirror = False
         result_outcome: MemoryUpsertOutcome
+        effective_utt_ids = list(
+            dict.fromkeys(
+                u.strip()
+                for u in (source_utterance_ids if source_utterance_ids is not None else [source_utterance_id])
+                if u and u.strip()
+            )
+        )
 
         with self._lock:
             if self.is_session_deleted(session_id):
                 return MemoryUpsertOutcome(action="rejected_deleted_session")
+            revoked_utts = self._get_revoked_utterance_ids_locked(session_id)
+            if any(uid != "manual_note" and uid in revoked_utts for uid in effective_utt_ids):
+                return MemoryUpsertOutcome(action="rejected_revoked_utterance")
 
-            candidates, _dt = self.search(f"{title} {summary}", limit=6, category=category)
+            if allow_cross_session_merge:
+                candidates, _dt = self.search(f"{title} {summary}", limit=6, category=category)
+            else:
+                # R4-P2-4: Query same-session rows directly so >6 other sessions with identical notes never hide same-session dedup!
+                same_sess_rows = self._conn.execute(
+                    """
+                    SELECT * FROM memory_items
+                    WHERE session_id = ? AND status = 'active' AND category = ?
+                    ORDER BY updated_at_ms DESC, cursor_seq DESC
+                    LIMIT 32
+                    """,
+                    (session_id, category),
+                ).fetchall()
+                candidates = [self._row_to_memory_item(r) for r in same_sess_rows]
             new_gram_set = set(build_cjk_fts_grams(f"{title} {summary}"))
             norm_new_title = re.sub(r"[^\w\u4e00-\u9fff]+", "", title.lower())
             norm_new_summary = re.sub(r"[^\w\u4e00-\u9fff]+", "", summary.lower())
@@ -879,7 +991,7 @@ class MemoryVault:
                             "summary": summary,
                             "tags": tags,
                             "source_utterance_id": source_utterance_id,
-                            "source_utterance_ids": [source_utterance_id] if source_utterance_id else [],
+                            "source_utterance_ids": list(effective_utt_ids),
                             "source_quote": source_quote,
                             "ts_ms": ts_ms,
                         }
@@ -913,13 +1025,13 @@ class MemoryVault:
                         "summary": summary,
                         "tags": tags,
                         "source_utterance_id": source_utterance_id,
-                        "source_utterance_ids": [source_utterance_id] if source_utterance_id else [],
+                        "source_utterance_ids": list(effective_utt_ids),
                         "source_quote": source_quote,
                         "ts_ms": ts_ms,
                     }
                 ]
                 grams_str = " ".join(build_cjk_fts_grams(f"{title} {summary} {' '.join(tags)}"))
-                utt_ids = [source_utterance_id] if source_utterance_id else []
+                utt_ids = list(effective_utt_ids)
                 cur = self._conn.execute(
                     """
                     INSERT INTO memory_items(
@@ -961,6 +1073,7 @@ class MemoryVault:
                     action="inserted",
                     item=MemoryItem(
                         memory_id=memory_id,
+                        vault_id=self._vault_id,
                         cursor_seq=cursor_seq,
                         session_id=session_id,
                         trigger_session_id=session_id,
@@ -999,24 +1112,41 @@ class MemoryVault:
     def _compact_contributions_preserving_sessions(
         contributions: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Consolidate repeated updates from the same session while preserving every utterance ID for scoped undo (R2-P3 / R3-P1)."""
+        """Consolidate repeated updates from the same session in latest-update chronological order while preserving creator metadata & newest facts (R2-P3 / R3-P1 / R4-P2)."""
         if len(contributions) <= _MAX_CONTRIBUTIONS_PER_MEMORY:
             return contributions
         by_sid: dict[str, dict[str, Any]] = {}
+        parts_by_sid: dict[str, list[str]] = {}
         order: list[str] = []
-        for c in contributions:
+        for idx, c in enumerate(contributions):
             sid = str(c.get("session_id") or "")
+            new_sum = _single_line(str(c.get("summary") or ""), 240)
             if sid not in by_sid:
                 order.append(sid)
                 copied = dict(c)
+                copied["_first_idx"] = int(c.get("_first_idx", idx))
                 copied["source_utterance_ids"] = MemoryVault._extract_contrib_utterance_ids(c)
                 by_sid[sid] = copied
+                existing_parts = [p.strip() for p in new_sum.split("；") if p.strip()]
+                parts_by_sid[sid] = existing_parts
             else:
+                order.remove(sid)
+                order.append(sid)
                 prev = by_sid[sid]
-                prev_sum = _single_line(str(prev.get("summary") or ""), 240)
-                new_sum = _single_line(str(c.get("summary") or ""), 240)
-                if new_sum and new_sum not in prev_sum:
-                    prev["summary"] = _single_line(f"{prev_sum}；{new_sum}" if prev_sum else new_sum, 360)
+                prev_parts = parts_by_sid[sid]
+                for part in [p.strip() for p in new_sum.split("；") if p.strip()]:
+                    if not any(part in existing for existing in prev_parts):
+                        prev_parts.append(part)
+                # Tail-budget parts so the newest facts are NEVER truncated off by prefix slicing!
+                chosen_parts: list[str] = []
+                budget = 0
+                for part in reversed(prev_parts):
+                    extra = len(part) + (1 if chosen_parts else 0)
+                    if chosen_parts and (budget + extra) > 360:
+                        continue
+                    chosen_parts.append(part)
+                    budget += extra
+                prev["summary"] = _single_line("；".join(reversed(chosen_parts)), 360)
                 merged_tags = list(
                     dict.fromkeys([*(prev.get("tags") or []), *(c.get("tags") or [])])
                 )[:8]
@@ -1051,15 +1181,25 @@ class MemoryVault:
         trigger_session_id: str = "",
     ) -> MemoryItem:
         bounded = self._compact_contributions_preserving_sessions(contributions)
-        primary_sid = str(bounded[0]["session_id"])
-        session_ids = list(dict.fromkeys(str(c["session_id"]) for c in bounded if c.get("session_id")))
-        primary_title = _single_line(str(bounded[0].get("title") or "第二大脑记忆"), 96)
+        creator = min(
+            enumerate(bounded),
+            key=lambda pair: int(pair[1].get("_first_idx", pair[0])),
+        )[1]
+        primary_sid = str(creator["session_id"])
+        ordered_by_first = sorted(
+            enumerate(bounded),
+            key=lambda pair: int(pair[1].get("_first_idx", pair[0])),
+        )
+        session_ids = list(
+            dict.fromkeys(str(c["session_id"]) for _i, c in ordered_by_first if c.get("session_id"))
+        )
+        primary_title = _single_line(str(creator.get("title") or "第二大脑记忆"), 96)
 
-        # P3-4: Build summary preserving latest distinct contributions so recent updates are never truncated off!
+        # P3-4 / R4-P2-1: Build summary preserving latest distinct contributions so recent updates are never truncated off!
         distinct_recent: list[str] = []
         seen_norm: list[str] = []
         for c in reversed(bounded):
-            s = _single_line(str(c.get("summary") or ""), 240)
+            s = _single_line(str(c.get("summary") or ""), 360)
             norm_s = re.sub(r"[^\w\u4e00-\u9fff]+", "", s.lower())
             if s and norm_s and not any(norm_s in prev for prev in seen_norm):
                 distinct_recent.append(s)
@@ -1145,6 +1285,7 @@ class MemoryVault:
         )
         return MemoryItem(
             memory_id=memory_id,
+            vault_id=self._vault_id,
             cursor_seq=cursor_seq,
             session_id=primary_sid,
             trigger_session_id=trigger_session_id or primary_sid,
@@ -1533,6 +1674,7 @@ class MemoryVault:
         raw_status = str(row["status"] or "active")
         return MemoryItem(
             memory_id=str(row["memory_id"]),
+            vault_id=self._vault_id,
             cursor_seq=int(row["cursor_seq"]),
             session_id=str(row["session_id"]),
             contributing_session_ids=list(json.loads(row["contributing_sessions_json"] or "[]")),
@@ -1593,18 +1735,7 @@ class MemoryVault:
                 date_key = dt.strftime("%Y-%m-%d")
                 by_date.setdefault(date_key, []).append(item)
 
-            for existing_md in daily_dir.glob("*.md"):
-                if (
-                    existing_md.stem not in by_date
-                    and _DAILY_FILENAME_RE.match(existing_md.stem)
-                    and self._is_telecue_managed_markdown(existing_md, expected_view_prefix="daily:")
-                ):
-                    self._mirror_hashes.pop(str(existing_md), None)
-                    try:
-                        existing_md.unlink()
-                    except OSError:
-                        pass
-
+            active_daily_paths: set[Path] = set()
             for date_key, day_items in by_date.items():
                 latest_ts = max((m.updated_at_ms for m in day_items), default=0)
                 ts_iso = datetime.fromtimestamp(max(0, latest_ts) / 1000.0, tz=timezone.utc).astimezone().isoformat(
@@ -1616,7 +1747,28 @@ class MemoryVault:
                     updated_iso=ts_iso,
                     items=day_items,
                 )
-                self._write_if_changed(daily_dir / f"{date_key}.md", content, expected_view=f"daily:{date_key}")
+                written = self._write_if_changed(
+                    daily_dir / f"{date_key}.md",
+                    content,
+                    expected_view=f"daily:{date_key}",
+                )
+                if written is not None:
+                    active_daily_paths.add(written)
+
+            # R4-P1-1: Unlink stale Telecue-managed daily files including `telecue_YYYY-MM-DD.md` fallbacks!
+            for existing_md in daily_dir.glob("*.md"):
+                raw_stem = existing_md.stem
+                date_stem = raw_stem[len("telecue_"):] if raw_stem.startswith("telecue_") else raw_stem
+                if (
+                    existing_md not in active_daily_paths
+                    and _DAILY_FILENAME_RE.match(date_stem)
+                    and self._is_telecue_managed_markdown(existing_md, expected_view_prefix="daily:")
+                ):
+                    self._mirror_hashes.pop(str(existing_md), None)
+                    try:
+                        existing_md.unlink()
+                    except OSError:
+                        pass
 
             thematic_views: list[tuple[str, str, tuple[MemoryCategory, ...]]] = [
                 (
@@ -1664,7 +1816,7 @@ class MemoryVault:
             return head.startswith(f'---\nvault_view: "{expected_view_prefix}')
         return True
 
-    def _write_if_changed(self, target: Path, content: str, *, expected_view: str = "") -> None:
+    def _write_if_changed(self, target: Path, content: str, *, expected_view: str = "") -> Path | None:
         effective_target = target
         if effective_target.exists() and not self._is_telecue_managed_markdown(
             effective_target, expected_view_prefix=expected_view
@@ -1673,14 +1825,15 @@ class MemoryVault:
             if fallback.exists() and not self._is_telecue_managed_markdown(
                 fallback, expected_view_prefix=expected_view
             ):
-                return
+                return None
             effective_target = fallback
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         key = str(effective_target)
         if self._mirror_hashes.get(key) == digest and effective_target.exists():
-            return
+            return effective_target
         self._atomic_write_text(effective_target, content)
         self._mirror_hashes[key] = digest
+        return effective_target
 
     @staticmethod
     def _render_markdown_doc(

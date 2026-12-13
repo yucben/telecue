@@ -252,6 +252,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 sessionController.applySyncedInsightCards(activeCards, revokedIds)
             },
             onVaultReset = { oldSyncedCardIds ->
+                sessionController.clearLatestAutoSavedMemory()
                 sessionController.purgeCardsByIds(oldSyncedCardIds)
             },
         )
@@ -452,7 +453,7 @@ class TelecueAppContainer(private val appContext: Context) {
                 )
             }
         }.toString()
-        prefs.edit().putString(KEY_INSIGHT_INBOX_JSON, serialized).apply()
+        prefs.edit().putString(KEY_INSIGHT_INBOX_JSON, serialized).commit()
     }
 
     private fun loadEndpointConfig(): GatewayEndpointConfig {

@@ -221,7 +221,11 @@ fun TelecueShellScreen(
             container.syncSecondBrainWithGateway()
             val targetId = selectedReviewSessionId ?: liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId
             if (targetId != null) {
-                reviewData = container.reviewRepository.loadOfflineOrRefresh(targetId, container.reviewApi)
+                reviewData = container.reviewRepository.loadOfflineOrRefresh(
+                    targetId,
+                    container.reviewApi,
+                    preferCachedOnline = true,
+                )
                 dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(targetId)
             } else {
                 reviewData = null

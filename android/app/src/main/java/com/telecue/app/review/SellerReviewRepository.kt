@@ -39,6 +39,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
@@ -116,7 +117,18 @@ interface ReviewGatewayApi {
         sessionId: String? = null,
     ): Pair<Boolean, SyncedSecondBrainMemory?> = revokeMemory(memoryId) to null
 
+    suspend fun revokeMemoryReturningUpdated(
+        memoryId: String,
+        sessionId: String?,
+        expectedVaultId: String?,
+    ): Pair<Boolean, SyncedSecondBrainMemory?> = revokeMemoryReturningUpdated(memoryId, sessionId)
+
     suspend fun deleteGatewaySession(sessionId: String): Boolean = false
+
+    suspend fun deleteGatewaySession(
+        sessionId: String,
+        expectedVaultId: String?,
+    ): Boolean = deleteGatewaySession(sessionId)
 }
 
 class OkHttpReviewGatewayApi(
@@ -330,14 +342,22 @@ class OkHttpReviewGatewayApi(
     }
 
     override suspend fun revokeMemory(memoryId: String): Boolean =
-        revokeMemoryReturningUpdated(memoryId, sessionId = null).first
+        revokeMemoryReturningUpdated(memoryId, sessionId = null, expectedVaultId = null).first
 
     override suspend fun revokeMemoryReturningUpdated(
         memoryId: String,
         sessionId: String?,
+    ): Pair<Boolean, SyncedSecondBrainMemory?> =
+        revokeMemoryReturningUpdated(memoryId, sessionId, expectedVaultId = null)
+
+    override suspend fun revokeMemoryReturningUpdated(
+        memoryId: String,
+        sessionId: String?,
+        expectedVaultId: String?,
     ): Pair<Boolean, SyncedSecondBrainMemory?> = withContext(Dispatchers.IO) {
         val cleanId = memoryId.trim()
         val cleanSid = sessionId?.trim().orEmpty()
+        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
         val base = baseHttpUrlProvider().trim().trimEnd('/')
         if (cleanId.isEmpty() || base.isEmpty()) return@withContext (false to null)
         val payloadJson = if (cleanSid.isNotEmpty()) {
@@ -348,6 +368,9 @@ class OkHttpReviewGatewayApi(
         val reqBuilder = Request.Builder()
             .url("$base/api/v1/memories/$cleanId/revoke")
             .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
+        }
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -356,9 +379,13 @@ class OkHttpReviewGatewayApi(
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use (false to null)
                 val raw = resp.body?.string().orEmpty()
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                val respVid = root?.get("vault_id")?.jsonPrimitive?.content?.trim().orEmpty()
+                if (cleanExpectedVid.isNotEmpty() && respVid.isNotEmpty() && respVid != cleanExpectedVid) {
+                    return@use (false to null)
+                }
                 val updatedMem = runCatching {
-                    val root = json.parseToJsonElement(raw).jsonObject
-                    val memObj = root["memory"]?.jsonObject
+                    val memObj = root?.get("memory")?.jsonObject
                     if (memObj != null) parseSyncedMemoryJsonObject(memObj) else null
                 }.getOrNull()
                 true to updatedMem
@@ -366,19 +393,41 @@ class OkHttpReviewGatewayApi(
         }.getOrDefault(false to null)
     }
 
-    override suspend fun deleteGatewaySession(sessionId: String): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun deleteGatewaySession(sessionId: String): Boolean =
+        deleteGatewaySession(sessionId, expectedVaultId = null)
+
+    override suspend fun deleteGatewaySession(
+        sessionId: String,
+        expectedVaultId: String?,
+    ): Boolean = withContext(Dispatchers.IO) {
         val cleanSid = sessionId.trim()
+        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
         val base = baseHttpUrlProvider().trim().trimEnd('/')
         if (cleanSid.isEmpty() || base.isEmpty()) return@withContext false
         val reqBuilder = Request.Builder()
             .url("$base/api/v1/sessions/$cleanSid")
             .delete()
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
+        }
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
         }
         runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp -> resp.isSuccessful }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                if (cleanExpectedVid.isNotEmpty()) {
+                    val raw = resp.body?.string().orEmpty()
+                    val respVid = runCatching {
+                        json.parseToJsonElement(raw).jsonObject["vault_id"]?.jsonPrimitive?.content?.trim()
+                    }.getOrNull().orEmpty()
+                    if (respVid.isNotEmpty() && respVid != cleanExpectedVid) {
+                        return@use false
+                    }
+                }
+                true
+            }
         }.getOrDefault(false)
     }
 
@@ -563,53 +612,68 @@ class SellerReviewRepository(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val reviewMutex = Mutex()
+    private val sessionFetchMutexes = ConcurrentHashMap<String, Mutex>()
 
     suspend fun loadOfflineOrRefresh(
         sessionId: String,
         onlineApi: ReviewGatewayApi? = null,
+        preferCachedOnline: Boolean = false,
     ): SessionReviewData {
-        val allUtterances = utteranceDao.listForSession(sessionId)
-        val mediaUtteranceIds = allUtterances
-            .filter { it.track == "playback" || it.speakerRole.equals("MEDIA", ignoreCase = true) }
-            .mapTo(mutableSetOf()) { it.utteranceId }
-        val refreshed = if (onlineApi != null) {
-            val cues = cueDao.listForSession(sessionId)
-            val profile = profileRepository.loadOrDefault()
-            onlineApi.fetchReview(sessionId, allUtterances, cues, profile)?.let { online ->
-                // N17: Reject any online commitment referencing a playback/MEDIA utterance!
-                online.copy(
-                    commitmentCandidates = online.commitmentCandidates.filter { cand ->
-                        cand.sourceUtteranceId !in mediaUtteranceIds
-                    },
-                )
-            }
-        } else {
-            null
-        }
-
-        // Re-read the latest persisted decisions atomically under mutex so clicks during network I/O are never lost (P1-5).
-        return reviewMutex.withLock {
-            // Never recreate a review row for a session deleted while online fetch was in flight (P0-12A).
-            val sessionDeleted = sessionDao != null && sessionDao.getById(sessionId) == null
-            val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
-            if (refreshed != null) {
-                val merged = mergePreservingDecisions(latestCached, refreshed)
-                if (!sessionDeleted) {
-                    persist(merged)
+        val sessionLock = sessionFetchMutexes.computeIfAbsent(sessionId) { Mutex() }
+        return sessionLock.withLock {
+            if (preferCachedOnline) {
+                val cachedOnline = reviewMutex.withLock {
+                    reviewDao.getBySessionId(sessionId)
+                        ?.takeIf { it.channel.isNotBlank() && it.channel != "offline_local_fallback" }
+                        ?.let { entityToDomain(it) }
                 }
-                return@withLock merged
+                if (cachedOnline != null) {
+                    return@withLock cachedOnline
+                }
             }
-            if (latestCached != null) return@withLock latestCached
+            val allUtterances = utteranceDao.listForSession(sessionId)
+            val mediaUtteranceIds = allUtterances
+                .filter { it.track == "playback" || it.speakerRole.equals("MEDIA", ignoreCase = true) }
+                .mapTo(mutableSetOf()) { it.utteranceId }
+            val refreshed = if (onlineApi != null) {
+                val cues = cueDao.listForSession(sessionId)
+                val profile = profileRepository.loadOrDefault()
+                onlineApi.fetchReview(sessionId, allUtterances, cues, profile)?.let { online ->
+                    // N17: Reject any online commitment referencing a playback/MEDIA utterance!
+                    online.copy(
+                        commitmentCandidates = online.commitmentCandidates.filter { cand ->
+                            cand.sourceUtteranceId !in mediaUtteranceIds
+                        },
+                    )
+                }
+            } else {
+                null
+            }
 
-            val localFallback = buildLocalFallback(
-                sessionId = sessionId,
-                utterances = utteranceDao.listForSession(sessionId),
-                cues = cueDao.listForSession(sessionId),
-            )
-            if (!sessionDeleted) {
-                persist(localFallback)
+            // Re-read the latest persisted decisions atomically under mutex so clicks during network I/O are never lost (P1-5).
+            reviewMutex.withLock {
+                // Never recreate a review row for a session deleted while online fetch was in flight (P0-12A).
+                val sessionDeleted = sessionDao != null && sessionDao.getById(sessionId) == null
+                val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
+                if (refreshed != null) {
+                    val merged = mergePreservingDecisions(latestCached, refreshed)
+                    if (!sessionDeleted) {
+                        persist(merged)
+                    }
+                    return@withLock merged
+                }
+                if (latestCached != null) return@withLock latestCached
+
+                val localFallback = buildLocalFallback(
+                    sessionId = sessionId,
+                    utterances = utteranceDao.listForSession(sessionId),
+                    cues = cueDao.listForSession(sessionId),
+                )
+                if (!sessionDeleted) {
+                    persist(localFallback)
+                }
+                localFallback
             }
-            localFallback
         }
     }
 

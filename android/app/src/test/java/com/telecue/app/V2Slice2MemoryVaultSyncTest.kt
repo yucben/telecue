@@ -23,11 +23,15 @@ import com.telecue.app.network.SyncedSecondBrainMemory
 import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.review.OkHttpReviewGatewayApi
 import com.telecue.app.review.ReviewGatewayApi
+import com.telecue.app.review.SellerReviewRepository
 import com.telecue.app.review.SessionReviewData
 import com.telecue.app.review.SharedPrefsMemorySyncCursorStore
 import com.telecue.app.session.SessionController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -740,5 +744,195 @@ class V2Slice2MemoryVaultSyncTest {
         )
         assertEquals(listOf("sess_offline_A"), vaultAReceivedDeletes)
         assertEquals(listOf("mem_race_1" to "sess_A"), vaultAReceivedRevokes)
+    }
+
+    @Test
+    fun `r4 regressions failed probe blocks live revoke, legacy v2 prefs migrate to origin vault, cursor commits after card persist, and concurrent review deduplicates`() = runTest {
+        // 1) [R4-P1-2] Bound to vault_A: if probe returns null (transient error), revokeMemoryFact MUST NOT call POST /revoke on Vault B!
+        cursorStore.setVaultId("vault_A")
+        cursorStore.setCursor(5L)
+        var revokeCalledAfterFailedProbe = false
+        val failedProbeApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch? = null
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> {
+                revokeCalledAfterFailedProbe = true
+                return true to null
+            }
+        }
+        memoryRepo.revokeMemoryFact("mem_bound_A", gatewayApi = failedProbeApi, scopeSessionId = "sess_A")
+        assertTrue(!revokeCalledAfterFailedProbe)
+        assertTrue("mem_bound_A@sess_A" in cursorStore.getPendingRevokedMemories())
+
+        // 2) [R4-P1-3] Cross-vault live WS push carrying vault_A is rejected once active mirror switches to vault_B!
+        cursorStore.resetActiveVaultMirror("vault_B")
+        val crossVaultPush = SyncedSecondBrainMemory(
+            memoryId = "mem_from_A",
+            vaultId = "vault_A",
+            cursorSeq = 20L,
+            sessionId = "sess_A",
+            contributingSessionIds = listOf("sess_A"),
+            category = "client_project",
+            title = "Vault A 私密记忆",
+            summary = "不应导入 Vault B",
+            status = "active",
+            createdAtMs = 1000L,
+            updatedAtMs = 1000L,
+        )
+        assertTrue(!memoryRepo.applyLiveSyncedMemory(crossVaultPush))
+        assertNull(db.memoryFactDao().getById("mem_from_A"))
+
+        // 3) [R4-P1-4] Upgrading from 9daf7da legacy flat v2 SharedPreferences keys preserves origin vault_id on first switch to vault_B!
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val upgradePrefs = ctx.getSharedPreferences("telecue_r4_upgrade_test", Context.MODE_PRIVATE)
+        upgradePrefs.edit()
+            .clear()
+            .putString("gateway_memory_vault_id_v2", "vault_legacy_A")
+            .putString("gateway_pending_delete_sessions_v2", "[\"sess_legacy_del\"]")
+            .putString("gateway_pending_revoke_memories_v2", "[\"mem_legacy_rev\"]")
+            .commit()
+        val upgradedStore = SharedPrefsMemorySyncCursorStore(upgradePrefs)
+        val upgradedRepo = DailyMemoryRepository(
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            shadowLogDao = db.shadowLogDao(),
+            sessionReviewDao = db.sessionReviewDao(),
+            reviewJobDao = db.reviewJobDao(),
+            commitmentLedgerDao = db.commitmentLedgerDao(),
+            memoryFactDao = db.memoryFactDao(),
+            dailyReviewDao = db.dailyReviewDao(),
+            database = db,
+            syncCursorStore = upgradedStore,
+        )
+        var vaultBMutatedByUpgrade = false
+        val vaultBUpgradeApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun deleteGatewaySession(sessionId: String): Boolean {
+                vaultBMutatedByUpgrade = true
+                return true
+            }
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> {
+                vaultBMutatedByUpgrade = true
+                return true to null
+            }
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_new_B", nextCursor = 0L)
+        }
+        upgradedRepo.syncFromGateway(vaultBUpgradeApi)
+        assertTrue(!vaultBMutatedByUpgrade)
+        assertEquals("vault_new_B", upgradedStore.getVaultId())
+        // Reconnecting to vault_legacy_A still has the migrated pending operations!
+        upgradedStore.resetActiveVaultMirror("vault_legacy_A")
+        assertEquals(setOf("sess_legacy_del"), upgradedStore.getPendingDeletedSessions())
+        assertEquals(setOf("mem_legacy_rev"), upgradedStore.getPendingRevokedMemories())
+
+        // 4) [R4-P2-2] Card sync invokes onCardsSynced BEFORE committing cursor!
+        var cursorObservedInsideCardPersist = -1L
+        val cardOrderApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(
+                    vaultId = "vault_B",
+                    memories = emptyList(),
+                    cards = listOf(
+                        SyncedInsightCardDelta(
+                            card = SecondBrainInsightCard(
+                                cardId = "card_order_1",
+                                traceId = "tr_1",
+                                sessionId = "sess_card_1",
+                                triggerTurnId = "u_1",
+                                kind = "voice_answer",
+                                headline = "顺序校验卡",
+                                summary = "落盘先于游标推进",
+                                keyPoints = emptyList(),
+                                suggestedAction = "",
+                                contextVersion = 1,
+                                createdAtMs = 5000L,
+                            ),
+                            cursorSeq = 33L,
+                            status = "active",
+                            updatedAtMs = 5000L,
+                        ),
+                    ),
+                    nextCursor = 33L,
+                    hasMore = false,
+                )
+        }
+        cursorStore.setCursor(0L)
+        memoryRepo.syncFromGateway(
+            gatewayApi = cardOrderApi,
+            onCardsSynced = { _, _ -> cursorObservedInsideCardPersist = cursorStore.getCursor() },
+        )
+        assertEquals(0L, cursorObservedInsideCardPersist)
+        assertEquals(33L, cursorStore.getCursor())
+
+        // 5) [R4-P2-5] Concurrent preferCachedOnline review loads make ONLY ONE online fetchReview call!
+        db.sessionDao().upsert(SessionEntity("sess_dedup_rev", "Dedup", "ENDED", "NONE", 1000L, 2000L))
+        val sellerReviewRepo = SellerReviewRepository(
+            reviewDao = db.sessionReviewDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            profileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            sessionDao = db.sessionDao(),
+        )
+        var onlineReviewCalls = 0
+        val gate = CompletableDeferred<Unit>()
+        val singleFlightApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData {
+                onlineReviewCalls += 1
+                gate.await()
+                return SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = listOf("GEO权威引用优化"),
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = emptyList(),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow",
+                )
+            }
+        }
+        val d1 = async { sellerReviewRepo.loadOfflineOrRefresh("sess_dedup_rev", singleFlightApi, preferCachedOnline = true) }
+        val d2 = async {
+            delay(10L)
+            sellerReviewRepo.loadOfflineOrRefresh("sess_dedup_rev", singleFlightApi, preferCachedOnline = true)
+        }
+        delay(20L)
+        gate.complete(Unit)
+        assertEquals("slow", d1.await().channel)
+        assertEquals("slow", d2.await().channel)
+        assertEquals(1, onlineReviewCalls)
     }
 }

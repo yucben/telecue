@@ -1208,4 +1208,269 @@ def test_round3_review_regressions_quotes_tags_compaction_markdown_fts_and_priva
     vault.close()
 
 
+def test_round4_review_regressions_fallback_md_revoked_barrier_multi_utt_chinese_num_tag_fw_and_compaction(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 4 review findings: P1-1, P1-2 (409 header), P1-5, P1-6, P1-7, P1-8, P2-1, P2-4."""
+    from datetime import datetime, timezone
+
+    vault_dir = tmp_path / "r4_vault_dir"
+    daily_dir = vault_dir / "daily"
+    daily_dir.mkdir(parents=True, exist_ok=True)
+    ts_ms = 1765600000000
+    date_key = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
+    user_daily = daily_dir / f"{date_key}.md"
+    user_daily.write_text("# 用户自有日记\n请勿覆盖\n", encoding="utf-8")
+
+    vault = MemoryVault(db_path=tmp_path / "r4.db", vault_dir=vault_dir)
+
+    # [P1-1] & [P1-5] & [P1-6] Multi-utterance manual note writes telecue_<date>.md, and revoking BEFORE
+    # delayed episode archival deletes telecue_<date>.md AND blocks both utterances from delayed archival!
+    u1 = Utterance(
+        utterance_id="u_multi_1",
+        session_id="sess_r4_1",
+        text="本次客户AI改造预算为三十万元",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1500,
+    )
+    u2 = Utterance(
+        utterance_id="u_multi_2",
+        session_id="sess_r4_1",
+        text="周五下午安排独立站项目首期验收",
+        speaker="owner",
+        track="mic",
+        start_ms=1600,
+        end_ms=3200,
+    )
+    note = vault.save_manual_knowledge_note(
+        session_id="sess_r4_1",
+        title="AI改造预算与验收节点",
+        summary="本次客户AI改造预算为三十万元，周五下午安排独立站项目首期验收",
+        key_points=["三十万元预算", "周五首期验收"],
+        tags=["AI改造", "独立站"],
+        source_excerpt="本次客户AI改造预算为三十万元 / 周五下午安排独立站项目首期验收",
+        recent_utterances=[u1, u2],
+        now_ms=ts_ms,
+    )
+    assert note is not None
+    assert set(note.source_utterance_ids) == {"u_multi_1", "u_multi_2"}
+    fallback_daily = daily_dir / f"telecue_{date_key}.md"
+    assert fallback_daily.exists()
+    assert user_daily.read_text(encoding="utf-8") == "# 用户自有日记\n请勿覆盖\n"
+
+    # Immediately revoke note BEFORE record_episode / background agent runs!
+    vault.revoke_memory(note.memory_id, now_ms=ts_ms + 500)
+    # [P1-1] Fallback daily markdown is cleaned up on revoke while user's original daily file stays untouched!
+    assert not fallback_daily.exists()
+    assert user_daily.exists()
+
+    # [P1-5] Delayed silence timer now flushes [u1, u2]: record_episode & upsert_from_agent MUST block both!
+    assert vault.record_episode(
+        episode_id="ep_delayed_1",
+        session_id="sess_r4_1",
+        topic_epoch=1,
+        utterances=[u1, u2],
+        now_ms=ts_ms + 10_000,
+    ) is False
+    late_agent = vault.upsert_from_agent(
+        session_id="sess_r4_1",
+        category="client_project",
+        title="延迟归档试图复活",
+        summary="本次客户AI改造预算为三十万元",
+        tags=["AI改造"],
+        source_utterance_id="u_multi_1",
+        source_quote="本次客户AI改造预算为三十万元",
+        episode_utterances={"u_multi_1": u1},
+        now_ms=ts_ms + 10_100,
+    )
+    assert late_agent.action == "rejected_revoked_utterance"
+
+    # [P1-6] Also verify multi-utterance episode already in SQLite scrubs BOTH u1 & u2 on revoke!
+    u3 = Utterance(utterance_id="u_m3", session_id="sess_r4_2", text="首批GEO词库覆盖五十个核心词", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    u4 = Utterance(utterance_id="u_m4", session_id="sess_r4_2", text="下周三交付独立站英文落地页", speaker="owner", track="mic", start_ms=1100, end_ms=2000)
+    vault.record_episode(episode_id="ep_r4_2", session_id="sess_r4_2", topic_epoch=1, utterances=[u3, u4])
+    note2 = vault.save_manual_knowledge_note(
+        session_id="sess_r4_2",
+        title="GEO词库与落地页排期",
+        summary="首批GEO词库覆盖五十个核心词，下周三交付独立站英文落地页",
+        key_points=[],
+        tags=["GEO"],
+        source_excerpt="首批GEO词库覆盖五十个核心词 / 下周三交付独立站英文落地页",
+        recent_utterances=[u3, u4],
+    )
+    assert note2 is not None
+    vault.revoke_memory(note2.memory_id)
+    assert vault._conn.execute("SELECT 1 FROM episodes WHERE episode_id = 'ep_r4_2'").fetchone() is None
+
+    # [P1-7] Chinese enumeration comma / full-width comma / space between digits ('12、34' != '1234')!
+    u_enum = Utterance(
+        utterance_id="u_enum",
+        session_id="sess_enum",
+        text="工程计划采购12、34号两批样品",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    bad_enum = vault.upsert_from_agent(
+        session_id="sess_enum",
+        category="client_project",
+        title="样品采购批次",
+        summary="工程计划采购1234号两批样品",
+        tags=[],
+        source_utterance_id="u_enum",
+        source_quote="工程计划采购1234号两批样品",
+        episode_utterances={"u_enum": u_enum},
+    )
+    assert bad_enum.action == "rejected_invalid_quote"
+
+    # [P1-8] Single playback-exclusive numeric/percentage tag ('80%') MUST trigger playback firewall!
+    u_mic_fw = Utterance(
+        utterance_id="u_mic_fw",
+        session_id="sess_num_tag",
+        text="客户独立站项目下周二开会讨论方案",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    u_pb_fw = Utterance(
+        utterance_id="u_pb_fw",
+        session_id="sess_num_tag",
+        text="主播承诺签约即享80%折扣",
+        speaker="media",
+        track="playback",
+        start_ms=2100,
+        end_ms=4000,
+    )
+    bad_num_tag = vault.upsert_from_agent(
+        session_id="sess_num_tag",
+        category="client_project",
+        title="客户独立站项目下周二开会",
+        summary="客户独立站项目下周二开会讨论方案",
+        tags=["80%"],
+        source_utterance_id="u_mic_fw",
+        source_quote="客户独立站项目下周二开会讨论方案",
+        episode_utterances={"u_mic_fw": u_mic_fw, "u_pb_fw": u_pb_fw},
+    )
+    assert bad_num_tag.action == "rejected_playback_track_isolation"
+    note_num_tag = vault.save_manual_knowledge_note(
+        session_id="sess_num_tag",
+        title="客户独立站项目下周二开会",
+        summary="客户独立站项目下周二开会讨论方案",
+        key_points=[],
+        tags=["80%"],
+        source_excerpt="客户独立站项目下周二开会讨论方案",
+        recent_utterances=[u_mic_fw, u_pb_fw],
+    )
+    assert note_num_tag is not None
+    assert note_num_tag.category == "media_insight"
+    assert note_num_tag.source_track == "playback"
+    assert note_num_tag.trust_level == "external_unverified"
+
+    # [P2-1] Alternating 13 updates starting with A selects A's 13th quote/utterance & preserves newest summary quantity!
+    last_item = None
+    for step in range(1, 14):
+        sid = "alt_A" if step % 2 == 1 else "alt_B"
+        uid = f"u_alt_{step}"
+        u_step = Utterance(
+            utterance_id=uid,
+            session_id=sid,
+            text=f"沧澜AI改造阶段{step}确认新增席位配额为{step * 100}个并完成联调",
+            speaker="interlocutor",
+            track="mic",
+            start_ms=step * 1000,
+            end_ms=step * 1000 + 800,
+        )
+        out = vault.upsert_from_agent(
+            session_id=sid,
+            category="client_project",
+            title="沧澜AI改造项目",
+            summary=f"沧澜AI改造阶段{step}确认新增席位配额为{step * 100}个并完成联调",
+            tags=["AI改造"],
+            source_utterance_id=uid,
+            source_quote=f"新增席位配额为{step * 100}个",
+            episode_utterances={uid: u_step},
+            now_ms=ts_ms + step * 1000,
+        )
+        last_item = out.item
+    assert last_item is not None
+    assert last_item.session_id == "alt_A"
+    assert last_item.source_quote == "新增席位配额为1300个"
+    assert last_item.source_utterance_ids[-1] == "u_alt_13"
+    assert "1300个" in last_item.summary
+
+    # [P2-4] Same-session manual note dedup succeeds even when 10 other sessions saved identical notes!
+    first_kn_id = ""
+    for i in range(10):
+        u_i = Utterance(
+            utterance_id=f"u_kn_dup_{i}",
+            session_id=f"kn_sess_{i}",
+            text="独立站GEO结构化FAQ需绑定真实客户案例锚点",
+            speaker="owner",
+            track="mic",
+            start_ms=0,
+            end_ms=1500,
+        )
+        kn_i = vault.save_manual_knowledge_note(
+            session_id=f"kn_sess_{i}",
+            title="GEO结构化FAQ锚点规范",
+            summary="独立站GEO结构化FAQ需绑定真实客户案例锚点",
+            key_points=[],
+            tags=["GEO"],
+            source_excerpt="独立站GEO结构化FAQ需绑定真实客户案例锚点",
+            recent_utterances=[u_i],
+            now_ms=ts_ms + 50_000 + i * 100,
+        )
+        assert kn_i is not None
+        if i == 0:
+            first_kn_id = kn_i.memory_id
+    u_0_repeat = Utterance(
+        utterance_id="u_kn_dup_0_repeat",
+        session_id="kn_sess_0",
+        text="独立站GEO结构化FAQ需绑定真实客户案例锚点",
+        speaker="owner",
+        track="mic",
+        start_ms=2000,
+        end_ms=3500,
+    )
+    kn_0_repeat = vault.save_manual_knowledge_note(
+        session_id="kn_sess_0",
+        title="GEO结构化FAQ锚点规范",
+        summary="独立站GEO结构化FAQ需绑定真实客户案例锚点",
+        key_points=[],
+        tags=["GEO"],
+        source_excerpt="独立站GEO结构化FAQ需绑定真实客户案例锚点",
+        recent_utterances=[u_0_repeat],
+        now_ms=ts_ms + 60_000,
+    )
+    assert kn_0_repeat is not None
+    assert kn_0_repeat.memory_id == first_kn_id
+
+    # [P1-2] Gateway rejects X-Telecue-Vault-Id mismatch with HTTP 409 without revoking or deleting!
+    app = create_app(
+        asr_provider=_DualTrackScriptedAsrProvider([], []),
+        llm_provider=_InspectingFastLlmProvider(),
+        gateway_auth_token="sec",
+        memory_vault=vault,
+    )
+    with TestClient(app) as client:
+        r_409 = client.post(
+            f"/api/v1/memories/{first_kn_id}/revoke",
+            headers={"Authorization": "Bearer sec", "X-Telecue-Vault-Id": "vault_wrong_target"},
+            json={},
+        )
+        assert r_409.status_code == 409
+        d_409 = client.delete(
+            "/api/v1/sessions/kn_sess_0",
+            headers={"Authorization": "Bearer sec", "X-Telecue-Vault-Id": "vault_wrong_target"},
+        )
+        assert d_409.status_code == 409
+    assert any(m.memory_id == first_kn_id for m in vault.list_active_memories())
+    vault.close()
+
+
+
 

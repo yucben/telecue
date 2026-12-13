@@ -310,31 +310,38 @@ class MemoryArchivalService:
             now_ms = self._clock_ms()
             if self._vault.is_session_deleted(session_id):
                 return []
+            active_utterances = await asyncio.to_thread(
+                self._vault.filter_non_revoked_utterances,
+                session_id,
+                utterances,
+            )
+            if not active_utterances:
+                return []
             episode_id = f"ep_{session_id}_{topic_epoch}_{uuid.uuid4().hex[:8]}"
             await asyncio.to_thread(
                 self._vault.record_episode,
                 episode_id=episode_id,
                 session_id=session_id,
                 topic_epoch=topic_epoch,
-                utterances=utterances,
+                utterances=active_utterances,
                 now_ms=now_ms,
             )
             if self._model is None:
                 return []
 
             mic_query = " ".join(
-                u.text.strip() for u in utterances if u.track == "mic" and u.speaker != "media"
+                u.text.strip() for u in active_utterances if u.track == "mic" and u.speaker != "media"
             )[-320:]
             prefetched, _dt = self._vault.search(mic_query, limit=4)
             messages = build_memory_archival_messages(
                 session_id=session_id,
                 topic_epoch=topic_epoch,
                 reason=reason,
-                utterances=utterances,
+                utterances=active_utterances,
                 profile=profile,
                 prefetched_existing=prefetched,
             )
-            utterances_by_id = {u.utterance_id: u for u in utterances}
+            utterances_by_id = {u.utterance_id: u for u in active_utterances}
             saved_items: list[MemoryItem] = []
 
             try:

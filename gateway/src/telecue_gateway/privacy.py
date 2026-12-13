@@ -114,6 +114,7 @@ ALLOWED_MEMORY_ACTIONS = frozenset(
         "merged",
         "noop_duplicate",
         "rejected_deleted_session",
+        "rejected_revoked_utterance",
         "rejected_empty",
         "rejected_missing_utterance",
         "rejected_invalid_quote",

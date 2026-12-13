@@ -138,6 +138,7 @@ data class SecondBrainInsightCard(
 
 data class SyncedSecondBrainMemory(
     val memoryId: String,
+    val vaultId: String = "",
     val cursorSeq: Long = 0L,
     val sessionId: String,
     val triggerSessionId: String = "",
@@ -952,6 +953,7 @@ class OkHttpGatewayClient(
 internal fun parseSyncedMemoryJsonObject(m: JsonObject): SyncedSecondBrainMemory =
     SyncedSecondBrainMemory(
         memoryId = m["memory_id"]?.jsonPrimitive?.content.orEmpty(),
+        vaultId = m["vault_id"]?.jsonPrimitive?.content.orEmpty(),
         cursorSeq = m["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
         sessionId = m["session_id"]?.jsonPrimitive?.content.orEmpty(),
         triggerSessionId = m["trigger_session_id"]?.jsonPrimitive?.content.orEmpty(),

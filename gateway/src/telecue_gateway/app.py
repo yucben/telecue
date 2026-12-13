@@ -442,9 +442,13 @@ def create_app(
         session_id: str | None = None,
         payload: dict[str, Any] | None = Body(default=None),
         authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
     ) -> dict[str, Any]:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
         body_sid_present = isinstance(payload, dict) and "session_id" in payload and payload["session_id"] is not None
         raw_sid = payload["session_id"] if body_sid_present else session_id  # type: ignore[index]
         effective_sid: str | None = None
@@ -461,6 +465,7 @@ def create_app(
             else ("revoked" if item.status == "revoked" else "contribution_revoked")
         )
         return {
+            "vault_id": vault.vault_id,
             "status": status_label,
             "memory": item.model_dump() if item is not None else None,
         }
@@ -469,12 +474,16 @@ def create_app(
     async def delete_session_memories(
         session_id: str,
         authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
     ) -> dict[str, Any]:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
         stats = await asyncio.to_thread(vault.delete_session, session_id)
         safe_logger.log("session_memory_deleted", session_id=session_id, **stats)
-        return {"session_id": session_id, **stats}
+        return {"vault_id": vault.vault_id, "session_id": session_id, **stats}
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
