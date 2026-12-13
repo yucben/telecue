@@ -124,46 +124,75 @@ class ShadowModeCoordinator(
     suspend fun processUtteranceInShadow(utterance: UtteranceEntity): ShadowProcessingOutcome {
         val nowMs = clockMs()
         val profile = sellerProfileRepository.loadOrDefault()
-        val enrolled = sellerProfileRepository.loadVoiceprintEmbedding()
-
-        // U5: Slice exact Utterance PCM range across overlapping transmitted VAD segments
-        // so multi-speaker VAD spans do not contaminate a single utterance's acoustic embedding.
-        val exactPcm = extractExactUtterancePcm(utterance.startMs, utterance.endMs)
         val durationMs = max(0L, utterance.endMs - utterance.startMs)
-        val match = if (exactPcm != null && exactPcm.isNotEmpty()) {
-            OnDeviceVoiceprintExtractor.classify(
-                pcm16 = exactPcm,
-                durationMs = durationMs,
-                enrolledEmbedding = enrolled,
-                config = voiceprintConfig,
-            )
-        } else {
-            VoiceprintMatchResult(
-                role = SpeakerRole.UNCERTAIN,
-                confidence = 0f,
-                reason = "no_aligned_segment",
-            )
+        val serverRole = when (utterance.speakerRole.uppercase()) {
+            SpeakerRole.OWNER.name -> SpeakerRole.OWNER
+            SpeakerRole.INTERLOCUTOR.name -> SpeakerRole.INTERLOCUTOR
+            else -> null
         }
 
-        val observation = SpeakerObservation(
-            utteranceId = utterance.utteranceId,
-            predictedRole = match.role,
-            similarity = match.confidence,
-            voicedDurationMs = durationMs,
-            reason = match.reason,
-        )
-        val decision = SpeakerDecision(
-            utteranceId = utterance.utteranceId,
-            effectiveRole = match.role,
-            decisionSource = if (match.role == SpeakerRole.UNCERTAIN) "guarded_uncertain" else "acoustic_auto",
-            confirmedByOwner = false,
-        )
-
-        utteranceDao.updateAttribution(
-            utteranceId = utterance.utteranceId,
-            speakerRole = decision.effectiveRole.name,
-            confidence = observation.similarity,
-        )
+        val observation: SpeakerObservation
+        val decision: SpeakerDecision
+        if (serverRole != null) {
+            val serverConf = (utterance.voiceprintConfidence ?: 0.85f).coerceIn(0f, 1f)
+            observation = SpeakerObservation(
+                utteranceId = utterance.utteranceId,
+                predictedRole = serverRole,
+                similarity = serverConf,
+                voicedDurationMs = durationMs,
+                modelVersion = "gateway-speaker-v3",
+                reason = "gateway_server_diarization",
+            )
+            decision = SpeakerDecision(
+                utteranceId = utterance.utteranceId,
+                effectiveRole = serverRole,
+                decisionSource = "gateway_speaker_v3",
+                confirmedByOwner = false,
+            )
+        } else {
+            val enrolled = sellerProfileRepository.loadVoiceprintEmbedding()
+            // U5: Slice exact Utterance PCM range across overlapping transmitted VAD segments
+            // so multi-speaker VAD spans do not contaminate a single utterance's acoustic embedding.
+            val exactPcm = extractExactUtterancePcm(utterance.startMs, utterance.endMs)
+            val match = if (exactPcm != null && exactPcm.isNotEmpty()) {
+                OnDeviceVoiceprintExtractor.classify(
+                    pcm16 = exactPcm,
+                    durationMs = durationMs,
+                    enrolledEmbedding = enrolled,
+                    config = voiceprintConfig,
+                )
+            } else {
+                VoiceprintMatchResult(
+                    role = SpeakerRole.UNCERTAIN,
+                    confidence = 0f,
+                    reason = "no_aligned_segment",
+                )
+            }
+            val modelVer = if (enrolled?.size == 40) {
+                OnDeviceVoiceprintExtractor.MODEL_LOGMEL_PROSODY_V3
+            } else {
+                OnDeviceVoiceprintExtractor.MODEL_SPECTRAL_V1
+            }
+            observation = SpeakerObservation(
+                utteranceId = utterance.utteranceId,
+                predictedRole = match.role,
+                similarity = match.confidence,
+                voicedDurationMs = durationMs,
+                modelVersion = modelVer,
+                reason = match.reason,
+            )
+            decision = SpeakerDecision(
+                utteranceId = utterance.utteranceId,
+                effectiveRole = match.role,
+                decisionSource = if (match.role == SpeakerRole.UNCERTAIN) "guarded_uncertain" else "acoustic_auto",
+                confirmedByOwner = false,
+            )
+            utteranceDao.updateAttribution(
+                utteranceId = utterance.utteranceId,
+                speakerRole = decision.effectiveRole.name,
+                confidence = observation.similarity,
+            )
+        }
         shadowLogDao.insert(
             ShadowLogEntity(
                 sessionId = utterance.sessionId,

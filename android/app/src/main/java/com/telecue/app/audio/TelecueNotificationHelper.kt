@@ -20,8 +20,12 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object TelecueNotificationHelper {
     const val INSIGHT_CHANNEL_ID = "telecue_second_brain_heads_up"
+    private const val MAX_TRACKED_SESSIONS = 64
     private val nextNotificationId = AtomicInteger(2100)
-    private val sessionNotificationIds = mutableMapOf<String, MutableSet<Int>>()
+    private val sessionNotificationIds = object : LinkedHashMap<String, MutableSet<Int>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableSet<Int>>?): Boolean =
+            size > MAX_TRACKED_SESSIONS
+    }
 
     private fun tagForSession(sessionId: String?): String =
         if (sessionId.isNullOrBlank()) "telecue_global" else "telecue_sess_$sessionId"

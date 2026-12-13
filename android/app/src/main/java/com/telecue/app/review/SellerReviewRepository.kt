@@ -157,6 +157,16 @@ interface ReviewGatewayApi {
         sessionId: String,
         expectedVaultId: String?,
     ): Boolean = deleteGatewaySession(sessionId)
+
+    suspend fun enrollSpeakerVoiceprint(
+        embedding: List<Float>,
+        modelId: String = "logmel-prosody-v3",
+    ): Boolean = enrollSpeakerVoiceprintReturningVaultId(embedding, modelId) != null
+
+    suspend fun enrollSpeakerVoiceprintReturningVaultId(
+        embedding: List<Float>,
+        modelId: String = "logmel-prosody-v3",
+    ): String? = null
 }
 
 class OkHttpReviewGatewayApi(
@@ -512,6 +522,53 @@ class OkHttpReviewGatewayApi(
                 true
             }
         }.getOrDefault(false)
+    }
+
+    override suspend fun enrollSpeakerVoiceprint(
+        embedding: List<Float>,
+        modelId: String,
+    ): Boolean = enrollSpeakerVoiceprintReturningVaultId(embedding, modelId) != null
+
+    override suspend fun enrollSpeakerVoiceprintReturningVaultId(
+        embedding: List<Float>,
+        modelId: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val base = baseHttpUrlProvider().trim().trimEnd('/')
+        if (base.isEmpty() || embedding.isEmpty() || embedding.any { !it.isFinite() }) {
+            return@withContext null
+        }
+        val bodyJson = buildJsonObject {
+            put("embedding", buildJsonArray { embedding.forEach { add(it) } })
+            put("model_id", modelId.trim().ifEmpty { "logmel-prosody-v3" })
+        }.toString()
+        val reqBuilder = Request.Builder()
+            .url("$base/api/v1/speaker/enroll")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val cleanExpectedVid = resolveExpectedVaultHeader(null)
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
+        }
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string().orEmpty()
+                val respVid = runCatching {
+                    json.parseToJsonElement(raw).jsonObject["vault_id"]?.jsonPrimitive?.content?.trim()
+                }.getOrNull().orEmpty()
+                // R2-P1-04: Reject incomplete enrollment responses with missing/blank vault_id!
+                if (respVid.isBlank()) {
+                    return@use null
+                }
+                if (cleanExpectedVid.isNotEmpty() && respVid != cleanExpectedVid) {
+                    return@use null
+                }
+                respVid
+            }
+        }.getOrNull()
     }
 
     internal fun parseMemorySyncBatch(raw: String, fallbackCursor: Long = 0L): GatewayMemorySyncBatch? {

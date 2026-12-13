@@ -4,13 +4,17 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import com.telecue.app.MainActivity
+import com.telecue.app.TelecueApplication
 
 /**
  * Abstraction bridging SessionRuntime lifecycle transitions to the Android foreground service (U2).
@@ -18,6 +22,7 @@ import android.os.IBinder
 interface ListeningServiceController {
     fun startListeningForeground(statusText: String = "手机麦采集进行中 · 返回应用可暂停或急救提词")
     fun updateStatus(statusText: String)
+    fun syncNotificationState(statusText: String, ambientMuted: Boolean) = updateStatus(statusText)
     fun stopListeningForeground()
 }
 
@@ -32,6 +37,10 @@ class AndroidListeningServiceController(
         TelecueListeningService.updateStatus(context, statusText)
     }
 
+    override fun syncNotificationState(statusText: String, ambientMuted: Boolean) {
+        TelecueListeningService.updateStatus(context, statusText, ambientMuted)
+    }
+
     override fun stopListeningForeground() {
         TelecueListeningService.stop(context)
     }
@@ -40,8 +49,12 @@ class AndroidListeningServiceController(
 /**
  * Android 14+ foreground microphone service.
  * Must ONLY be started from explicit visible UI actions (ADR-0001).
+ * Exposes one-tap notification quick actions: 「暂停监听」 and 「静音 15 分钟 / 恢复思考」 (V2 Slice 3).
  */
 class TelecueListeningService : Service() {
+
+    private var lastAmbientMuted: Boolean = false
+    private var lastStatusText: String = "手机麦常驻监听中 · 无需点击即可主动思考"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -53,18 +66,47 @@ class TelecueListeningService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_QUICK_PAUSE -> {
+                val app = application as? TelecueApplication
+                if (app != null) {
+                    app.container.handleNotificationQuickPause()
+                } else {
+                    InternalAudioProjectionBridge.stopAndClear()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_QUICK_SNOOZE_15M -> {
+                lastAmbientMuted = true
+                lastStatusText = "手机麦监听中 · 常驻思考已静音 15 分钟"
+                ensureChannel()
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.notify(NOTIFICATION_ID, buildNotification(lastStatusText, ambientMuted = true))
+                (application as? TelecueApplication)?.container?.handleNotificationQuickSnooze15m()
+                return START_STICKY
+            }
+            ACTION_QUICK_UNSNOOZE -> {
+                lastAmbientMuted = false
+                lastStatusText = "手机麦常驻监听中 · 主动思考已恢复"
+                ensureChannel()
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.notify(NOTIFICATION_ID, buildNotification(lastStatusText, ambientMuted = false))
+                (application as? TelecueApplication)?.container?.handleNotificationQuickUnsnooze()
+                return START_STICKY
+            }
             ACTION_DISABLE_PLAYBACK_CAPTURE -> {
                 InternalAudioProjectionBridge.stopAndClear()
                 ensureChannel()
-                val text = "手机麦采集进行中 · 已关闭耳机内录"
+                lastStatusText = "手机麦采集进行中 · 已关闭耳机内录"
                 val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                manager.notify(NOTIFICATION_ID, buildNotification(text))
+                manager.notify(NOTIFICATION_ID, buildNotification(lastStatusText, lastAmbientMuted))
                 return START_NOT_STICKY
             }
             ACTION_ENABLE_PLAYBACK_CAPTURE -> {
                 ensureChannel()
-                val text = "手机麦 + 耳机内录双轨采集中（自动区分你的声音与媒体）"
-                val notification = buildNotification(text)
+                lastStatusText = "手机麦 + 耳机内录双轨采集中（自动区分你的声音与媒体）"
+                val notification = buildNotification(lastStatusText, lastAmbientMuted)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
                         NOTIFICATION_ID,
@@ -93,21 +135,39 @@ class TelecueListeningService : Service() {
             }
             ACTION_UPDATE_STATUS -> {
                 ensureChannel()
+                if (intent.hasExtra(EXTRA_AMBIENT_MUTED)) {
+                    lastAmbientMuted = intent.getBooleanExtra(EXTRA_AMBIENT_MUTED, false)
+                } else {
+                    val container = (application as? TelecueApplication)?.container
+                    if (container != null) {
+                        lastAmbientMuted = !container.sessionController.uiState.value.ambientAutoEnabled
+                    }
+                }
                 val text = intent.getStringExtra(EXTRA_STATUS_TEXT)
-                    ?: "Telecue 已暂停 · 等待手动恢复"
+                    ?: "Telecue 已暂停 · 等待恢复"
+                lastStatusText = text
                 val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                manager.notify(NOTIFICATION_ID, buildNotification(text))
+                manager.notify(NOTIFICATION_ID, buildNotification(text, lastAmbientMuted))
                 return START_NOT_STICKY
             }
             ACTION_START -> {
                 ensureChannel()
+                val container = (application as? TelecueApplication)?.container
+                lastAmbientMuted = if (intent.hasExtra(EXTRA_AMBIENT_MUTED)) {
+                    intent.getBooleanExtra(EXTRA_AMBIENT_MUTED, false)
+                } else if (container != null) {
+                    !container.sessionController.uiState.value.ambientAutoEnabled
+                } else {
+                    false
+                }
                 val text = if (InternalAudioProjectionBridge.isActive) {
                     "手机麦 + 耳机内录双轨采集中 · 常驻第二大脑已就绪"
                 } else {
                     intent.getStringExtra(EXTRA_STATUS_TEXT)
                         ?: "手机麦常驻监听中 · 无需点击即可主动思考"
                 }
-                val notification = buildNotification(text)
+                lastStatusText = text
+                val notification = buildNotification(text, lastAmbientMuted)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val fgsType = if (InternalAudioProjectionBridge.isActive) {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
@@ -125,13 +185,77 @@ class TelecueListeningService : Service() {
         }
     }
 
-    private fun buildNotification(contentText: String): Notification =
-        Notification.Builder(this, CHANNEL_ID)
+    internal fun buildNotification(
+        contentText: String,
+        ambientMuted: Boolean = false,
+    ): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            REQ_OPEN_APP,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val pauseIntent = Intent(this, TelecueListeningService::class.java).apply {
+            action = ACTION_QUICK_PAUSE
+        }
+        val pausePendingIntent = PendingIntent.getService(
+            this,
+            REQ_QUICK_PAUSE,
+            pauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val pauseAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+            "暂停监听",
+            pausePendingIntent,
+        ).build()
+
+        val toggleAction = if (ambientMuted) {
+            val unsnoozeIntent = Intent(this, TelecueListeningService::class.java).apply {
+                action = ACTION_QUICK_UNSNOOZE
+            }
+            val unsnoozePi = PendingIntent.getService(
+                this,
+                REQ_QUICK_UNSNOOZE,
+                unsnoozeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_lock_silent_mode_off),
+                "恢复思考",
+                unsnoozePi,
+            ).build()
+        } else {
+            val snoozeIntent = Intent(this, TelecueListeningService::class.java).apply {
+                action = ACTION_QUICK_SNOOZE_15M
+            }
+            val snoozePi = PendingIntent.getService(
+                this,
+                REQ_QUICK_SNOOZE,
+                snoozeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_lock_silent_mode),
+                "静音 15 分钟",
+                snoozePi,
+            ).build()
+        }
+
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Telecue 监听状态")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(contentPendingIntent)
+            .addAction(pauseAction)
+            .addAction(toggleAction)
             .setOngoing(true)
             .build()
+    }
 
     private fun ensureChannel() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -154,9 +278,17 @@ class TelecueListeningService : Service() {
         const val ACTION_STOP = "com.telecue.app.action.STOP_LISTENING"
         const val ACTION_ENABLE_PLAYBACK_CAPTURE = "com.telecue.app.action.ENABLE_PLAYBACK_CAPTURE"
         const val ACTION_DISABLE_PLAYBACK_CAPTURE = "com.telecue.app.action.DISABLE_PLAYBACK_CAPTURE"
+        const val ACTION_QUICK_PAUSE = "com.telecue.app.action.QUICK_PAUSE"
+        const val ACTION_QUICK_SNOOZE_15M = "com.telecue.app.action.QUICK_SNOOZE_15M"
+        const val ACTION_QUICK_UNSNOOZE = "com.telecue.app.action.QUICK_UNSNOOZE"
         const val EXTRA_STATUS_TEXT = "extra_status_text"
+        const val EXTRA_AMBIENT_MUTED = "extra_ambient_muted"
         const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
+        private const val REQ_OPEN_APP = 100
+        private const val REQ_QUICK_PAUSE = 101
+        private const val REQ_QUICK_SNOOZE = 102
+        private const val REQ_QUICK_UNSNOOZE = 103
 
         fun enablePlaybackCapture(context: Context, resultCode: Int, data: Intent) {
             val intent = Intent(context, TelecueListeningService::class.java).apply {
@@ -185,10 +317,17 @@ class TelecueListeningService : Service() {
             context.startForegroundService(intent)
         }
 
-        fun updateStatus(context: Context, statusText: String) {
+        fun updateStatus(
+            context: Context,
+            statusText: String,
+            ambientMuted: Boolean? = null,
+        ) {
             val intent = Intent(context, TelecueListeningService::class.java).apply {
                 action = ACTION_UPDATE_STATUS
                 putExtra(EXTRA_STATUS_TEXT, statusText)
+                if (ambientMuted != null) {
+                    putExtra(EXTRA_AMBIENT_MUTED, ambientMuted)
+                }
             }
             runCatching { context.startService(intent) }
         }

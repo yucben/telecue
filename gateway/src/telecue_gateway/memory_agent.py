@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 import json
 import time
@@ -209,7 +210,8 @@ def build_memory_archival_messages(
         "3. 强制原文证据校验：每次调用 upsert_memory，source_utterance_id 必须是下方转写列表中真实存在的 ID（如 utt_xxx），"
         "source_quote 必须是该句原文中一字不差的连续原话子串（严禁改写单位大小写或编造引用）！\n"
         "4. 如需先核对历史相似客户或主题，可先调用 search_memory，再调用 upsert_memory。\n"
-        "5. title、summary 与 tags 必须完全来源于本片段转写中真实出现的客户/项目名与新增事实，严禁复制或复述历史记忆及耳机媒体中的任何旧事实。"
+        "5. title、summary 与 tags 必须完全来源于本片段转写中真实出现的客户/项目名与新增事实，严禁复制或复述历史记忆及耳机媒体中的任何旧事实。\n"
+        "6. 严格区分说话人：[麦克风/owner] 为机主本人表述的判断、偏好或承诺，[麦克风/interlocutor] 为客户/对方提出的需求、痛点或异议，切勿把对方单方面诉求误记为机主已答应的承诺。"
     )
     user_prompt = (
         f"Session: {session_id} (topic_epoch={topic_epoch}, trigger={reason})\n"
@@ -243,6 +245,7 @@ class MemoryArchivalService:
         self._max_steps = max(1, min(4, max_agent_steps))
         self._job_timeout_sec = job_timeout_sec
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self._max_pending_jobs = 32
         self._tasks: set[asyncio.Task[list[MemoryItem]]] = set()
         self._closed = False
 
@@ -270,6 +273,25 @@ class MemoryArchivalService:
             for u in utterances
         )
         if not has_substantive_mic:
+            return None
+        if len(self._tasks) >= self._max_pending_jobs:
+            # R2-P1-07: Never discard substantive episodes when optional LLM extraction queue is full;
+            # durably record the episode into SQLite vault immediately while keeping async LLM tasks bounded.
+            if not self._vault.is_session_deleted(session_id):
+                active_utts = self._vault.filter_non_revoked_utterances(session_id, utterances)
+                if active_utts:
+                    episode_id = f"ep_{session_id}_{topic_epoch}_{uuid.uuid4().hex[:8]}"
+                    self._vault.record_episode(
+                        episode_id=episode_id,
+                        session_id=session_id,
+                        topic_epoch=topic_epoch,
+                        utterances=active_utts,
+                        now_ms=self._clock_ms(),
+                    )
+            self._logger.log(
+                "memory_archival_queue_full",
+                session_id=session_id,
+            )
             return None
 
         snapshot_utts = list(utterances)
@@ -470,6 +492,17 @@ class MemoryArchivalService:
                                         if isinstance(raw_tags, list)
                                         else []
                                     )
+                                    src_uid = str(args.get("source_utterance_id") or "")
+                                    src_utt = utterances_by_id.get(src_uid)
+                                    effective_now_ms = (
+                                        src_utt.capture_wall_ms
+                                        if (
+                                            src_utt is not None
+                                            and src_utt.is_backfill
+                                            and src_utt.capture_wall_ms > 0
+                                        )
+                                        else self._clock_ms()
+                                    )
                                     outcome = await asyncio.to_thread(
                                         self._vault.upsert_from_agent,
                                         session_id=session_id,
@@ -477,10 +510,10 @@ class MemoryArchivalService:
                                         title=str(args.get("title") or ""),
                                         summary=str(args.get("summary") or ""),
                                         tags=tag_list,
-                                        source_utterance_id=str(args.get("source_utterance_id") or ""),
+                                        source_utterance_id=src_uid,
                                         source_quote=str(args.get("source_quote") or ""),
                                         episode_utterances=utterances_by_id,
-                                        now_ms=self._clock_ms(),
+                                        now_ms=effective_now_ms,
                                     )
                                     if outcome.action in ("inserted", "merged") and outcome.item is not None:
                                         saved_items.append(outcome.item)
@@ -569,6 +602,8 @@ class SessionEpisodeCollector:
         self._last_mic_end_ms: int | None = None
         self._last_track: str | None = None
         self._idle_task: asyncio.Task[None] | None = None
+        self._historical_backfill_windows: OrderedDict[int, list[Utterance]] = OrderedDict()
+        self._backfill_idle_task: asyncio.Task[None] | None = None
         self._closed = False
 
     def set_initial_topic_epoch(self, topic_epoch: int) -> None:
@@ -669,14 +704,120 @@ class SessionEpisodeCollector:
             on_memory_saved=self._on_memory_saved,
         )
 
+    def ingest_backfill_utterance(
+        self,
+        utt: Utterance,
+        *,
+        topic_epoch: int,
+        orig_ambient_enabled: bool,
+    ) -> None:
+        """Archive delayed historical-topic or barrier-crossing backfill utterances under their originating topic_epoch."""
+        if self._closed or not orig_ambient_enabled or not utt.is_final or not utt.text.strip():
+            return
+        ep = max(1, topic_epoch)
+        win = self._historical_backfill_windows.get(ep)
+        if win is None:
+            while len(self._historical_backfill_windows) >= 8:
+                oldest_ep, oldest_win = self._historical_backfill_windows.popitem(last=False)
+                if oldest_win:
+                    self._service.submit_episode(
+                        session_id=self._session_id,
+                        topic_epoch=oldest_ep,
+                        reason="historical_backfill_evict",
+                        utterances=list(oldest_win),
+                        profile=self._get_profile(),
+                        on_memory_saved=self._on_memory_saved,
+                    )
+            win = []
+            self._historical_backfill_windows[ep] = win
+        else:
+            self._historical_backfill_windows.move_to_end(ep)
+
+        replaced = False
+        for idx, existing in enumerate(win):
+            if existing.utterance_id == utt.utterance_id:
+                win[idx] = utt
+                replaced = True
+                break
+        if not replaced:
+            win.append(utt)
+            if len(win) > self._max_window:
+                del win[: -self._max_window]
+
+        mic_count = sum(
+            1 for u in win if u.track == "mic" and u.speaker != "media" and not is_trivial_utterance(u.text)
+        )
+        if mic_count >= self._max_mic_batch:
+            self.flush_historical_backfill(topic_epoch=ep, reason="historical_backfill_batch")
+        elif mic_count > 0:
+            self._schedule_backfill_idle_timer()
+
+    def flush_historical_backfill(
+        self,
+        *,
+        topic_epoch: int | None = None,
+        reason: str = "historical_backfill_flush",
+    ) -> asyncio.Task[list[MemoryItem]] | None:
+        last_task: asyncio.Task[list[MemoryItem]] | None = None
+        if topic_epoch is not None:
+            win = self._historical_backfill_windows.pop(topic_epoch, None)
+            if win:
+                last_task = self._service.submit_episode(
+                    session_id=self._session_id,
+                    topic_epoch=topic_epoch,
+                    reason=reason,
+                    utterances=list(win),
+                    profile=self._get_profile(),
+                    on_memory_saved=self._on_memory_saved,
+                )
+        else:
+            items = list(self._historical_backfill_windows.items())
+            self._historical_backfill_windows.clear()
+            for ep, win in items:
+                if win:
+                    last_task = self._service.submit_episode(
+                        session_id=self._session_id,
+                        topic_epoch=ep,
+                        reason=reason,
+                        utterances=list(win),
+                        profile=self._get_profile(),
+                        on_memory_saved=self._on_memory_saved,
+                    )
+        if not self._historical_backfill_windows:
+            self._cancel_backfill_idle_timer()
+        return last_task
+
     def close_and_flush(self, *, reason: str = "session_end") -> asyncio.Task[list[MemoryItem]] | None:
         if self._closed:
             return None
+        hist_task = self.flush_historical_backfill(reason=reason)
         task = self.flush_now(reason=reason)
         self._closed = True
         self._cancel_idle_timer()
+        self._cancel_backfill_idle_timer()
         self._window.clear()
-        return task
+        self._historical_backfill_windows.clear()
+        return task or hist_task
+
+    def _cancel_backfill_idle_timer(self) -> None:
+        t = self._backfill_idle_task
+        self._backfill_idle_task = None
+        if t is not None and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+
+    def _schedule_backfill_idle_timer(self) -> None:
+        self._cancel_backfill_idle_timer()
+        if self._closed or not self._historical_backfill_windows:
+            return
+        self._backfill_idle_task = asyncio.create_task(self._backfill_idle_wait_and_flush())
+
+    async def _backfill_idle_wait_and_flush(self) -> None:
+        try:
+            await asyncio.sleep(min(0.4, self._idle_sec))
+            if not self._closed and self._historical_backfill_windows:
+                self.flush_historical_backfill(reason="historical_backfill_idle")
+        except asyncio.CancelledError:
+            return
 
     def _cancel_idle_timer(self) -> None:
         t = self._idle_task

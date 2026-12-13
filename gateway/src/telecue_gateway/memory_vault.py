@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -296,7 +296,7 @@ class MemoryVault:
         self._lock = threading.RLock()
         self._read_lock = threading.RLock()
         self._mirror_lock = threading.Lock()
-        self._mirror_hashes: dict[str, str] = {}
+        self._mirror_hashes: OrderedDict[str, str] = OrderedDict()
         self._recent_revoked_guards: deque[tuple[str, str, frozenset[str], frozenset[str]]] = deque(maxlen=128)
         if self._db_path != ":memory:":
             Path(self._db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
@@ -412,6 +412,13 @@ class MemoryVault:
                 );
                 CREATE INDEX IF NOT EXISTS idx_insight_cards_cursor ON insight_cards(cursor_seq);
                 CREATE INDEX IF NOT EXISTS idx_insight_cards_session ON insight_cards(session_id);
+
+                CREATE TABLE IF NOT EXISTS speaker_profiles (
+                    profile_id TEXT PRIMARY KEY,
+                    model_id TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
                 """
             )
             generated_vid = f"vault_{uuid.uuid4().hex[:16]}"
@@ -422,6 +429,57 @@ class MemoryVault:
             row = self._conn.execute("SELECT val FROM meta_kv WHERE key = 'vault_id'").fetchone()
             self._vault_id = str(row["val"]) if row is not None else generated_vid
             self._conn.commit()
+
+    def save_speaker_profile(
+        self,
+        *,
+        embedding: list[float],
+        model_id: str,
+        profile_id: str = "owner_default",
+        now_ms: int | None = None,
+    ) -> None:
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        clean_emb = [round(float(x), 6) for x in embedding]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO speaker_profiles(profile_id, model_id, embedding_json, updated_at_ms)
+                VALUES (?, ?, ?, ?)
+                """,
+                (profile_id.strip() or "owner_default", model_id.strip(), json.dumps(clean_emb), ts),
+            )
+            self._conn.commit()
+            self._checkpoint_wal_post_commit_locked()
+
+    def load_speaker_profile(
+        self,
+        *,
+        profile_id: str = "owner_default",
+    ) -> tuple[list[float], str] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT model_id, embedding_json FROM speaker_profiles WHERE profile_id = ?",
+                (profile_id.strip() or "owner_default",),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            raw_list = json.loads(str(row["embedding_json"]))
+            if not isinstance(raw_list, list) or len(raw_list) < 8:
+                return None
+            emb = [float(x) for x in raw_list]
+            return emb, str(row["model_id"])
+        except (ValueError, TypeError):
+            return None
+
+    def clear_speaker_profile(self, *, profile_id: str = "owner_default") -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM speaker_profiles WHERE profile_id = ?",
+                (profile_id.strip() or "owner_default",),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def close(self) -> None:
         with self._read_lock:
@@ -1356,6 +1414,7 @@ class MemoryVault:
                         }
                     )
                     contribs = self._compact_contributions_preserving_sessions(contribs)
+                    monotonic_updated_ms = max(int(row["updated_at_ms"]), ts_ms)
                     item = self._rebuild_and_update_memory_from_contributions_locked(
                         rowid=rowid,
                         memory_id=cand.memory_id,
@@ -1363,7 +1422,7 @@ class MemoryVault:
                         source_track=source_track,
                         trust_level=trust_level,
                         created_at_ms=int(row["created_at_ms"]),
-                        updated_at_ms=ts_ms,
+                        updated_at_ms=monotonic_updated_ms,
                         contributions=contribs,
                         trigger_session_id=session_id,
                     )
@@ -1474,16 +1533,23 @@ class MemoryVault:
         """Consolidate repeated updates from the same session in latest-update chronological order while preserving creator metadata & newest facts (R2-P3 / R3-P1 / R4-P2)."""
         if len(contributions) <= _MAX_CONTRIBUTIONS_PER_MEMORY:
             return contributions
+        # R2-P2-04: Preserve original _first_idx creator metadata, then compact in chronological ts_ms order
+        # so older historical backfill contributions never overwrite newer quotes/facts during compaction!
+        indexed = [
+            (orig_idx, int(c.get("_first_idx", orig_idx)), c)
+            for orig_idx, c in enumerate(contributions)
+        ]
+        indexed.sort(key=lambda item: (int(item[2].get("ts_ms") or 0), item[0]))
         by_sid: dict[str, dict[str, Any]] = {}
         parts_by_sid: dict[str, list[str]] = {}
         order: list[str] = []
-        for idx, c in enumerate(contributions):
+        for _orig_idx, first_idx, c in indexed:
             sid = str(c.get("session_id") or "")
             new_sum = _single_line(str(c.get("summary") or ""), 360)
             if sid not in by_sid:
                 order.append(sid)
                 copied = dict(c)
-                copied["_first_idx"] = int(c.get("_first_idx", idx))
+                copied["_first_idx"] = first_idx
                 copied["source_utterance_ids"] = MemoryVault._extract_contrib_utterance_ids(c)
                 by_sid[sid] = copied
                 existing_parts = [p.strip() for p in new_sum.split("；") if p.strip()]
@@ -1492,6 +1558,7 @@ class MemoryVault:
                 order.remove(sid)
                 order.append(sid)
                 prev = by_sid[sid]
+                prev["_first_idx"] = min(int(prev.get("_first_idx", first_idx)), first_idx)
                 prev_parts = parts_by_sid[sid]
                 for part in [p.strip() for p in new_sum.split("；") if p.strip()]:
                     part_skel = _sign_neutral_skeleton(part)
@@ -1560,10 +1627,20 @@ class MemoryVault:
         )
         primary_title = _single_line(str(creator.get("title") or "第二大脑记忆"), 96)
 
+        # R1-P2-13: Order contributions by capture/upsert timestamp (with insertion index tiebreaker)
+        # so delayed historical backfill merges never overwrite newer facts or newer quotes!
+        chronological_bounded = [
+            c
+            for _idx, c in sorted(
+                enumerate(bounded),
+                key=lambda pair: (int(pair[1].get("ts_ms") or 0), pair[0]),
+            )
+        ]
+
         # P3-4 / R4-P2-1 / R7-P2-2: Build summary preserving latest distinct contributions and replacing older sign variants!
         distinct_recent: list[str] = []
         seen_norm: list[str] = []
-        for c in reversed(bounded):
+        for c in reversed(chronological_bounded):
             s = _single_line(str(c.get("summary") or ""), 360)
             norm_s = _sign_neutral_skeleton(s)
             if s and norm_s and not any(norm_s in prev for prev in seen_norm):
@@ -1581,7 +1658,7 @@ class MemoryVault:
         merged_summary = _single_line("；".join(reversed(chosen)), 480)
 
         merged_tags: list[str] = []
-        for c in reversed(bounded):
+        for c in reversed(chronological_bounded):
             for t in c.get("tags") or []:
                 ct = _single_line(str(t), 28)
                 if ct and ct not in merged_tags:
@@ -1590,7 +1667,7 @@ class MemoryVault:
 
         latest_quote = ""
         latest_quote_utt_id = ""
-        for c in reversed(bounded):
+        for c in reversed(chronological_bounded):
             q = _single_line(str(c.get("source_quote") or ""), 220)
             if q:
                 latest_quote = q
@@ -2171,15 +2248,29 @@ class MemoryVault:
         if self._vault_dir is None:
             return
         with self._mirror_lock:
-            with self._lock:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM memory_items
-                    WHERE status = 'active'
-                    ORDER BY updated_at_ms DESC, cursor_seq DESC
-                    """
-                ).fetchall()
-                active_items = [self._row_to_memory_item(r) for r in rows]
+            # R2-P1-09: Page through the complete active dataset in bounded batches so DB lock stays brief
+            # while NEVER truncating older active memories or deleting valid historical daily Markdown files!
+            active_items: list[MemoryItem] = []
+            last_rowid = 0
+            page_size = 2000
+            while True:
+                with self._lock:
+                    rows = self._conn.execute(
+                        """
+                        SELECT rowid AS _rid, * FROM memory_items
+                        WHERE status = 'active' AND rowid > ?
+                        ORDER BY rowid ASC
+                        LIMIT ?
+                        """,
+                        (last_rowid, page_size),
+                    ).fetchall()
+                if not rows:
+                    break
+                active_items.extend(self._row_to_memory_item(r) for r in rows)
+                last_rowid = int(rows[-1]["_rid"])
+                if len(rows) < page_size:
+                    break
+            active_items.sort(key=lambda m: (m.updated_at_ms, m.cursor_seq), reverse=True)
 
             daily_dir = self._vault_dir / "daily"
             daily_dir.mkdir(parents=True, exist_ok=True)
@@ -2296,9 +2387,13 @@ class MemoryVault:
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
         key = str(effective_target)
         if self._mirror_hashes.get(key) == digest and effective_target.exists():
+            self._mirror_hashes.move_to_end(key)
             return effective_target
         self._atomic_write_text(effective_target, content)
         self._mirror_hashes[key] = digest
+        self._mirror_hashes.move_to_end(key)
+        while len(self._mirror_hashes) > 256:
+            self._mirror_hashes.popitem(last=False)
         return effective_target
 
     @staticmethod

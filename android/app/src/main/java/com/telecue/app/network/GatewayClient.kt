@@ -2,6 +2,7 @@ package com.telecue.app.network
 
 import com.telecue.app.audio.AudioTrackKind
 import com.telecue.app.cue.LiveCue
+import com.telecue.app.data.EncryptedAudioDiskSpool
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -49,6 +51,7 @@ sealed interface GatewayEvent {
         val protocolVersion: Int = 1,
         val streamEpoch: Int = 0,
         val vaultId: String = "",
+        val capabilities: Set<String> = emptySet(),
     ) : GatewayEvent
 
     data class SessionEnded(
@@ -78,9 +81,11 @@ sealed interface GatewayEvent {
         val stability: Double = 1.0,
         val track: String = "mic",
         val speaker: String = "uncertain",
+        val speakerConfidence: Float = 0f,
         val captureStartWallMs: Long = 0L,
         val captureWallMs: Long = 0L,
         val topicEpoch: Int = 0,
+        val isBackfill: Boolean = false,
     ) : GatewayEvent
 
     data class InsightLoading(
@@ -242,6 +247,34 @@ interface GatewayClient {
         ambientAuto = ambientAuto,
     )
 
+    suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+        expectedVaultId: String?,
+        overrideWsUrl: String? = null,
+        ownerVoiceprint: List<Float>? = null,
+        ownerVoiceprintModel: String = "",
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = protocolVersion,
+        topicEpoch = topicEpoch,
+        ambientAuto = ambientAuto,
+        expectedVaultId = expectedVaultId,
+        overrideWsUrl = overrideWsUrl,
+    )
+
     suspend fun sendAudio(pcm16: ByteArray): Boolean
     suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean =
         sendAudio(pcm16)
@@ -252,6 +285,15 @@ interface GatewayClient {
         track: AudioTrackKind = AudioTrackKind.MIC,
         captureWallMs: Long = 0L,
     ): Boolean = sendSequencedAudio(streamEpoch, audioSeq, pcm16)
+
+    suspend fun sendDualTrackAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+        track: AudioTrackKind,
+        captureWallMs: Long,
+        isBackfill: Boolean,
+    ): Boolean = sendDualTrackAudio(streamEpoch, audioSeq, pcm16, track, captureWallMs)
 
     suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int)
     suspend fun triggerAutoCue(
@@ -286,12 +328,15 @@ fun encodeV2AudioFrame(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Byte
     return out
 }
 
+const val TRACK_FLAG_BACKFILL: Int = 0x80
+
 fun encodeV3AudioFrame(
     streamEpoch: Int,
     audioSeq: Long,
     pcm16: ByteArray,
     track: AudioTrackKind = AudioTrackKind.MIC,
     captureWallMs: Long = 0L,
+    isBackfill: Boolean = false,
 ): ByteArray {
     val sampleCount = pcm16.size / 2
     val out = ByteArray(29 + pcm16.size)
@@ -303,7 +348,12 @@ fun encodeV3AudioFrame(
     buf.putInt(streamEpoch.coerceAtLeast(0))
     buf.putLong(audioSeq.coerceAtLeast(0L))
     buf.putInt(sampleCount.coerceAtLeast(0))
-    buf.put(track.wireId)
+    val wireTrackByte = if (isBackfill) {
+        (track.wireId.toInt() or TRACK_FLAG_BACKFILL).toByte()
+    } else {
+        track.wireId
+    }
+    buf.put(wireTrackByte)
     buf.putLong(captureWallMs.coerceAtLeast(0L))
     buf.put(pcm16)
     return out
@@ -319,23 +369,64 @@ data class BufferedAudioChunk(
     val contextVersion: Int = 1,
     val ambientEnabled: Boolean = true,
     val ambientGeneration: Int = 1,
+    val bufferedAtClockMs: Long = 0L,
 )
 
 /**
- * Bounded in-memory PCM buffer preventing OOM during weak mobile networks or elevators.
- * Supports non-destructive peek/remove, audioSeq tracking, and evicted duration accounting (U3).
+ * Bounded PCM buffer preventing OOM during weak mobile networks, tunnels, or elevators.
+ * Supports volatile RAM mode (default 512 KB, or fail-closed fallback when Keystore is unavailable)
+ * and Android Keystore AES-256-GCM encrypted disk spool mode (strict <= 64 MB physical disk cap).
  */
 class BoundedPcmRingBuffer(
-    val maxBytes: Int = 512 * 1024,
+    maxBytes: Int = 512 * 1024,
+    private val diskSpool: EncryptedAudioDiskSpool? = null,
+    private val fallbackRamMaxBytes: Int = 512 * 1024,
 ) {
-    private val queue = ArrayDeque<BufferedAudioChunk>()
+    private data class ChunkEntry(
+        val pcmByteSize: Int,
+        val captureStartMs: Long,
+        val captureEndMs: Long,
+        val audioSeq: Long,
+        val track: AudioTrackKind,
+        val topicEpoch: Int,
+        val contextVersion: Int,
+        val ambientEnabled: Boolean,
+        val ambientGeneration: Int,
+        val bufferedAtClockMs: Long,
+        val ramPcm: ByteArray? = null,
+        val spoolHandle: EncryptedAudioDiskSpool.SpoolRecordHandle? = null,
+    )
+
+    private val configuredMaxBytes: Int = maxBytes
+
+    val usingDiskSpool: Boolean
+        get() = diskSpool?.isAvailable == true
+
+    // R1-P1-5: Resolve effective capacity dynamically so any runtime Keystore/disk-spool failure
+    // immediately clamps plaintext RAM retention to fallbackRamMaxBytes (512 KB)!
+    val maxBytes: Int
+        get() = if (diskSpool != null && !diskSpool.isAvailable) {
+            minOf(configuredMaxBytes, fallbackRamMaxBytes)
+        } else {
+            configuredMaxBytes
+        }
+
+    val diskSpoolBytes: Long
+        get() = if (usingDiskSpool) diskSpool!!.physicalDiskBytes else 0L
+
+    private val queue = ArrayDeque<ChunkEntry>()
+    private var cachedHead: BufferedAudioChunk? = null
+
     var bufferedBytes: Int = 0
         private set
     var droppedChunks: Int = 0
         private set
     var evictedAudioMs: Long = 0L
         private set
+    var corruptedChunks: Int = 0
+        private set
 
+    @Synchronized
     fun enqueue(
         chunk: ByteArray,
         captureStartMs: Long = 0L,
@@ -346,16 +437,80 @@ class BoundedPcmRingBuffer(
         contextVersion: Int = 1,
         ambientEnabled: Boolean = true,
         ambientGeneration: Int = 1,
+        bufferedAtClockMs: Long = 0L,
     ) {
         if (chunk.isEmpty()) return
-        if (chunk.size > maxBytes) {
-            evictedAudioMs += (bufferedBytes + (chunk.size - maxBytes)) / 32L
-            queue.clear()
-            bufferedBytes = 0
+        val currentCap = maxBytes
+        val effectiveChunk = if (chunk.size > currentCap) {
+            evictedAudioMs += (bufferedBytes + (chunk.size - currentCap)) / 32L
+            releaseAllEntriesLocked()
             droppedChunks += 1
+            chunk.copyOfRange(chunk.size - currentCap, chunk.size)
+        } else {
+            chunk
+        }
+
+        if (usingDiskSpool) {
+            val spool = diskSpool!!
+            val wireNeeded = effectiveChunk.size + EncryptedAudioDiskSpool.RECORD_OVERHEAD_BYTES
+            if (wireNeeded.toLong() + 4096L > spool.maxDiskBytes) {
+                droppedChunks += 1
+                evictedAudioMs += effectiveChunk.size / 32L
+                return
+            }
+            while (queue.isNotEmpty() &&
+                (bufferedBytes.toLong() + effectiveChunk.size.toLong() > maxBytes.toLong() ||
+                    spool.wouldExceedCap(wireNeeded, isPrepend = false))
+            ) {
+                evictOldestLocked()
+            }
+            val meta = EncryptedAudioDiskSpool.SpoolRecordMeta(
+                audioSeq = audioSeq,
+                trackWireId = track.wireId,
+                captureStartMs = captureStartMs,
+                captureEndMs = captureEndMs,
+                topicEpoch = topicEpoch,
+                contextVersion = contextVersion,
+                pcmByteSize = effectiveChunk.size,
+            )
+            val handle = spool.writeRecord(effectiveChunk, meta, isPrepend = false)
+            if (handle != null) {
+                queue.addLast(
+                    ChunkEntry(
+                        pcmByteSize = effectiveChunk.size,
+                        captureStartMs = captureStartMs,
+                        captureEndMs = captureEndMs,
+                        audioSeq = audioSeq,
+                        track = track,
+                        topicEpoch = topicEpoch,
+                        contextVersion = contextVersion,
+                        ambientEnabled = ambientEnabled,
+                        ambientGeneration = ambientGeneration,
+                        bufferedAtClockMs = bufferedAtClockMs,
+                        spoolHandle = handle,
+                    ),
+                )
+                bufferedBytes += effectiveChunk.size
+                return
+            }
+            // If writeRecord failed closed at runtime, fall through ONLY if !usingDiskSpool under clamped 512KB RAM cap;
+            // otherwise account drop without leaking above cap.
+            if (usingDiskSpool) {
+                droppedChunks += 1
+                evictedAudioMs += effectiveChunk.size / 32L
+                return
+            }
+        }
+
+        val fallbackCap = maxBytes
+        if (effectiveChunk.size > fallbackCap) {
+            evictedAudioMs += (bufferedBytes + (effectiveChunk.size - fallbackCap)) / 32L
+            releaseAllEntriesLocked()
+            droppedChunks += 1
+            val trimmed = effectiveChunk.copyOfRange(effectiveChunk.size - fallbackCap, effectiveChunk.size)
             queue.addLast(
-                BufferedAudioChunk(
-                    pcm16 = chunk.copyOfRange(chunk.size - maxBytes, chunk.size),
+                ChunkEntry(
+                    pcmByteSize = trimmed.size,
                     captureStartMs = captureStartMs,
                     captureEndMs = captureEndMs,
                     audioSeq = audioSeq,
@@ -364,20 +519,19 @@ class BoundedPcmRingBuffer(
                     contextVersion = contextVersion,
                     ambientEnabled = ambientEnabled,
                     ambientGeneration = ambientGeneration,
+                    bufferedAtClockMs = bufferedAtClockMs,
+                    ramPcm = trimmed,
                 ),
             )
-            bufferedBytes = maxBytes
+            bufferedBytes += trimmed.size
             return
         }
-        while (bufferedBytes + chunk.size > maxBytes && queue.isNotEmpty()) {
-            val evicted = queue.removeFirst()
-            bufferedBytes -= evicted.pcm16.size
-            droppedChunks += 1
-            evictedAudioMs += evicted.pcm16.size / 32L
+        while (bufferedBytes.toLong() + effectiveChunk.size.toLong() > fallbackCap.toLong() && queue.isNotEmpty()) {
+            evictOldestLocked()
         }
         queue.addLast(
-            BufferedAudioChunk(
-                pcm16 = chunk,
+            ChunkEntry(
+                pcmByteSize = effectiveChunk.size,
                 captureStartMs = captureStartMs,
                 captureEndMs = captureEndMs,
                 audioSeq = audioSeq,
@@ -386,39 +540,166 @@ class BoundedPcmRingBuffer(
                 contextVersion = contextVersion,
                 ambientEnabled = ambientEnabled,
                 ambientGeneration = ambientGeneration,
+                bufferedAtClockMs = bufferedAtClockMs,
+                ramPcm = effectiveChunk,
             ),
         )
-        bufferedBytes += chunk.size
+        bufferedBytes += effectiveChunk.size
     }
 
+    @Synchronized
     fun prepend(chunk: BufferedAudioChunk) {
         if (chunk.pcm16.isEmpty()) return
-        if (bufferedBytes + chunk.pcm16.size > maxBytes) {
+        val currentCap = maxBytes
+        if (bufferedBytes.toLong() + chunk.pcm16.size.toLong() > currentCap.toLong()) {
             droppedChunks += 1
             evictedAudioMs += chunk.pcm16.size / 32L
             return
         }
-        queue.addFirst(chunk)
+        if (usingDiskSpool) {
+            val spool = diskSpool!!
+            val wireNeeded = chunk.pcm16.size + EncryptedAudioDiskSpool.RECORD_OVERHEAD_BYTES
+            if (spool.wouldExceedCap(wireNeeded, isPrepend = true)) {
+                droppedChunks += 1
+                evictedAudioMs += chunk.pcm16.size / 32L
+                return
+            }
+            val meta = EncryptedAudioDiskSpool.SpoolRecordMeta(
+                audioSeq = chunk.audioSeq,
+                trackWireId = chunk.track.wireId,
+                captureStartMs = chunk.captureStartMs,
+                captureEndMs = chunk.captureEndMs,
+                topicEpoch = chunk.topicEpoch,
+                contextVersion = chunk.contextVersion,
+                pcmByteSize = chunk.pcm16.size,
+            )
+            val handle = spool.writeRecord(chunk.pcm16, meta, isPrepend = true)
+            if (handle != null) {
+                cachedHead = null
+                queue.addFirst(
+                    ChunkEntry(
+                        pcmByteSize = chunk.pcm16.size,
+                        captureStartMs = chunk.captureStartMs,
+                        captureEndMs = chunk.captureEndMs,
+                        audioSeq = chunk.audioSeq,
+                        track = chunk.track,
+                        topicEpoch = chunk.topicEpoch,
+                        contextVersion = chunk.contextVersion,
+                        ambientEnabled = chunk.ambientEnabled,
+                        ambientGeneration = chunk.ambientGeneration,
+                        bufferedAtClockMs = chunk.bufferedAtClockMs,
+                        spoolHandle = handle,
+                    ),
+                )
+                bufferedBytes += chunk.pcm16.size
+                return
+            }
+            if (usingDiskSpool || bufferedBytes.toLong() + chunk.pcm16.size.toLong() > maxBytes.toLong()) {
+                droppedChunks += 1
+                evictedAudioMs += chunk.pcm16.size / 32L
+                return
+            }
+        }
+        cachedHead = chunk
+        queue.addFirst(
+            ChunkEntry(
+                pcmByteSize = chunk.pcm16.size,
+                captureStartMs = chunk.captureStartMs,
+                captureEndMs = chunk.captureEndMs,
+                audioSeq = chunk.audioSeq,
+                track = chunk.track,
+                topicEpoch = chunk.topicEpoch,
+                contextVersion = chunk.contextVersion,
+                ambientEnabled = chunk.ambientEnabled,
+                ambientGeneration = chunk.ambientGeneration,
+                bufferedAtClockMs = chunk.bufferedAtClockMs,
+                ramPcm = chunk.pcm16,
+            ),
+        )
         bufferedBytes += chunk.pcm16.size
     }
 
-    fun peekFirst(): BufferedAudioChunk? = queue.firstOrNull()
-
-    fun removeFirst(): BufferedAudioChunk? {
-        if (queue.isEmpty()) return null
-        val item = queue.removeFirst()
-        bufferedBytes = maxOf(0, bufferedBytes - item.pcm16.size)
-        return item
+    @Synchronized
+    fun peekFirst(): BufferedAudioChunk? {
+        cachedHead?.let { return it }
+        while (queue.isNotEmpty()) {
+            val head = queue.first()
+            val pcm = materializePcmLocked(head)
+            if (pcm != null) {
+                val built = BufferedAudioChunk(
+                    pcm16 = pcm,
+                    captureStartMs = head.captureStartMs,
+                    captureEndMs = head.captureEndMs,
+                    audioSeq = head.audioSeq,
+                    track = head.track,
+                    topicEpoch = head.topicEpoch,
+                    contextVersion = head.contextVersion,
+                    ambientEnabled = head.ambientEnabled,
+                    ambientGeneration = head.ambientGeneration,
+                    bufferedAtClockMs = head.bufferedAtClockMs,
+                )
+                cachedHead = built
+                return built
+            }
+            // Tampered or unreadable encrypted record on disk: fail closed, account loss, and advance.
+            val bad = queue.removeFirst()
+            bad.spoolHandle?.let { diskSpool?.releaseRecord(it) }
+            bufferedBytes = maxOf(0, bufferedBytes - bad.pcmByteSize)
+            corruptedChunks += 1
+            droppedChunks += 1
+            evictedAudioMs += bad.pcmByteSize / 32L
+        }
+        return null
     }
 
+    @Synchronized
+    fun removeFirst(): BufferedAudioChunk? {
+        val materialized = peekFirst() ?: return null
+        cachedHead = null
+        if (queue.isNotEmpty()) {
+            val removed = queue.removeFirst()
+            removed.spoolHandle?.let { diskSpool?.releaseRecord(it) }
+            bufferedBytes = maxOf(0, bufferedBytes - removed.pcmByteSize)
+        }
+        return materialized
+    }
+
+    @Synchronized
     fun isNotEmpty(): Boolean = queue.isNotEmpty()
 
+    @Synchronized
     fun minTopicMetadata(): Pair<Int, Int>? =
         queue.minByOrNull { it.topicEpoch }?.let { it.topicEpoch to it.contextVersion }
 
+    @Synchronized
     fun clear() {
         queue.clear()
+        cachedHead = null
         bufferedBytes = 0
+        diskSpool?.clear()
+    }
+
+    private fun materializePcmLocked(entry: ChunkEntry): ByteArray? {
+        entry.ramPcm?.let { return it }
+        val handle = entry.spoolHandle ?: return null
+        return diskSpool?.readRecord(handle)
+    }
+
+    private fun evictOldestLocked() {
+        if (queue.isEmpty()) return
+        cachedHead = null
+        val evicted = queue.removeFirst()
+        evicted.spoolHandle?.let { diskSpool?.releaseRecord(it) }
+        bufferedBytes = maxOf(0, bufferedBytes - evicted.pcmByteSize)
+        droppedChunks += 1
+        evictedAudioMs += evicted.pcmByteSize / 32L
+    }
+
+    private fun releaseAllEntriesLocked() {
+        cachedHead = null
+        queue.clear()
+        bufferedBytes = 0
+        diskSpool?.clear()
     }
 }
 
@@ -587,12 +868,90 @@ class OkHttpGatewayClient(
         ambientAuto: Boolean,
         expectedVaultId: String?,
         overrideWsUrl: String?,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = protocolVersion,
+        topicEpoch = topicEpoch,
+        ambientAuto = ambientAuto,
+        expectedVaultId = expectedVaultId,
+        overrideWsUrl = overrideWsUrl,
+        ownerVoiceprint = null,
+        ownerVoiceprintModel = "",
+    )
+
+    override suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+        expectedVaultId: String?,
+        overrideWsUrl: String?,
+        ownerVoiceprint: List<Float>?,
+        ownerVoiceprintModel: String,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
-        val channel = Channel<GatewayEvent>(capacity = Channel.UNLIMITED)
+        // R1-P2-15: Bounded primary event channel + overflow control reserve so non-essential streaming
+        // partials/telemetry never grow unbounded while essential ACKs, finals, and disconnects always survive!
+        val channel = Channel<GatewayEvent>(capacity = 512)
+        val pendingCount = java.util.concurrent.atomic.AtomicInteger(0)
         activeGeneration = generation
         activeChannel = channel
+
+        val disconnectEmitted = AtomicBoolean(false)
+
+        fun emitGuaranteedDisconnect(reason: String, ws: WebSocket? = null) {
+            if (!disconnectEmitted.compareAndSet(false, true)) return
+            isConnected = false
+            ws?.close(1001, reason.take(64))
+            val ev = GatewayEvent.Disconnected(reason)
+            if (channel.trySend(ev).isSuccess) {
+                pendingCount.incrementAndGet()
+                return
+            }
+            // R2-P1-06: Evict stale queued items if saturated at 512 so terminal Disconnected is NEVER dropped!
+            repeat(32) {
+                if (channel.tryReceive().isSuccess) {
+                    pendingCount.decrementAndGet()
+                }
+                if (channel.trySend(ev).isSuccess) {
+                    pendingCount.incrementAndGet()
+                    return
+                }
+            }
+        }
+
+        fun deliverBounded(ev: GatewayEvent, ws: WebSocket? = null) {
+            val isDroppableWhenSaturated = when (ev) {
+                is GatewayEvent.UtteranceReceived -> !ev.isFinal
+                is GatewayEvent.TelemetryReceived -> true
+                is GatewayEvent.CueDelta -> true
+                is GatewayEvent.InsightLoading -> true
+                else -> false
+            }
+            if (isDroppableWhenSaturated && pendingCount.get() >= 384) {
+                return
+            }
+            if (channel.trySend(ev).isSuccess) {
+                pendingCount.incrementAndGet()
+                return
+            }
+            if (!isDroppableWhenSaturated) {
+                // R2-P1-06: Never silently drop essential events (finals/ACKs/SessionEnded) at 512 capacity;
+                // initiate deterministic disconnect + replay recovery!
+                emitGuaranteedDisconnect("event_channel_overflow", ws)
+            }
+        }
 
         val base = (overrideWsUrl?.takeIf { it.isNotBlank() } ?: baseWsUrlProvider()).trim().trimEnd('/')
         val url = "$base/ws/sessions/$sessionId"
@@ -615,9 +974,10 @@ class OkHttpGatewayClient(
             protocolVersion = protocolVersion,
             topicEpoch = topicEpoch,
             ambientAuto = ambientAuto,
+            ownerVoiceprint = ownerVoiceprint,
+            ownerVoiceprintModel = ownerVoiceprintModel,
         )
 
-        val disconnectEmitted = AtomicBoolean(false)
         socket = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
@@ -629,44 +989,40 @@ class OkHttpGatewayClient(
                     socket = webSocket
                     isConnected = true
                     webSocket.send(startPayload)
-                    channel.trySend(GatewayEvent.Connected)
+                    deliverBounded(GatewayEvent.Connected, webSocket)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (activeGeneration != generation) return
-                    parseGatewayMessage(text)?.let { channel.trySend(it) }
+                    parseGatewayMessage(text)?.let { deliverBounded(it, webSocket) }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     if (activeGeneration != generation) return
-                    isConnected = false
                     webSocket.close(code, reason)
-                    if (disconnectEmitted.compareAndSet(false, true)) {
-                        channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closing_$code" }))
-                    }
+                    emitGuaranteedDisconnect(reason.ifBlank { "closing_$code" })
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (activeGeneration != generation) return
-                    isConnected = false
-                    if (disconnectEmitted.compareAndSet(false, true)) {
-                        channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
-                    }
+                    emitGuaranteedDisconnect(reason.ifBlank { "closed_$code" })
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (activeGeneration != generation) return
-                    isConnected = false
-                    if (disconnectEmitted.compareAndSet(false, true)) {
-                        channel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
-                    }
+                    emitGuaranteedDisconnect(t.javaClass.simpleName)
                 }
             },
         )
         return GatewayConnectionHandle(
             sessionId = sessionId,
             generation = generation,
-            events = channel.receiveAsFlow(),
+            events = kotlinx.coroutines.flow.flow {
+                for (ev in channel) {
+                    pendingCount.updateAndGet { cur -> maxOf(0, cur - 1) }
+                    emit(ev)
+                }
+            },
         )
     }
 
@@ -693,10 +1049,26 @@ class OkHttpGatewayClient(
         pcm16: ByteArray,
         track: AudioTrackKind,
         captureWallMs: Long,
+    ): Boolean = sendDualTrackAudio(
+        streamEpoch = streamEpoch,
+        audioSeq = audioSeq,
+        pcm16 = pcm16,
+        track = track,
+        captureWallMs = captureWallMs,
+        isBackfill = false,
+    )
+
+    override suspend fun sendDualTrackAudio(
+        streamEpoch: Int,
+        audioSeq: Long,
+        pcm16: ByteArray,
+        track: AudioTrackKind,
+        captureWallMs: Long,
+        isBackfill: Boolean,
     ): Boolean {
         val ws = socket
         if (!isConnected || ws == null) return false
-        val framed = encodeV3AudioFrame(streamEpoch, audioSeq, pcm16, track, captureWallMs)
+        val framed = encodeV3AudioFrame(streamEpoch, audioSeq, pcm16, track, captureWallMs, isBackfill)
         return ws.send(framed.toByteString())
     }
 
@@ -821,6 +1193,8 @@ class OkHttpGatewayClient(
         protocolVersion: Int = 3,
         topicEpoch: Int = 1,
         ambientAuto: Boolean = true,
+        ownerVoiceprint: List<Float>? = null,
+        ownerVoiceprintModel: String = "",
     ): String {
         val cleanProto = protocolVersion.coerceIn(1, 3)
         val cleanTopicEpoch = topicEpoch.coerceAtLeast(1)
@@ -832,6 +1206,12 @@ class OkHttpGatewayClient(
             if (cleanProto >= 3) {
                 put("topic_epoch", cleanTopicEpoch)
                 put("ambient_auto", ambientAuto)
+                if (!ownerVoiceprint.isNullOrEmpty() && ownerVoiceprint.all { it.isFinite() }) {
+                    put("owner_voiceprint", buildJsonArray { ownerVoiceprint.forEach { add(it) } })
+                    if (ownerVoiceprintModel.isNotBlank()) {
+                        put("owner_voiceprint_model", ownerVoiceprintModel.trim())
+                    }
+                }
             }
             put("profile_revision", maxOf(profileRevision, profile.profileRevision))
             put("seller_profile", buildSellerProfileJsonObject(profile))
@@ -887,6 +1267,10 @@ class OkHttpGatewayClient(
                 protocolVersion = obj["protocol_version"]?.jsonPrimitive?.intOrNull ?: 1,
                 streamEpoch = obj["stream_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
                 vaultId = obj["vault_id"]?.jsonPrimitive?.content.orEmpty(),
+                capabilities = obj["capabilities"]?.jsonArray
+                    ?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull()?.takeIf { s -> s.isNotBlank() } }
+                    ?.toSet()
+                    ?: emptySet(),
             )
             "session_ended" -> GatewayEvent.SessionEnded(
                 sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
@@ -915,9 +1299,11 @@ class OkHttpGatewayClient(
                     stability = u["stability"]?.jsonPrimitive?.doubleOrNull ?: 1.0,
                     track = u["track"]?.jsonPrimitive?.content ?: "mic",
                     speaker = u["speaker"]?.jsonPrimitive?.content ?: "uncertain",
+                    speakerConfidence = u["speaker_confidence"]?.jsonPrimitive?.floatOrNull ?: 0f,
                     captureStartWallMs = u["capture_start_wall_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                     captureWallMs = u["capture_wall_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                     topicEpoch = u["topic_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
+                    isBackfill = u["is_backfill"]?.jsonPrimitive?.booleanOrNull ?: false,
                 )
             }
             "insight_loading" -> GatewayEvent.InsightLoading(

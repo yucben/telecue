@@ -89,16 +89,36 @@ class AndroidAudioInterruptionObserver(
     }
 
     private var telephonyCallback: TelephonyCallback? = null
+    private var modeChangedListener: AudioManager.OnModeChangedListener? = null
     private var recordingRegistered: Boolean = false
+    var modeListenerRegistered: Boolean = false
+        private set
 
     fun start() {
         if (!recordingRegistered) {
             audioManager.registerAudioRecordingCallback(recordingCallback, null)
             recordingRegistered = true
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !modeListenerRegistered) {
+            val listener = AudioManager.OnModeChangedListener { mode ->
+                onSignal(AudioInterruptionSignal.AudioModeChanged(mode))
+            }
+            modeListenerRegistered = runCatching {
+                audioManager.addOnModeChangedListener(context.mainExecutor, listener)
+                modeChangedListener = listener
+                true
+            }.getOrDefault(false)
+        }
         onSignal(AudioInterruptionSignal.AudioModeChanged(audioManager.mode))
         refreshTelephonyRegistration()
     }
+
+    /**
+     * Explicitly samples AudioManager.mode so VoIP call teardown is detected even on pre-API-31 devices
+     * or OEM ROMs where AudioRecordingCallback does not fire after Telecue releases its own AudioRecord (R1-P1-4 / R2-P2-03).
+     * Callers (SessionRuntime) dispatch the returned mode to avoid duplicate state processing.
+     */
+    fun pollCurrentAudioMode(): Int = audioManager.mode
 
     /**
      * Re-attempts TelephonyCallback registration after runtime READ_PHONE_STATE approval.
@@ -115,6 +135,7 @@ class AndroidAudioInterruptionObserver(
                 override fun onCallStateChanged(state: Int) {
                     val active = state != TelephonyManager.CALL_STATE_IDLE
                     onSignal(AudioInterruptionSignal.TelephonyCallActive(active))
+                    onSignal(AudioInterruptionSignal.AudioModeChanged(audioManager.mode))
                 }
             }
             telephonyCallbackRegistered = runCatching {
@@ -129,6 +150,13 @@ class AndroidAudioInterruptionObserver(
         if (recordingRegistered) {
             runCatching { audioManager.unregisterAudioRecordingCallback(recordingCallback) }
             recordingRegistered = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && modeListenerRegistered) {
+            modeChangedListener?.let { listener ->
+                runCatching { audioManager.removeOnModeChangedListener(listener) }
+            }
+            modeChangedListener = null
+            modeListenerRegistered = false
         }
         val tm = telephonyManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && tm != null) {

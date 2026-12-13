@@ -2,6 +2,7 @@ package com.telecue.app
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
 import com.telecue.app.audio.AndroidAudioInterruptionObserver
 import com.telecue.app.audio.AndroidListeningServiceController
 import com.telecue.app.audio.AudioCaptureConfig
@@ -11,10 +12,13 @@ import com.telecue.app.audio.TelecueNotificationHelper
 import com.telecue.app.audio.VadConfig
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
+import com.telecue.app.data.EncryptedAudioDiskSpool
 import com.telecue.app.data.SecureTokenStore
 import com.telecue.app.data.SellerProfileRepository
 import com.telecue.app.data.db.TelecueDatabase
+import com.telecue.app.domain.PauseReason
 import com.telecue.app.domain.SessionStatus
+import com.telecue.app.network.BoundedPcmRingBuffer
 import com.telecue.app.network.OkHttpGatewayClient
 import com.telecue.app.network.SecondBrainInsightCard
 import com.telecue.app.review.DailyMemoryRepository
@@ -23,8 +27,11 @@ import com.telecue.app.review.SellerReviewRepository
 import com.telecue.app.review.SharedPrefsMemorySyncCursorStore
 import com.telecue.app.session.SessionController
 import com.telecue.app.session.SessionRuntime
+import com.telecue.app.shadow.OnDeviceVoiceprintExtractor
 import com.telecue.app.shadow.OwnerVoiceprintEnroller
 import com.telecue.app.shadow.ShadowModeCoordinator
+import java.io.File
+import java.util.Collections
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -133,8 +140,17 @@ class TelecueAppContainer(private val appContext: Context) {
     private val inboxJson = Json { ignoreUnknownKeys = true }
     private val startupInsightInbox: List<SecondBrainInsightCard> = loadPersistedInsightInbox()
     private val startupInsightCardIds: Set<String> = startupInsightInbox.map { it.cardId }.toSet()
-    private val sessionPinnedWsUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val sessionPinnedWsUrls: MutableMap<String, String> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+                size > MAX_PINNED_SESSION_URLS
+        },
+    )
     private val endpointEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    val serviceController: AndroidListeningServiceController = AndroidListeningServiceController(appContext)
+    val audioDiskSpool: EncryptedAudioDiskSpool = EncryptedAudioDiskSpool(
+        spoolDir = File(appContext.noBackupFilesDir, "offline_audio_spool_v3"),
+    )
 
     val sessionController: SessionController = SessionController(
         audioSource = audioSource,
@@ -148,6 +164,10 @@ class TelecueAppContainer(private val appContext: Context) {
             config = VadConfig(speechThreshold = 0.30f, postSpeechFrames = 13),
         ),
         cueArbiter = CueArbiter(),
+        pcmBuffer = BoundedPcmRingBuffer(
+            maxBytes = 64 * 1024 * 1024,
+            diskSpool = audioDiskSpool,
+        ),
         computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },
         onSpeechSegmentCaptured = { _, segment ->
@@ -215,14 +235,58 @@ class TelecueAppContainer(private val appContext: Context) {
                 }
             }
         },
+        ageClockMs = { SystemClock.elapsedRealtime() },
+        ownerVoiceprintProvider = {
+            // R2-P1-04: Strictly bind saved voiceprint transmission to exact enrolled HTTP + WS origins
+            // AND a verified non-empty vault_id so changing WS URL or unresolved vault never leaks biometrics.
+            val boundHttp = prefs.getString(KEY_VOICEPRINT_ORIGIN_HTTP, "")?.trim()?.trimEnd('/').orEmpty()
+            val boundWs = prefs.getString(KEY_VOICEPRINT_ORIGIN_WS, "")?.trim()?.trimEnd('/').orEmpty()
+            val boundVault = prefs.getString(KEY_VOICEPRINT_VAULT_ID, "")?.trim().orEmpty()
+            val cfg = _endpointConfig.value
+            val currentHttp = cfg.httpUrl.trim().trimEnd('/')
+            val currentWs = cfg.wsUrl.trim().trimEnd('/')
+            val currentVault = syncCursorStore.getVaultId().trim()
+            val originsMatch = boundHttp.isNotEmpty() &&
+                boundWs.isNotEmpty() &&
+                boundHttp == currentHttp &&
+                boundWs == currentWs
+            val vaultMatches = boundVault.isNotEmpty() &&
+                currentVault.isNotEmpty() &&
+                boundVault == currentVault
+            if (!originsMatch || !vaultMatches) {
+                null
+            } else {
+                val emb = profileRepository.loadVoiceprintEmbedding()
+                if (!emb.isNullOrEmpty()) {
+                    val modelId = if (emb.size == 40) {
+                        OnDeviceVoiceprintExtractor.MODEL_LOGMEL_PROSODY_V3
+                    } else {
+                        OnDeviceVoiceprintExtractor.MODEL_SPECTRAL_V1
+                    }
+                    emb to modelId
+                } else {
+                    null
+                }
+            }
+        },
+        onAmbientSnoozeExpired = {
+            val snap = sessionController.uiState.value.session
+            if (snap.status == SessionStatus.ACTIVE) {
+                serviceController.syncNotificationState(
+                    statusText = "手机麦常驻监听中 · 15 分钟静音结束已自动恢复思考",
+                    ambientMuted = false,
+                )
+            }
+        },
     )
 
     val sessionRuntime: SessionRuntime = SessionRuntime(
         sessionController = sessionController,
-        serviceController = AndroidListeningServiceController(appContext),
+        serviceController = serviceController,
         runtimeScope = appScope,
         stopEnrollmentLocked = { stopEnrollmentLocked() },
         onBeforeCaptureStart = { refreshInterruptionObserverAfterPermissions() },
+        pollAudioModeOnPaused = { interruptionObserver.pollCurrentAudioMode() },
     )
 
     val interruptionObserver: AndroidAudioInterruptionObserver = AndroidAudioInterruptionObserver(
@@ -238,7 +302,9 @@ class TelecueAppContainer(private val appContext: Context) {
     val micOwner: MicOwner
         get() = sessionRuntime.micOwner
 
-    private val enroller = OwnerVoiceprintEnroller()
+    private val enroller = OwnerVoiceprintEnroller(
+        modelVersion = OnDeviceVoiceprintExtractor.MODEL_LOGMEL_PROSODY_V3,
+    )
     private var enrollmentJob: Job? = null
     private val _enrollmentState = MutableStateFlow(EnrollmentUiState())
     val enrollmentState: StateFlow<EnrollmentUiState> = _enrollmentState.asStateFlow()
@@ -485,6 +551,61 @@ class TelecueAppContainer(private val appContext: Context) {
 
     suspend fun pauseExclusiveSession() = sessionRuntime.pauseSession()
 
+    fun handleNotificationQuickPause() {
+        appScope.launch {
+            pauseExclusiveSession()
+        }
+    }
+
+    fun handleNotificationQuickSnooze15m(durationMs: Long = 15 * 60_000L) {
+        appScope.launch {
+            sessionController.snoozeAmbientFor(durationMs)
+            val snap = sessionController.uiState.value.session
+            if (snap.status == SessionStatus.ACTIVE) {
+                serviceController.syncNotificationState(
+                    statusText = "手机麦监听中 · 常驻思考已静音 15 分钟",
+                    ambientMuted = true,
+                )
+            } else if (snap.status == SessionStatus.PAUSED && snap.pauseReason == PauseReason.SYSTEM_INTERRUPTED) {
+                serviceController.syncNotificationState(
+                    statusText = "通话/语音占用已暂停 · 常驻思考已静音 15 分钟",
+                    ambientMuted = true,
+                )
+            }
+        }
+    }
+
+    fun handleNotificationQuickUnsnooze() {
+        appScope.launch {
+            sessionController.clearAmbientSnoozeAndUnmute()
+            val snap = sessionController.uiState.value.session
+            if (snap.status == SessionStatus.ACTIVE) {
+                serviceController.syncNotificationState(
+                    statusText = "手机麦常驻监听中 · 主动思考已恢复",
+                    ambientMuted = false,
+                )
+            } else if (snap.status == SessionStatus.PAUSED && snap.pauseReason == PauseReason.SYSTEM_INTERRUPTED) {
+                serviceController.syncNotificationState(
+                    statusText = "通话/语音占用已暂停 · 主动思考已恢复",
+                    ambientMuted = false,
+                )
+            }
+        }
+    }
+
+    suspend fun toggleAmbientModeFromUi(enabled: Boolean) {
+        sessionController.setAmbientAutoEnabled(enabled)
+        val snap = sessionController.uiState.value.session
+        if (snap.status == SessionStatus.ACTIVE) {
+            val text = if (enabled) {
+                "手机麦常驻监听中 · 主动思考开启中"
+            } else {
+                "手机麦监听中 · 常驻思考已静音"
+            }
+            serviceController.syncNotificationState(statusText = text, ambientMuted = !enabled)
+        }
+    }
+
     suspend fun endExclusiveSession() {
         val endingSid = sessionController.uiState.value.session.sessionId
         val endingCfg = _endpointConfig.value
@@ -594,13 +715,60 @@ class TelecueAppContainer(private val appContext: Context) {
                             if (enroller.isReady) {
                                 val embedding = enroller.finalizeEmbedding()
                                 if (embedding != null) {
+                                    // R2-P1-04: Invalidate previous origin/vault binding BEFORE persisting new embedding
+                                    // and fence async enrollment completions with monotonic enrollmentSyncGen!
+                                    val syncGen = enrollmentSyncGen.incrementAndGet()
+                                    prefs.edit()
+                                        .remove(KEY_VOICEPRINT_ORIGIN_HTTP)
+                                        .remove(KEY_VOICEPRINT_ORIGIN_WS)
+                                        .remove(KEY_VOICEPRINT_VAULT_ID)
+                                        .apply()
                                     profileRepository.saveVoiceprintEmbedding(embedding)
+                                    val enrollCfg = _endpointConfig.value
+                                    val cleanHttp = enrollCfg.httpUrl.trim().trimEnd('/')
+                                    val cleanWs = enrollCfg.wsUrl.trim().trimEnd('/')
+                                    val expectedVid = syncCursorStore.getVaultId().ifBlank { null }
                                     _enrollmentState.value = EnrollmentUiState(
                                         enrolling = false,
                                         progressFraction = 1f,
                                         enrolled = true,
-                                        statusMessage = "本地声纹录入成功（原声已销毁）",
+                                        statusMessage = "本地声纹已保存（正在同步 40 维特征向量到当前网关…）",
                                     )
+                                    appScope.launch {
+                                        val syncedVid = reviewApi.pinnedTo(enrollCfg.httpUrl, enrollCfg.authToken, expectedVid)
+                                            .enrollSpeakerVoiceprintReturningVaultId(
+                                                embedding = embedding,
+                                                modelId = OnDeviceVoiceprintExtractor.MODEL_LOGMEL_PROSODY_V3,
+                                            )
+                                        if (enrollmentSyncGen.get() != syncGen) {
+                                            return@launch
+                                        }
+                                        if (!syncedVid.isNullOrBlank()) {
+                                            prefs.edit()
+                                                .putString(KEY_VOICEPRINT_ORIGIN_HTTP, cleanHttp)
+                                                .putString(KEY_VOICEPRINT_ORIGIN_WS, cleanWs)
+                                                .putString(KEY_VOICEPRINT_VAULT_ID, syncedVid)
+                                                .apply()
+                                            _enrollmentState.value = EnrollmentUiState(
+                                                enrolling = false,
+                                                progressFraction = 1f,
+                                                enrolled = true,
+                                                statusMessage = "本地声纹已录入并同步至当前网关（仅存特征向量，原声已销毁）",
+                                            )
+                                        } else {
+                                            prefs.edit()
+                                                .remove(KEY_VOICEPRINT_ORIGIN_HTTP)
+                                                .remove(KEY_VOICEPRINT_ORIGIN_WS)
+                                                .remove(KEY_VOICEPRINT_VAULT_ID)
+                                                .apply()
+                                            _enrollmentState.value = EnrollmentUiState(
+                                                enrolling = false,
+                                                progressFraction = 1f,
+                                                enrolled = true,
+                                                statusMessage = "本地声纹已保存（仅设备端生效，网关离线或未授权，原声已销毁）",
+                                            )
+                                        }
+                                    }
                                 } else {
                                     _enrollmentState.value = EnrollmentUiState(
                                         enrolling = false,
@@ -720,10 +888,15 @@ class TelecueAppContainer(private val appContext: Context) {
         }
 
     companion object {
+        private val enrollmentSyncGen = java.util.concurrent.atomic.AtomicLong(0L)
         private const val KEY_WS_URL = "gateway_ws_url"
         private const val KEY_HTTP_URL = "gateway_http_url"
         private const val KEY_AUTH_TOKEN = "gateway_auth_token"
         private const val KEY_INSIGHT_INBOX_JSON = "second_brain_insight_inbox_v2"
+        private const val KEY_VOICEPRINT_ORIGIN_HTTP = "voiceprint_origin_http"
+        private const val KEY_VOICEPRINT_ORIGIN_WS = "voiceprint_origin_ws"
+        private const val KEY_VOICEPRINT_VAULT_ID = "voiceprint_vault_id"
+        private const val MAX_PINNED_SESSION_URLS = 256
     }
 }
 
