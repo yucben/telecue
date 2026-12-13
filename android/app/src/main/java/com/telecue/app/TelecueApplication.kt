@@ -6,6 +6,8 @@ import com.telecue.app.audio.AndroidAudioInterruptionObserver
 import com.telecue.app.audio.AndroidListeningServiceController
 import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.BuiltInMicAudioStreamSource
+import com.telecue.app.audio.RmsEnergySpeechDetector
+import com.telecue.app.audio.VadConfig
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueArbiter
 import com.telecue.app.data.SecureTokenStore
@@ -111,7 +113,10 @@ class TelecueAppContainer(private val appContext: Context) {
         utteranceDao = database.utteranceDao(),
         cueDao = database.cueDao(),
         sellerProfileRepository = profileRepository,
-        vadSegmenter = VadSegmenter(),
+        vadSegmenter = VadSegmenter(
+            detector = RmsEnergySpeechDetector(normalizationFloor = 500f),
+            config = VadConfig(speechThreshold = 0.30f),
+        ),
         cueArbiter = CueArbiter(),
         computeDispatcher = computeDispatcher,
         onSessionReset = { shadowCoordinator.resetForNewSession() },

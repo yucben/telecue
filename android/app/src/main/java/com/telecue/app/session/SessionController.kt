@@ -55,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import kotlin.math.sqrt
 
 data class TelemetryScratch(
     var utteranceEndMs: Long? = null,
@@ -89,6 +90,10 @@ data class LiveSessionUiState(
     val recoveredPausedSessionId: String? = null,
     val autoGateMode: AutoGateMode = AutoGateMode.SHADOW,
     val assistedSuggestion: AssistedSuggestion? = null,
+    val micLevel: Float = 0f,
+    val uploadedAudioChunks: Long = 0L,
+    val liveTranscriptLines: List<String> = emptyList(),
+    val livePartialText: String? = null,
     val lastError: String? = null,
 )
 
@@ -128,6 +133,8 @@ class SessionController(
     private val pendingAsrFinalByUtterance = mutableMapOf<String, Long>()
     private val transmittedIntervals = ArrayDeque<TransmittedInterval>()
     private var lastCaptureEndMs: Long? = null
+    private var lastMicLevelEmitMs: Long = 0L
+    private var uploadedAudioChunkCount: Long = 0L
     private var sessionDroppedChunksStart: Int = 0
     private var sessionEvictedMsStart: Long = 0L
     private var sessionDroppedFramesStart: Long = 0L
@@ -424,6 +431,7 @@ class SessionController(
         _uiState.value = _uiState.value.copy(
             captureState = CapturePipelineState.STOPPED,
             powerMode = PowerMode.QUIET,
+            micLevel = 0f,
         )
         persistSessionState(updated)
     }
@@ -791,6 +799,8 @@ class SessionController(
         pendingAsrFinalByUtterance.clear()
         transmittedIntervals.clear()
         lastCaptureEndMs = null
+        lastMicLevelEmitMs = 0L
+        uploadedAudioChunkCount = 0L
         needsReconnectOnResume = false
         sessionEndedSignal = null
         onSessionReset?.invoke()
@@ -847,20 +857,25 @@ class SessionController(
                 if (_uiState.value.session.status != SessionStatus.ACTIVE) return@collect
                 // Atomic handoff: run VAD in NonCancellable and deposit emitted Audio chunks immediately
                 // into drainedVadAudioQueue so cancellation mid-frame never silently discards PCM (P0-10).
-                val events = withContext(computeDispatcher + NonCancellable) {
+                val (events, frameLevel) = withContext(computeDispatcher + NonCancellable) {
                     val emitted = vadSegmenter.feedStreaming(frame)
                     for (ev in emitted) {
                         if (ev is SpeechEvent.Audio) {
                             drainedVadAudioQueue.add(ev)
                         }
                     }
-                    emitted
+                    emitted to computeNormalizedMicLevel(frame.pcm16)
                 }
+                val nowFrameMs = clockMs()
                 val dropped = audioSource.droppedFrameCount
-                if (dropped != _uiState.value.droppedAudioFrames) {
-                    _uiState.value = _uiState.value.copy(droppedAudioFrames = dropped)
+                if (dropped != _uiState.value.droppedAudioFrames || (nowFrameMs - lastMicLevelEmitMs) >= 120L) {
+                    lastMicLevelEmitMs = nowFrameMs
+                    _uiState.value = _uiState.value.copy(
+                        droppedAudioFrames = dropped,
+                        micLevel = frameLevel,
+                    )
                 }
-                updatePowerMode(clockMs(), speechDetected = events.isNotEmpty())
+                updatePowerMode(nowFrameMs, speechDetected = events.isNotEmpty())
                 for (ev in events) {
                     when (ev) {
                         is SpeechEvent.Started -> {
@@ -919,6 +934,8 @@ class SessionController(
         val streamEnd = streamStart + durationMs
         connectionTransmittedStreamMs = streamEnd
         lastCaptureEndMs = captureEndMs
+        uploadedAudioChunkCount += 1L
+        _uiState.value = _uiState.value.copy(uploadedAudioChunks = uploadedAudioChunkCount)
         transmittedIntervals.addLast(TransmittedInterval(streamStart, streamEnd, captureEndMs))
         while (transmittedIntervals.size > 128) {
             transmittedIntervals.removeFirst()
@@ -1152,17 +1169,36 @@ class SessionController(
                     withContext(computeDispatcher) {
                         onUtterancePersisted?.invoke(shadowEntity)
                     }
-                    _uiState.value = _uiState.value.copy(lastUtteranceId = event.utteranceId)
-                } else if (event.stability >= 0.5) {
-                    // Track stable in-flight partial so manual rescue binds to current live speech (U1).
-                    utteranceTelemetryById.putIfAbsent(
-                        event.utteranceId,
-                        UtteranceTelemetry(
-                            captureEndMs = lookupCaptureEndMs(event.startMs, event.endMs),
-                            asrFinalMs = null,
-                        ),
+                    val trimmed = event.text.trim()
+                    val updatedLines = if (trimmed.isNotEmpty()) {
+                        (_uiState.value.liveTranscriptLines + trimmed).takeLast(8)
+                    } else {
+                        _uiState.value.liveTranscriptLines
+                    }
+                    _uiState.value = _uiState.value.copy(
+                        lastUtteranceId = event.utteranceId,
+                        liveTranscriptLines = updatedLines,
+                        livePartialText = null,
+                        lastError = null,
                     )
-                    _uiState.value = _uiState.value.copy(lastUtteranceId = event.utteranceId)
+                } else {
+                    val partialTrimmed = event.text.trim().ifEmpty { null }
+                    if (event.stability >= 0.5) {
+                        // Track stable in-flight partial so manual rescue binds to current live speech (U1).
+                        utteranceTelemetryById.putIfAbsent(
+                            event.utteranceId,
+                            UtteranceTelemetry(
+                                captureEndMs = lookupCaptureEndMs(event.startMs, event.endMs),
+                                asrFinalMs = null,
+                            ),
+                        )
+                        _uiState.value = _uiState.value.copy(
+                            lastUtteranceId = event.utteranceId,
+                            livePartialText = partialTrimmed,
+                        )
+                    } else if (partialTrimmed != null) {
+                        _uiState.value = _uiState.value.copy(livePartialText = partialTrimmed)
+                    }
                 }
             }
             is GatewayEvent.TelemetryReceived -> {
@@ -1185,7 +1221,15 @@ class SessionController(
             }
             is GatewayEvent.CueCancelled -> {
                 cueArbiter.onCueCancelled(event.traceId)
-                _uiState.value = _uiState.value.copy(cueSlot = cueArbiter.slotState)
+                val hint = when (event.reason) {
+                    "no_transcript_yet", "empty_transcript" -> "暂未识别到对话内容，请先说话后再点「帮我想」"
+                    "deadline_exceeded" -> "提词超时已取消，请稍后重试"
+                    else -> null
+                }
+                _uiState.value = _uiState.value.copy(
+                    cueSlot = cueArbiter.slotState,
+                    lastError = hint ?: _uiState.value.lastError,
+                )
             }
             is GatewayEvent.CueFinal -> {
                 // Reject any Cue generated against an obsolete commercial SellerProfile revision (P0-03).
@@ -1242,6 +1286,20 @@ class SessionController(
                 openScopedConnection(scope, sessionId, contextVersion)
             }
         }
+    }
+
+    private fun computeNormalizedMicLevel(pcm16: ByteArray): Float {
+        if (pcm16.size < 2) return 0f
+        var sumSq = 0.0
+        val sampleCount = pcm16.size / 2
+        for (i in 0 until sampleCount) {
+            val lo = pcm16[i * 2].toInt() and 0xFF
+            val hi = pcm16[i * 2 + 1].toInt()
+            val sample = (hi shl 8) or lo
+            sumSq += sample.toDouble() * sample.toDouble()
+        }
+        val rms = sqrt(sumSq / sampleCount)
+        return (rms / 1500.0).toFloat().coerceIn(0f, 1f)
     }
 
     private suspend fun persistSessionState(

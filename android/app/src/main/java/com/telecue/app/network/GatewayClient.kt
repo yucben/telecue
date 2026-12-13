@@ -321,24 +321,27 @@ class OkHttpGatewayClient(
         )
 
         val disconnectEmitted = AtomicBoolean(false)
-        lateinit var createdSocket: WebSocket
-        createdSocket = httpClient.newWebSocket(
+        socket = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (socket !== webSocket || activeGeneration != generation) return
+                    if (activeGeneration != generation) {
+                        webSocket.close(1000, "stale_generation")
+                        return
+                    }
+                    socket = webSocket
                     isConnected = true
                     webSocket.send(startPayload)
                     channel.trySend(GatewayEvent.Connected)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (socket !== webSocket || activeGeneration != generation) return
+                    if (activeGeneration != generation) return
                     parseGatewayMessage(text)?.let { channel.trySend(it) }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    if (socket !== webSocket || activeGeneration != generation) return
+                    if (activeGeneration != generation) return
                     isConnected = false
                     webSocket.close(code, reason)
                     if (disconnectEmitted.compareAndSet(false, true)) {
@@ -347,7 +350,7 @@ class OkHttpGatewayClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (socket !== webSocket || activeGeneration != generation) return
+                    if (activeGeneration != generation) return
                     isConnected = false
                     if (disconnectEmitted.compareAndSet(false, true)) {
                         channel.trySend(GatewayEvent.Disconnected(reason.ifBlank { "closed_$code" }))
@@ -355,7 +358,7 @@ class OkHttpGatewayClient(
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (socket !== webSocket || activeGeneration != generation) return
+                    if (activeGeneration != generation) return
                     isConnected = false
                     if (disconnectEmitted.compareAndSet(false, true)) {
                         channel.trySend(GatewayEvent.Disconnected(t.javaClass.simpleName))
@@ -363,7 +366,6 @@ class OkHttpGatewayClient(
                 }
             },
         )
-        socket = createdSocket
         return GatewayConnectionHandle(
             sessionId = sessionId,
             generation = generation,

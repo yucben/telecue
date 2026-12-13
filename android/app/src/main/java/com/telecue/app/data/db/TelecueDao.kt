@@ -170,6 +170,9 @@ interface MemoryFactDao {
     @Query("SELECT * FROM memory_facts WHERE scopeId = :scopeId ORDER BY createdAtMs DESC")
     suspend fun listForScope(scopeId: String): List<MemoryFactEntity>
 
+    @Query("SELECT * FROM memory_facts WHERE scopeId = :scopeId ORDER BY createdAtMs DESC LIMIT 50")
+    fun observeForScope(scopeId: String): Flow<List<MemoryFactEntity>>
+
     @Query("SELECT * FROM memory_facts WHERE sessionId = :sessionId ORDER BY createdAtMs DESC")
     suspend fun listForSession(sessionId: String): List<MemoryFactEntity>
 

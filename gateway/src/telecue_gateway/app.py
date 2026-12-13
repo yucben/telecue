@@ -21,13 +21,19 @@ from telecue_gateway.deep_pipeline import (
 )
 from telecue_gateway.domain import (
     CueGenerationRequest,
+    DeepAssistRequest,
+    DeepAssistResponse,
+    KnowledgeNoteRequest,
+    KnowledgeNoteResponse,
     LatencyTelemetry,
     SellerProfile,
     Utterance,
 )
 from telecue_gateway.fast_cue import FastCueConfig, FastCueCoordinator
+from telecue_gateway.policy import validate_cue_commercial_safety
 from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
 from telecue_gateway.privacy import PrivacySafeLogger
+from telecue_gateway.prompts import build_deep_assist_messages, build_knowledge_note_messages
 from telecue_gateway.protocol import DecodedAudioFrame, parse_binary_audio_frame
 from telecue_gateway.review import (
     MarkdownExportRequest,
@@ -142,6 +148,174 @@ def create_app(
         markdown = render_review_markdown(review, session_title=payload.session_title)
         safe_logger.log("seller_review_exported", session_id=session_id)
         return {"session_id": session_id, "markdown": markdown}
+
+    async def _complete_structured_json(messages: list[dict[str, str]]) -> tuple[dict[str, Any] | None, str]:
+        raw_text: str | None = None
+        channel = "fallback"
+        if slow_summary_provider is not None and not breaker.is_open:
+            try:
+                raw_text = await asyncio.wait_for(
+                    slow_summary_provider.synthesize_review_json(messages),
+                    timeout=18.0,
+                )
+                breaker.record_success()
+                channel = "slow"
+            except Exception:
+                breaker.record_failure()
+                raw_text = None
+        if raw_text is None and hasattr(llm_provider, "complete_json"):
+            try:
+                raw_text = await asyncio.wait_for(
+                    llm_provider.complete_json(messages, max_tokens=700),  # type: ignore[attr-defined]
+                    timeout=10.0,
+                )
+                channel = "fast"
+            except Exception:
+                raw_text = None
+        if not raw_text:
+            return None, "fallback"
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+            cleaned = "\n".join(lines).strip()
+        try:
+            parsed = json.loads(cleaned)
+            return (parsed if isinstance(parsed, dict) else None), channel
+        except json.JSONDecodeError:
+            return None, "fallback"
+
+    @app.post("/api/v1/sessions/{session_id}/deep-assist", response_model=DeepAssistResponse)
+    async def deep_assist(
+        session_id: str,
+        payload: DeepAssistRequest,
+        authorization: str | None = Header(default=None),
+    ) -> DeepAssistResponse:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        utterances_text = "\n".join(
+            f"[{u.speaker}] {u.text.strip()}"
+            for u in payload.recent_utterances[-16:]
+            if u.text.strip()
+        )
+        if not utterances_text:
+            return DeepAssistResponse(
+                session_id=session_id,
+                headline="暂无足够的语音上下文",
+                concept_breakdown="请先让麦克风或耳机内录采集几句对话或播报内容，再点击深挖解答。",
+                key_points=[],
+                suggested_reply="",
+                channel="fallback",
+            )
+        messages = build_deep_assist_messages(
+            utterances_text=utterances_text,
+            profile=payload.seller_profile,
+            current_cue_lines=payload.current_cue_lines,
+            focus_question=payload.focus_question,
+        )
+        parsed, channel = await _complete_structured_json(messages)
+        if parsed is None:
+            excerpt = payload.recent_utterances[-1].text.strip()[:80]
+            return DeepAssistResponse(
+                session_id=session_id,
+                headline="深度通道暂不可用，已保留当前语境要点",
+                concept_breakdown=f"最近内容聚焦于：{excerpt}",
+                key_points=[
+                    "先直接复述你已确认的核心事实与背景判断",
+                    "涉及未确认的价格、折扣或交期，约定会后书面确认",
+                ],
+                suggested_reply="这块的核心逻辑我先同步结论，具体参数和排期我会后核对完发你。",
+                channel="fallback",
+            )
+        headline = str(parsed.get("headline") or "核心判断").strip()[:120]
+        breakdown = str(parsed.get("concept_breakdown") or "").strip()[:500]
+        raw_points = parsed.get("key_points")
+        key_points = (
+            [str(p).strip()[:160] for p in raw_points if str(p).strip()][:4]
+            if isinstance(raw_points, list)
+            else []
+        )
+        raw_reply = str(parsed.get("suggested_reply") or "").strip()[:240]
+        if raw_reply:
+            policy_res = validate_cue_commercial_safety(
+                [raw_reply],
+                profile=payload.seller_profile,
+                now_ms=int(time.time() * 1000),
+            )
+            safe_reply = " ".join(policy_res.safe_lines) if policy_res.downgraded else raw_reply
+        else:
+            safe_reply = ""
+        safe_logger.log("deep_assist_completed", session_id=session_id, channel=channel)
+        return DeepAssistResponse(
+            session_id=session_id,
+            headline=headline,
+            concept_breakdown=breakdown,
+            key_points=key_points,
+            suggested_reply=safe_reply,
+            channel=channel,
+        )
+
+    @app.post("/api/v1/sessions/{session_id}/knowledge-note", response_model=KnowledgeNoteResponse)
+    async def capture_knowledge_note(
+        session_id: str,
+        payload: KnowledgeNoteRequest,
+        authorization: str | None = Header(default=None),
+    ) -> KnowledgeNoteResponse:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        recent_texts = [u.text.strip() for u in payload.recent_utterances[-16:] if u.text.strip()]
+        utterances_text = "\n".join(recent_texts)
+        joined_excerpt = " ".join(recent_texts[-4:])[:140]
+        if not utterances_text:
+            return KnowledgeNoteResponse(
+                session_id=session_id,
+                title="空白摘录",
+                summary="当前还没有可记录的转写内容，请先收听几句话再点「记为知识」。",
+                key_points=[],
+                tags=["待补充"],
+                source_excerpt="",
+                channel="fallback",
+            )
+        messages = build_knowledge_note_messages(
+            utterances_text=utterances_text,
+            profile=payload.seller_profile,
+            user_hint=payload.user_hint,
+        )
+        parsed, channel = await _complete_structured_json(messages)
+        if parsed is None:
+            return KnowledgeNoteResponse(
+                session_id=session_id,
+                title=f"知识摘录：{joined_excerpt[:16]}",
+                summary=joined_excerpt,
+                key_points=recent_texts[-3:],
+                tags=["实时摘录"],
+                source_excerpt=joined_excerpt,
+                channel="fallback",
+            )
+        title = str(parsed.get("title") or f"知识摘录：{joined_excerpt[:16]}").strip()[:80]
+        summary = str(parsed.get("summary") or joined_excerpt).strip()[:300]
+        raw_points = parsed.get("key_points")
+        key_points = (
+            [str(p).strip()[:160] for p in raw_points if str(p).strip()][:5]
+            if isinstance(raw_points, list)
+            else []
+        )
+        raw_tags = parsed.get("tags")
+        tags = (
+            [str(t).strip()[:24] for t in raw_tags if str(t).strip()][:4]
+            if isinstance(raw_tags, list)
+            else ["知识卡片"]
+        )
+        source_excerpt = str(parsed.get("source_excerpt") or joined_excerpt).strip()[:180]
+        safe_logger.log("knowledge_note_captured", session_id=session_id, channel=channel)
+        return KnowledgeNoteResponse(
+            session_id=session_id,
+            title=title,
+            summary=summary,
+            key_points=key_points,
+            tags=tags,
+            source_excerpt=source_excerpt,
+            channel=channel,
+        )
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:

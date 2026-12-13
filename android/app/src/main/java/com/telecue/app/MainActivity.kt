@@ -1,8 +1,12 @@
 package com.telecue.app
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -12,10 +16,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,16 +46,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.telecue.app.audio.AndroidAudioInterruptionObserver
+import com.telecue.app.audio.InternalAudioProjectionBridge
 import com.telecue.app.audio.TelecueListeningService
+import com.telecue.app.cue.CueSlotState
 import com.telecue.app.data.db.CueEntity
+import com.telecue.app.data.db.MemoryFactEntity
+import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.domain.CueFeedback
 import com.telecue.app.domain.PauseReason
+import com.telecue.app.domain.PowerMode
 import com.telecue.app.domain.SellerProfile
 import com.telecue.app.domain.SessionState
 import com.telecue.app.domain.SessionStatus
+import com.telecue.app.review.DeepAssistResult
 import com.telecue.app.review.SessionReviewData
 import com.telecue.app.review.renderSellerReviewMarkdown
+import java.util.UUID
 import com.telecue.app.ui.GlanceableCueSection
 import com.telecue.app.ui.SellerReviewScreen
 import com.telecue.app.ui.theme.AccentAmber
@@ -82,6 +96,15 @@ class MainActivity : ComponentActivity() {
         pendingAfterPermission = null
     }
 
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            TelecueListeningService.enablePlaybackCapture(this, result.resultCode, data)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         container = (application as TelecueApplication).container
@@ -92,8 +115,21 @@ class MainActivity : ComponentActivity() {
                 TelecueShellScreen(
                     container = container,
                     onEnsurePermissions = { action -> runWithAudioPermissions(action) },
+                    onRequestPlaybackCapture = { requestInternalAudioCapture() },
                 )
             }
+        }
+    }
+
+    private fun requestInternalAudioCapture() {
+        runWithAudioPermissions {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: return@runWithAudioPermissions
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mpm.createScreenCaptureIntent()
+            }
+            mediaProjectionLauncher.launch(intent)
         }
     }
 
@@ -122,20 +158,28 @@ class MainActivity : ComponentActivity() {
 fun TelecueShellScreen(
     container: TelecueAppContainer,
     onEnsurePermissions: (() -> Unit) -> Unit,
+    onRequestPlaybackCapture: () -> Unit,
 ) {
     val context = LocalContext.current
     val uiScope = rememberCoroutineScope()
     val liveUi by container.sessionController.uiState.collectAsState()
+    val playbackCaptureActive by InternalAudioProjectionBridge.isActiveFlow.collectAsState()
     val endpointCfg by container.endpointConfig.collectAsState()
     val enrollment by container.enrollmentState.collectAsState()
     val sessions by container.database.sessionDao().observeAll().collectAsState(initial = emptyList())
+    val knowledgeNotes by container.database.memoryFactDao().observeForScope("knowledge_note").collectAsState(initial = emptyList())
 
     var activeTab by remember { mutableStateOf(TelecueTab.LIVE) }
+    var showKnowledgeSubTab by remember { mutableStateOf(false) }
     var sellerProfile by remember { mutableStateOf(SellerProfile()) }
     var lastApprovedTopicForUndo by remember { mutableStateOf<String?>(null) }
     var selectedReviewSessionId by remember { mutableStateOf<String?>(null) }
     var reviewData by remember { mutableStateOf<SessionReviewData?>(null) }
     var dismissedCues by remember { mutableStateOf<List<CueEntity>>(emptyList()) }
+    var deepAssistLoading by remember { mutableStateOf(false) }
+    var deepAssistResult by remember { mutableStateOf<DeepAssistResult?>(null) }
+    var noteSaving by remember { mutableStateOf(false) }
+    var noteBanner by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         sellerProfile = container.profileRepository.loadOrDefault()
@@ -210,147 +254,485 @@ fun TelecueShellScreen(
 
             when (activeTab) {
                 TelecueTab.LIVE -> {
-                    SessionControlsBar(
-                        state = liveUi.session,
-                        canManuallyResume = liveUi.canManuallyResume,
-                        onStart = {
-                            onEnsurePermissions {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SessionControlsBar(
+                            state = liveUi.session,
+                            canManuallyResume = liveUi.canManuallyResume,
+                            onStart = {
+                                onEnsurePermissions {
+                                    container.appScope.launch {
+                                        container.startExclusiveSession()
+                                    }
+                                }
+                            },
+                            onPause = {
                                 container.appScope.launch {
-                                    container.startExclusiveSession()
+                                    container.pauseExclusiveSession()
+                                }
+                            },
+                            onResume = {
+                                onEnsurePermissions {
+                                    container.appScope.launch {
+                                        container.resumeExclusiveSession()
+                                    }
+                                }
+                            },
+                            onEnd = {
+                                val endedId = liveUi.session.sessionId
+                                container.appScope.launch {
+                                    container.endExclusiveSession()
+                                    selectedReviewSessionId = endedId
+                                    activeTab = TelecueTab.REVIEW
+                                }
+                            },
+                        )
+                        if (playbackCaptureActive) {
+                            Button(
+                                onClick = { TelecueListeningService.disablePlaybackCapture(context) },
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentCyan,
+                                    contentColor = AmoledBlack,
+                                ),
+                            ) {
+                                Text("耳机内录已开启 · 混音收听中（点此关闭）")
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onRequestPlaybackCapture() },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("开启耳机内录（戴耳机听抖音/播客/会议）")
+                            }
+                        }
+                        Text(
+                            text = "说明：系统弹「屏幕共享/投射」仅用于 Android 抓取耳机内音频，不录屏、不传任何画面。",
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                        )
+                        GlanceableCueSection(
+                            slotState = liveUi.cueSlot,
+                            canTriggerRescue = liveUi.session.status == SessionStatus.ACTIVE,
+                            onManualRescue = {
+                                container.appScope.launch {
+                                    container.sessionController.triggerManualRescue()
+                                }
+                            },
+                            onSwipeDismiss = {
+                                container.appScope.launch {
+                                    container.sessionController.dismissActiveCue("swiped_left")
+                                }
+                            },
+                            onToggleBookmark = {
+                                container.appScope.launch {
+                                    container.sessionController.toggleActiveBookmark()
+                                }
+                            },
+                            onFeedback = { fb: CueFeedback ->
+                                container.appScope.launch {
+                                    container.sessionController.setActiveFeedback(fb)
+                                }
+                            },
+                            onCueDisplayed = { cueId ->
+                                container.appScope.launch {
+                                    container.sessionController.markCueRendered(cueId)
+                                }
+                            },
+                            onAdvanceTopic = {
+                                container.appScope.launch {
+                                    container.sessionController.advanceTopicContext()
+                                }
+                            },
+                            assistedSuggestion = liveUi.assistedSuggestion,
+                            onExpandAssisted = {
+                                container.appScope.launch {
+                                    container.sessionController.expandAssistedSuggestion()
+                                }
+                            },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "ad_hoc"
+                                    uiScope.launch {
+                                        deepAssistLoading = true
+                                        val dbUtts = container.database.utteranceDao().listForSession(sid)
+                                        val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
+                                            liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
+                                                UtteranceEntity(
+                                                    utteranceId = "live_$idx",
+                                                    sessionId = sid,
+                                                    text = txt,
+                                                    speakerRole = "UNCERTAIN",
+                                                    startMs = idx * 1000L,
+                                                    endMs = (idx + 1) * 1000L,
+                                                    isFinal = true,
+                                                )
+                                            }
+                                        } else {
+                                            dbUtts
+                                        }
+                                        val cueLines = when (val s = liveUi.cueSlot) {
+                                            is CueSlotState.Showing -> listOfNotNull(s.cue.line1, s.cue.line2)
+                                            else -> emptyList()
+                                        }
+                                        deepAssistResult = container.reviewApi.fetchDeepAssist(
+                                            sessionId = sid,
+                                            utterances = fallbackUtts,
+                                            profile = sellerProfile,
+                                            currentCueLines = cueLines,
+                                        ) ?: DeepAssistResult(
+                                            headline = "未能获取深度解答",
+                                            conceptBreakdown = "请确认网关在线且已转写出几句内容后再试。",
+                                            keyPoints = emptyList(),
+                                            suggestedReply = "",
+                                            channel = "fallback",
+                                        )
+                                        deepAssistLoading = false
+                                    }
+                                },
+                                enabled = !deepAssistLoading,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (deepAssistLoading) "深挖中…" else "深度展开（慢脑）")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "knowledge_inbox"
+                                    uiScope.launch {
+                                        noteSaving = true
+                                        noteBanner = null
+                                        val dbUtts = container.database.utteranceDao().listForSession(sid)
+                                        val fallbackUtts = if (dbUtts.isEmpty() && liveUi.liveTranscriptLines.isNotEmpty()) {
+                                            liveUi.liveTranscriptLines.mapIndexed { idx, txt ->
+                                                UtteranceEntity(
+                                                    utteranceId = "live_$idx",
+                                                    sessionId = sid,
+                                                    text = txt,
+                                                    speakerRole = "UNCERTAIN",
+                                                    startMs = idx * 1000L,
+                                                    endMs = (idx + 1) * 1000L,
+                                                    isFinal = true,
+                                                )
+                                            }
+                                        } else {
+                                            dbUtts
+                                        }
+                                        val note = container.reviewApi.captureKnowledgeNote(
+                                            sessionId = sid,
+                                            utterances = fallbackUtts,
+                                            profile = sellerProfile,
+                                        )
+                                        if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
+                                            val formatted = buildString {
+                                                append("【").append(note.title).append("】\n")
+                                                append(note.summary)
+                                                if (note.keyPoints.isNotEmpty()) {
+                                                    append("\n")
+                                                    note.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
+                                                }
+                                                if (note.tags.isNotEmpty()) {
+                                                    append("#").append(note.tags.joinToString(" #"))
+                                                }
+                                            }.trim()
+                                            container.database.memoryFactDao().upsert(
+                                                MemoryFactEntity(
+                                                    factId = "kn_${UUID.randomUUID().toString().take(8)}",
+                                                    sessionId = sid,
+                                                    scopeId = "knowledge_note",
+                                                    summary = formatted,
+                                                    trustLevel = "knowledge_card",
+                                                    sourceRefsJson = note.sourceExcerpt,
+                                                    ownerApproved = true,
+                                                    createdAtMs = System.currentTimeMillis(),
+                                                ),
+                                            )
+                                            noteBanner = "已保存知识卡片：${note.title}（可在「复盘」页查看）"
+                                        } else {
+                                            noteBanner = "暂无足够转写内容，请先收听几句再点「记为知识」"
+                                        }
+                                        noteSaving = false
+                                    }
+                                },
+                                enabled = !noteSaving,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (noteSaving) "提炼中…" else "记为知识")
+                            }
+                        }
+                        noteBanner?.let { banner ->
+                            Text(
+                                text = banner,
+                                color = AccentAmber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        deepAssistResult?.let { deep ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceElevated, RoundedCornerShape(14.dp))
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "深度解答 · ${deep.channel}",
+                                        color = AccentAmber,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    OutlinedButton(onClick = { deepAssistResult = null }) {
+                                        Text("收起", fontSize = 12.sp)
+                                    }
+                                }
+                                Text(
+                                    text = deep.headline,
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (deep.conceptBreakdown.isNotBlank()) {
+                                    Text(
+                                        text = deep.conceptBreakdown,
+                                        color = TextMuted,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                                deep.keyPoints.forEach { pt ->
+                                    Text(
+                                        text = "• $pt",
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                                if (deep.suggestedReply.isNotBlank()) {
+                                    Text(
+                                        text = "可直接说：${deep.suggestedReply}",
+                                        color = AccentCyan,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
                                 }
                             }
-                        },
-                        onPause = {
-                            container.appScope.launch {
-                                container.pauseExclusiveSession()
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SurfaceElevated, RoundedCornerShape(14.dp))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                val voiceLabel = when {
+                                    liveUi.session.status != SessionStatus.ACTIVE -> "收音待命"
+                                    liveUi.powerMode == PowerMode.ACTIVE_SPEECH -> "正在收音"
+                                    else -> "监听静音"
+                                }
+                                Text(
+                                    text = "实时听写 · $voiceLabel",
+                                    color = AccentCyan,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "已上传 ${liveUi.uploadedAudioChunks} 段",
+                                    color = TextMuted,
+                                    fontSize = 12.sp,
+                                )
                             }
-                        },
-                        onResume = {
-                            onEnsurePermissions {
-                                container.appScope.launch {
-                                    container.resumeExclusiveSession()
+                            LinearProgressIndicator(
+                                progress = { liveUi.micLevel.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp),
+                                color = AccentCyan,
+                                trackColor = AmoledBlack,
+                            )
+                            if (liveUi.liveTranscriptLines.isEmpty() && liveUi.livePartialText == null) {
+                                Text(
+                                    text = if (liveUi.session.status == SessionStatus.ACTIVE) {
+                                        "正在监听，请对着手机说话（停顿约 1 秒后出字）…"
+                                    } else {
+                                        "点击「开始监听」后，这里会实时显示语音转写。"
+                                    },
+                                    color = TextMuted,
+                                    fontSize = 13.sp,
+                                )
+                            } else {
+                                liveUi.liveTranscriptLines.takeLast(6).forEach { line ->
+                                    Text(
+                                        text = line,
+                                        color = TextPrimary,
+                                        fontSize = 14.sp,
+                                    )
+                                }
+                                liveUi.livePartialText?.let { partial ->
+                                    Text(
+                                        text = partial,
+                                        color = AccentCyan,
+                                        fontSize = 14.sp,
+                                    )
                                 }
                             }
-                        },
-                        onEnd = {
-                            val endedId = liveUi.session.sessionId
-                            container.appScope.launch {
-                                container.endExclusiveSession()
-                                selectedReviewSessionId = endedId
-                                activeTab = TelecueTab.REVIEW
-                            }
-                        },
-                    )
-                    GlanceableCueSection(
-                        slotState = liveUi.cueSlot,
-                        canTriggerRescue = liveUi.session.status == SessionStatus.ACTIVE,
-                        onManualRescue = {
-                            container.appScope.launch {
-                                container.sessionController.triggerManualRescue()
-                            }
-                        },
-                        onSwipeDismiss = {
-                            container.appScope.launch {
-                                container.sessionController.dismissActiveCue("swiped_left")
-                            }
-                        },
-                        onToggleBookmark = {
-                            container.appScope.launch {
-                                container.sessionController.toggleActiveBookmark()
-                            }
-                        },
-                        onFeedback = { fb: CueFeedback ->
-                            container.appScope.launch {
-                                container.sessionController.setActiveFeedback(fb)
-                            }
-                        },
-                        onCueDisplayed = { cueId ->
-                            container.appScope.launch {
-                                container.sessionController.markCueRendered(cueId)
-                            }
-                        },
-                        onAdvanceTopic = {
-                            container.appScope.launch {
-                                container.sessionController.advanceTopicContext()
-                            }
-                        },
-                        assistedSuggestion = liveUi.assistedSuggestion,
-                        onExpandAssisted = {
-                            container.appScope.launch {
-                                container.sessionController.expandAssistedSuggestion()
-                            }
-                        },
-                    )
-                    Text(
-                        text = "商业事实护栏：${sellerProfile.pricingBoundaries.firstOrNull() ?: "未配置"}",
-                        color = TextMuted,
-                        fontSize = 13.sp,
-                    )
+                        }
+                        Text(
+                            text = "商业事实护栏：${sellerProfile.pricingBoundaries.firstOrNull() ?: "未配置"}",
+                            color = TextMuted,
+                            fontSize = 13.sp,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                 }
                 TelecueTab.REVIEW -> {
                     val activeReview = reviewData
-                    if (activeReview == null) {
-                        Text(
-                            text = "尚未产生可复盘的 Session，请先在「实时」页开始并结束一次会话。",
-                            color = TextMuted,
-                            fontSize = 14.sp,
-                        )
-                    } else {
-                        SellerReviewScreen(
-                            review = activeReview,
-                            dismissedCues = dismissedCues,
-                            canUndoProfileUpdate = lastApprovedTopicForUndo != null,
-                            onCommitmentDecision = { id, status ->
-                                uiScope.launch {
-                                    reviewData = container.reviewRepository.updateCommitmentStatus(
-                                        activeReview.sessionId,
-                                        id,
-                                        status,
-                                    )
-                                }
-                            },
-                            onApproveDismissedCue = { cue ->
-                                uiScope.launch {
-                                    val addedTopic = container.reviewRepository.approveDismissedCueIntoProfile(
-                                        cue.cueId,
-                                        cue.topicKey,
-                                    )
-                                    if (addedTopic != null) {
-                                        lastApprovedTopicForUndo = addedTopic
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { showKnowledgeSubTab = false },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (!showKnowledgeSubTab) "• 会话复盘" else "会话复盘")
+                            }
+                            OutlinedButton(
+                                onClick = { showKnowledgeSubTab = true },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    if (showKnowledgeSubTab) {
+                                        "• 知识卡片 (${knowledgeNotes.size})"
+                                    } else {
+                                        "知识卡片 (${knowledgeNotes.size})"
+                                    },
+                                )
+                            }
+                        }
+                        if (showKnowledgeSubTab) {
+                            if (knowledgeNotes.isEmpty()) {
+                                Text(
+                                    text = "还没有知识卡片。听抖音、播客或开会时，在「实时」页点「记为知识」即可自动提炼保存。",
+                                    color = TextMuted,
+                                    fontSize = 14.sp,
+                                )
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    knowledgeNotes.forEach { note ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(SurfaceElevated, RoundedCornerShape(12.dp))
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = note.summary,
+                                                color = TextPrimary,
+                                                fontSize = 14.sp,
+                                            )
+                                            if (note.sourceRefsJson.isNotBlank()) {
+                                                Text(
+                                                    text = "原文摘录：${note.sourceRefsJson}",
+                                                    color = TextMuted,
+                                                    fontSize = 12.sp,
+                                                )
+                                            }
+                                        }
                                     }
-                                    sellerProfile = container.profileRepository.loadOrDefault()
-                                    dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(
-                                        activeReview.sessionId,
-                                    )
                                 }
-                            },
-                            onSkipDismissedCue = { cue ->
-                                uiScope.launch {
-                                    container.reviewRepository.skipDismissedCue(cue.cueId)
-                                    dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(
-                                        activeReview.sessionId,
-                                    )
-                                }
-                            },
-                            onUndoProfileUpdate = {
-                                val topicToUndo = lastApprovedTopicForUndo ?: return@SellerReviewScreen
-                                uiScope.launch {
-                                    container.reviewRepository.undoApprovedTopic(topicToUndo)
-                                    lastApprovedTopicForUndo = null
-                                    sellerProfile = container.profileRepository.loadOrDefault()
-                                }
-                            },
-                            onExportMarkdown = {
-                                val md = renderSellerReviewMarkdown(activeReview, "Session ${activeReview.sessionId}")
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, md)
-                                }
-                                runCatching {
-                                    context.startActivity(Intent.createChooser(shareIntent, "分享 Telecue 复盘"))
-                                }
-                            },
-                        )
+                            }
+                        } else if (activeReview == null) {
+                            Text(
+                                text = "尚未产生可复盘的 Session，请先在「实时」页开始并结束一次会话。",
+                                color = TextMuted,
+                                fontSize = 14.sp,
+                            )
+                        } else {
+                            SellerReviewScreen(
+                                review = activeReview,
+                                dismissedCues = dismissedCues,
+                                canUndoProfileUpdate = lastApprovedTopicForUndo != null,
+                                onCommitmentDecision = { id, status ->
+                                    uiScope.launch {
+                                        reviewData = container.reviewRepository.updateCommitmentStatus(
+                                            activeReview.sessionId,
+                                            id,
+                                            status,
+                                        )
+                                    }
+                                },
+                                onApproveDismissedCue = { cue ->
+                                    uiScope.launch {
+                                        val addedTopic = container.reviewRepository.approveDismissedCueIntoProfile(
+                                            cue.cueId,
+                                            cue.topicKey,
+                                        )
+                                        if (addedTopic != null) {
+                                            lastApprovedTopicForUndo = addedTopic
+                                        }
+                                        sellerProfile = container.profileRepository.loadOrDefault()
+                                        dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(
+                                            activeReview.sessionId,
+                                        )
+                                    }
+                                },
+                                onSkipDismissedCue = { cue ->
+                                    uiScope.launch {
+                                        container.reviewRepository.skipDismissedCue(cue.cueId)
+                                        dismissedCues = container.reviewRepository.listUnreviewedDismissedCues(
+                                            activeReview.sessionId,
+                                        )
+                                    }
+                                },
+                                onUndoProfileUpdate = {
+                                    val topicToUndo = lastApprovedTopicForUndo ?: return@SellerReviewScreen
+                                    uiScope.launch {
+                                        container.reviewRepository.undoApprovedTopic(topicToUndo)
+                                        lastApprovedTopicForUndo = null
+                                        sellerProfile = container.profileRepository.loadOrDefault()
+                                    }
+                                },
+                                onExportMarkdown = {
+                                    val md = renderSellerReviewMarkdown(activeReview, "Session ${activeReview.sessionId}")
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, md)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "分享 Telecue 复盘"))
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
                 TelecueTab.PROFILE -> {
@@ -525,6 +907,11 @@ private fun SellerProfileAndGatewayEditor(
         }
 
         Text("FastAPI Gateway 连接配置", color = AccentCyan, fontWeight = FontWeight.Bold)
+        Text(
+            text = "USB 直连用 ws://127.0.0.1:8000；拔线出门用 Tailscale 推荐 wss://你的电脑名.ts.net（Debug 包也支持 ws://100.x.x.x:8000）。",
+            color = TextMuted,
+            fontSize = 12.sp,
+        )
         OutlinedTextField(
             value = wsUrl,
             onValueChange = { wsUrl = it },

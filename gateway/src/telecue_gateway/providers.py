@@ -502,6 +502,56 @@ def normalize_transcriptions_url(base_or_endpoint: str) -> str:
     return f"{url}/audio/transcriptions"
 
 
+def _pcm16_rms(pcm: bytes) -> float:
+    """Compute RMS amplitude of 16-bit little-endian mono PCM bytes."""
+    sample_count = len(pcm) // 2
+    if sample_count <= 0:
+        return 0.0
+    total = 0.0
+    for idx in range(0, sample_count * 2, 2):
+        sample = int.from_bytes(pcm[idx : idx + 2], byteorder="little", signed=True)
+        total += sample * sample
+    return (total / sample_count) ** 0.5
+
+
+def _find_smart_split_offset(
+    pcm: bytes,
+    min_bytes: int,
+    max_bytes: int,
+    bytes_per_ms: float,
+    pause_rms_threshold: float = 350.0,
+) -> int | None:
+    """Find a low-energy pause split point between min_bytes and max_bytes to avoid chopping words."""
+    buf_len = len(pcm)
+    if buf_len < min_bytes:
+        return None
+    window = max(int(bytes_per_ms * 100), 2) & ~1
+    step = max(int(bytes_per_ms * 50), 2) & ~1
+    # Check if the boundary right at min_bytes is already quiet (preserves exact fixed splits for silence/tests).
+    edge_start = max(0, (min_bytes - window) & ~1)
+    if _pcm16_rms(pcm[edge_start:min_bytes]) <= pause_rms_threshold:
+        return min_bytes & ~1
+
+    # Scan forward from min_bytes up to min(buf_len, max_bytes) for a natural speech pause.
+    limit = min(buf_len, max_bytes) & ~1
+    best_offset = limit
+    best_rms = float("inf")
+    pos = max(min_bytes, window) & ~1
+    while pos <= limit:
+        win_rms = _pcm16_rms(pcm[pos - window : pos])
+        if win_rms <= pause_rms_threshold:
+            return pos
+        if win_rms < best_rms:
+            best_rms = win_rms
+            best_offset = pos
+        pos += step
+
+    # Only force-split at the quietest valley once max_bytes is reached.
+    if buf_len >= max_bytes:
+        return max(min_bytes & ~1, best_offset & ~1)
+    return None
+
+
 class OpenAITranscriptionsAsrStream:
     """Chunked HTTP ASR stream backed by OpenAI-compatible POST /v1/audio/transcriptions."""
 
@@ -513,6 +563,7 @@ class OpenAITranscriptionsAsrStream:
         session_id: str,
         sample_rate_hz: int = 16000,
         chunk_ms: int = 2000,
+        idle_flush_ms: int = 650,
         language: str = "zh",
         timeout_sec: float = 12.0,
         http_client: httpx.AsyncClient | None = None,
@@ -525,7 +576,11 @@ class OpenAITranscriptionsAsrStream:
         self._sample_rate_hz = sample_rate_hz
         self._bytes_per_ms = (sample_rate_hz * 2) / 1000.0
         self._chunk_bytes = max(int(self._bytes_per_ms * 400), int(self._bytes_per_ms * chunk_ms))
+        self._max_chunk_bytes = max(self._chunk_bytes * 2, self._chunk_bytes + int(self._bytes_per_ms * 500))
+        self._idle_flush_sec = max(0.0, idle_flush_ms / 1000.0)
+        self._min_idle_flush_bytes = max(int(self._bytes_per_ms * 250), 2)
         self._language = language.strip()
+        self._last_transcript_tail = ""
         self._timeout_sec = timeout_sec
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
@@ -539,6 +594,7 @@ class OpenAITranscriptionsAsrStream:
         self._chunk_queue: asyncio.Queue[tuple[bytes, int, int, int] | None] = asyncio.Queue(maxsize=16)
         self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
+        self._idle_flush_task: asyncio.Task[None] | None = None
         self._worker_failed = False
         self._closed = False
 
@@ -575,6 +631,8 @@ class OpenAITranscriptionsAsrStream:
                 data: dict[str, str] = {"model": self._model}
                 if self._language:
                     data["language"] = self._language
+                if self._last_transcript_tail:
+                    data["prompt"] = self._last_transcript_tail[-80:]
                 try:
                     resp = await self._client().post(
                         self._endpoint_url,
@@ -625,6 +683,7 @@ class OpenAITranscriptionsAsrStream:
                         )
                     continue
                 self._seq += 1
+                self._last_transcript_tail = (self._last_transcript_tail + text)[-120:]
                 await self._event_queue.put(
                     AsrEvent(
                         utterance_id=f"utt_{self._session_id}_{self._stream_id}_{self._seq}",
@@ -655,11 +714,40 @@ class OpenAITranscriptionsAsrStream:
             except asyncio.QueueFull:
                 await asyncio.sleep(0.01)
 
+    def _cancel_idle_flush_timer(self) -> None:
+        task = self._idle_flush_task
+        self._idle_flush_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_idle_flush_timer(self) -> None:
+        self._cancel_idle_flush_timer()
+        if self._closed or self._idle_flush_sec <= 0.0 or len(self._buffer) < self._min_idle_flush_bytes:
+            return
+        self._idle_flush_task = asyncio.create_task(self._idle_flush_after_delay())
+
+    async def _idle_flush_after_delay(self) -> None:
+        try:
+            await asyncio.sleep(self._idle_flush_sec)
+            if self._closed or self._worker_failed or len(self._buffer) < self._min_idle_flush_bytes:
+                return
+            chunk = bytes(self._buffer)
+            self._buffer.clear()
+            start_ms = self._buffer_start_ms
+            end_ms = max(start_ms, int(self._total_bytes / self._bytes_per_ms))
+            self._buffer_start_ms = end_ms
+            await self._enqueue_chunk_safe((chunk, start_ms, end_ms, self._buffer_max_seq))
+        except asyncio.CancelledError:
+            return
+        except ProviderRequestError:
+            return
+
     async def send_audio(self, pcm_bytes: bytes, *, audio_seq: int = 0) -> None:
         if self._closed or not pcm_bytes:
             return
         if self._worker_failed or (self._worker_task is not None and self._worker_task.done()):
             raise ProviderRequestError("HTTP ASR worker already failed")
+        self._cancel_idle_flush_timer()
         if not self._buffer:
             self._buffer_start_ms = int(self._total_bytes / self._bytes_per_ms)
         self._buffer.extend(pcm_bytes)
@@ -667,8 +755,16 @@ class OpenAITranscriptionsAsrStream:
         if audio_seq > self._buffer_max_seq:
             self._buffer_max_seq = audio_seq
         while len(self._buffer) >= self._chunk_bytes:
-            chunk = bytes(self._buffer[: self._chunk_bytes])
-            del self._buffer[: self._chunk_bytes]
+            split_at = _find_smart_split_offset(
+                self._buffer,
+                min_bytes=self._chunk_bytes,
+                max_bytes=self._max_chunk_bytes,
+                bytes_per_ms=self._bytes_per_ms,
+            )
+            if split_at is None or split_at <= 0:
+                break
+            chunk = bytes(self._buffer[:split_at])
+            del self._buffer[:split_at]
             chunk_dur_ms = int(len(chunk) / self._bytes_per_ms)
             start_ms = self._buffer_start_ms
             end_ms = start_ms + chunk_dur_ms
@@ -676,10 +772,13 @@ class OpenAITranscriptionsAsrStream:
             # Only attribute the highest sequence to the chunk that finishes draining the buffer.
             seq_for_chunk = self._buffer_max_seq if len(self._buffer) == 0 else max(0, self._buffer_max_seq - 1)
             await self._enqueue_chunk_safe((chunk, start_ms, end_ms, seq_for_chunk))
+        if len(self._buffer) >= self._min_idle_flush_bytes:
+            self._schedule_idle_flush_timer()
 
     async def finish(self) -> None:
         if self._closed:
             return
+        self._cancel_idle_flush_timer()
         # Never silently discard short trailing audio (P0-06): transcribe any non-empty tail.
         if len(self._buffer) > 0:
             chunk = bytes(self._buffer)
@@ -701,6 +800,7 @@ class OpenAITranscriptionsAsrStream:
 
     async def close(self) -> None:
         self._closed = True
+        self._cancel_idle_flush_timer()
         if self._worker_task and not self._worker_task.done():
             self._worker_task.cancel()
             try:
@@ -721,6 +821,7 @@ class OpenAITranscriptionsAsrProvider:
         api_key: str,
         model: str,
         chunk_ms: int = 2000,
+        idle_flush_ms: int = 650,
         language: str = "zh",
         http_client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -729,6 +830,7 @@ class OpenAITranscriptionsAsrProvider:
         self._api_key = api_key.strip()
         self._model = model
         self._chunk_ms = chunk_ms
+        self._idle_flush_ms = idle_flush_ms
         self._language = language
         self._http_client = http_client
         self._transport = transport
@@ -743,6 +845,7 @@ class OpenAITranscriptionsAsrProvider:
             session_id=session_id,
             sample_rate_hz=sample_rate_hz,
             chunk_ms=self._chunk_ms,
+            idle_flush_ms=self._idle_flush_ms,
             language=self._language,
             http_client=self._http_client,
             transport=self._transport,

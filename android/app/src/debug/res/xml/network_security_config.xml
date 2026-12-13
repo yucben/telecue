@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Debug builds allow Tailscale (100.x) and LAN cleartext WebSocket/HTTP for local dev. Release enforces wss:// via src/main. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

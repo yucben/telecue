@@ -97,3 +97,31 @@ async def test_openai_transcriptions_asr_surfaces_http_error() -> None:
         async for _ in stream.events():
             pass
     await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_openai_transcriptions_asr_idle_flushes_short_utterance_without_finish() -> None:
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "短句实时出字"})
+
+    provider = OpenAITranscriptionsAsrProvider(
+        http_url="http://127.0.0.1:3425/v1",
+        api_key="test-key",
+        model="workbuddy/workbuddy-transcribe",
+        chunk_ms=2000,
+        idle_flush_ms=60,
+        transport=httpx.MockTransport(handler),
+    )
+    stream = await provider.open_stream(session_id="sess_http_idle", sample_rate_hz=16000)
+    # Send 600ms (19200 bytes) < 2000ms chunk_ms, and do NOT call finish() yet.
+    await stream.send_audio(b"\x01\x00" * 9600, audio_seq=7)
+
+    first_event = await asyncio.wait_for(stream.events().__anext__(), timeout=2.0)
+    await stream.finish()
+    await stream.close()
+
+    assert first_event.text == "短句实时出字"
+    assert first_event.is_final is True
+    assert first_event.ack_seq == 7
