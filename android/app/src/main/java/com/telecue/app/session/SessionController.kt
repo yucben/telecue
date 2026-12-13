@@ -420,7 +420,11 @@ class SessionController(
         if (activeSid != null && isActive) {
             drainOrBufferVadAudio(activeSid!!, allowTransmit = asrReady)
         }
-        if (negotiatedProtocolVersion >= 3 && asrReady && _uiState.value.connected) {
+        if (newAmbientGen == activeAmbientGeneration &&
+            negotiatedProtocolVersion >= 3 &&
+            asrReady &&
+            _uiState.value.connected
+        ) {
             handshakeWireAmbientEnabled = enabled
             handshakeWireAmbientGen = newAmbientGen
             gatewayClient.setAmbientAutoMode(enabled)
@@ -1740,7 +1744,7 @@ class SessionController(
                 _uiState.value = _uiState.value.copy(cueSlot = cueArbiter.slotState)
                 ensureArbiterTickIfNeeded(scope)
                 if (decision == ArbiterDecision.ACCEPTED) {
-                    if (event.cue.source == CueSource.AUTO_LIVE) {
+                    if (event.cue.source == CueSource.AUTO_LIVE && status == SessionStatus.ACTIVE) {
                         val body = listOf(event.cue.line1, event.cue.line2)
                             .filter { it.isNotBlank() }
                             .joinToString("\n")

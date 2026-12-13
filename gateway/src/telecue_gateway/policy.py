@@ -15,8 +15,9 @@ _HALF_STEP_NEXT_ALLOW_RE = (
 )
 _DISCOUNT_RE = re.compile(
     rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半{_HALF_STEP_NEXT_ALLOW_RE})?"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])(?:打\s*)?对折(?![扣让旧中衷服射返线叠])"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?折半{_HALF_STEP_NEXT_ALLOW_RE}"
+    r"|打\s*对\s*折"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])对\s*折(?!(?:扣|旧|中|衷|服(?!务)|射|返(?!现|利|还|点)|线|叠(?!加)))"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?折\s*半(?!(?:查找|搜索|插入|法))"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
     re.IGNORECASE,

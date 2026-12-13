@@ -1321,13 +1321,30 @@ def test_r5_b1_b2_b3_promo_isolation_closed_half_allowlist_duizhe_and_auto_only_
     ):
         assert validate_cue_commercial_safety([good_line], p_85, now_ms=now_ms).downgraded is False, good_line
 
-    # 3) R5-B3: Bare 对折 and standalone 折半 detected as 5折 without false-positiving on "针对折扣"/"面对折扣"!
+    # 3) R5-B3 / RB6-1 / RB6-2: Bare 对折, 打对折+<followup>, and standalone 折半+<verb> detected as 5折 without false-positiving!
     p_90 = SellerProfile(pricing_boundaries=["最低九折"])
-    assert validate_cue_commercial_safety(["可以给您打对折"], p_90, now_ms=now_ms).downgraded is True
-    assert validate_cue_commercial_safety(["给您对折"], p_90, now_ms=now_ms).downgraded is True
-    assert validate_cue_commercial_safety(["这个可以折半"], p_90, now_ms=now_ms).downgraded is True
+    for half_claim in (
+        "可以给您打对折",
+        "给您对折",
+        "打对折让利给您",
+        "可以打对折叠加满减",
+        "打对折返现给您",
+        "首年打对折服务不变",
+        "给您打对折中间商不赚差价",
+        "这个可以折半",
+        "这单可以折半出售",
+        "原价折半收费没问题",
+        "我们折半卖给您",
+        "价格折半后给您",
+        "全部折半计费",
+    ):
+        assert validate_cue_commercial_safety([half_claim], p_90, now_ms=now_ms).downgraded is True, half_claim
     assert validate_cue_commercial_safety(["针对折扣诉求先确认年度规模"], p_90, now_ms=now_ms).downgraded is False
     assert validate_cue_commercial_safety(["面对折扣压力先锚定交付价值"], p_90, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["算法上采用折半查找定位边界"], p_90, now_ms=now_ms).downgraded is False
+    # RB6-NB5: Pin safe-direction fallback when X折半 precedes an unlisted verb ("打八折半出售" reads as stricter 8折)
+    p_80_only = SellerProfile(pricing_boundaries=["最低可给八折"])
+    assert validate_cue_commercial_safety(["可以打八折半出售"], p_80_only, now_ms=now_ms).downgraded is False
 
     # 4) R5-NB5: ambient_mode(true) while already enabled cancels in-flight auto cue while preserving manual cue!
     class SlowCueLlm(AmbientFakeLlmProvider):
