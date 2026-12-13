@@ -144,6 +144,10 @@ class KnowledgeNoteResponse(BaseModel):
     session_id: str
     vault_id: str = ""
     memory_id: str = ""
+    cursor_seq: int = 0
+    category: str = "knowledge_insight"
+    trust_level: str = "session_memory"
+    source_track: str = "mic"
     title: str
     summary: str
     key_points: list[str] = Field(default_factory=list)

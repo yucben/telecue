@@ -81,6 +81,9 @@ interface MemorySyncCursorStore {
     fun setAppliedMemoryCursor(memoryId: String, cursorSeq: Long) {}
     fun getLocallyDeletedSessions(): Set<String>
     fun recordLocallyDeletedSession(sessionId: String)
+    fun recordLocallyDeletedSessionForVault(sessionId: String, targetVaultId: String) {
+        recordLocallyDeletedSession(sessionId)
+    }
     fun getPendingDeletedSessions(): Set<String>
     fun removePendingDeletedSession(sessionId: String)
     fun getLocallyRevokedMemories(): Set<String>
@@ -100,7 +103,7 @@ interface MemorySyncCursorStore {
     }
     fun hasAnyPendingOperationsAcrossVaults(): Boolean =
         getPendingDeletedSessions().isNotEmpty() || getPendingRevokedMemories().isNotEmpty()
-    fun adoptUnboundPendingOperations(targetVaultId: String) {
+    fun adoptUnboundPendingOperations(targetVaultId: String, currentEndpoint: String = "") {
         setVaultId(targetVaultId)
     }
     fun resetActiveVaultMirror(newVaultId: String): Set<String> {
@@ -144,7 +147,7 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
     private val contributorsByMemory = LinkedHashMap<String, Set<String>>()
     private val syncedGatewayCardIds = LinkedHashSet<String>()
     private val factOriginVaultMap = LinkedHashMap<String, String>()
-    private val dismissedCardIds = LinkedHashSet<String>()
+    private val dismissedCardIdsByVault = LinkedHashMap<String, LinkedHashSet<String>>()
     private val reviewJobVaultMap = LinkedHashMap<String, String>()
     private val reviewJobEndpointMap = LinkedHashMap<String, String>()
 
@@ -187,7 +190,11 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
     override fun getLocallyDeletedSessions(): Set<String> = locallyDeletedSessions.toSet()
 
     @Synchronized
-    override fun recordLocallyDeletedSession(sessionId: String) {
+    override fun recordLocallyDeletedSession(sessionId: String) =
+        recordLocallyDeletedSessionForVault(sessionId, vaultId)
+
+    @Synchronized
+    override fun recordLocallyDeletedSessionForVault(sessionId: String, targetVaultId: String) {
         val clean = sessionId.trim()
         if (clean.isEmpty()) return
         locallyDeletedSessions.add(clean)
@@ -195,7 +202,7 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
             val oldest = locallyDeletedSessions.first()
             locallyDeletedSessions.remove(oldest)
         }
-        pendingDeletedByVault.getOrPut(vaultId) { LinkedHashSet() }.add(clean)
+        pendingDeletedByVault.getOrPut(targetVaultId.trim()) { LinkedHashSet() }.add(clean)
     }
 
     @Synchronized
@@ -279,9 +286,10 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
             pendingRevokedByVault.values.any { it.isNotEmpty() }
 
     @Synchronized
-    override fun adoptUnboundPendingOperations(targetVaultId: String) {
+    override fun adoptUnboundPendingOperations(targetVaultId: String, currentEndpoint: String) {
         val target = targetVaultId.trim()
         if (target.isEmpty()) return
+        val cleanEp = currentEndpoint.trim().trimEnd('/')
         pendingDeletedByVault.remove("")?.let { unbound ->
             pendingDeletedByVault.getOrPut(target) { LinkedHashSet() }.addAll(unbound)
         }
@@ -291,11 +299,17 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         locallyRevokedByVault.remove("")?.let { unbound ->
             locallyRevokedByVault.getOrPut(target) { LinkedHashSet() }.addAll(unbound)
         }
+        dismissedCardIdsByVault.remove("")?.let { unbound ->
+            dismissedCardIdsByVault.getOrPut(target) { LinkedHashSet() }.addAll(unbound)
+        }
         for ((k, v) in factOriginVaultMap.entries) {
             if (v.isEmpty()) factOriginVaultMap[k] = target
         }
         for ((k, v) in reviewJobVaultMap.entries) {
-            if (v.isEmpty()) reviewJobVaultMap[k] = target
+            val jobEp = reviewJobEndpointMap[k].orEmpty()
+            if (v.isEmpty() && (cleanEp.isEmpty() || jobEp.isEmpty() || jobEp == cleanEp)) {
+                reviewJobVaultMap[k] = target
+            }
         }
         this.vaultId = target
     }
@@ -308,7 +322,6 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         }
         val oldCards = syncedGatewayCardIds.toSet()
         syncedGatewayCardIds.clear()
-        dismissedCardIds.clear()
         appliedMemoryCursors.clear()
         contributorsByMemory.clear()
         this.vaultId = newVaultId.trim()
@@ -336,14 +349,20 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
     override fun recordDismissedCardId(cardId: String) {
         val clean = cardId.trim()
         if (clean.isEmpty()) return
-        dismissedCardIds.add(clean)
-        while (dismissedCardIds.size > 2048) {
-            dismissedCardIds.remove(dismissedCardIds.first())
+        val bucket = dismissedCardIdsByVault.getOrPut(vaultId) { LinkedHashSet() }
+        bucket.add(clean)
+        while (bucket.size > 2048) {
+            bucket.remove(bucket.first())
         }
     }
 
     @Synchronized
-    override fun getDismissedCardIds(): Set<String> = dismissedCardIds.toSet()
+    override fun getDismissedCardIds(): Set<String> {
+        val merged = LinkedHashSet<String>()
+        dismissedCardIdsByVault[""]?.let { merged.addAll(it) }
+        dismissedCardIdsByVault[vaultId]?.let { merged.addAll(it) }
+        return merged
+    }
 
     @Synchronized
     override fun recordReviewJobOrigin(sessionId: String, originVaultId: String, originEndpoint: String) {
@@ -351,11 +370,15 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         if (cleanSid.isEmpty()) return
         val cleanVid = originVaultId.trim()
         val cleanEp = originEndpoint.trim().trimEnd('/')
-        // R6-P1-2: First-non-empty-write-wins so mid-session endpoint switches never overwrite the session's true origin!
+        val existingEp = reviewJobEndpointMap[cleanSid].orEmpty()
+        // R6-P1-2 / R7-P2-1: First-non-empty-write-wins, and NEVER bind a vault from endpoint A onto a session already bound to endpoint B!
+        if (existingEp.isNotEmpty() && cleanEp.isNotEmpty() && existingEp != cleanEp) {
+            return
+        }
         if (reviewJobVaultMap[cleanSid].isNullOrEmpty()) {
             reviewJobVaultMap[cleanSid] = cleanVid
         }
-        if (reviewJobEndpointMap[cleanSid].isNullOrEmpty()) {
+        if (existingEp.isEmpty()) {
             reviewJobEndpointMap[cleanSid] = cleanEp
         }
     }
@@ -374,7 +397,10 @@ class InMemoryMemorySyncCursorStore : MemorySyncCursorStore {
         val cleanEp = originEndpoint.trim().trimEnd('/')
         if (cleanVid.isNotEmpty()) {
             for ((sid, v) in reviewJobVaultMap.entries) {
-                if (v.isEmpty()) reviewJobVaultMap[sid] = cleanVid
+                val existingEp = reviewJobEndpointMap[sid].orEmpty()
+                if (v.isEmpty() && (cleanEp.isEmpty() || existingEp.isEmpty() || existingEp == cleanEp)) {
+                    reviewJobVaultMap[sid] = cleanVid
+                }
             }
         }
         if (cleanEp.isNotEmpty()) {
@@ -496,15 +522,20 @@ class SharedPrefsMemorySyncCursorStore(
     override fun getLocallyDeletedSessions(): Set<String> = readList(KEY_DELETED_SESSIONS).toSet()
 
     @Synchronized
-    override fun recordLocallyDeletedSession(sessionId: String) {
+    override fun recordLocallyDeletedSession(sessionId: String) =
+        recordLocallyDeletedSessionForVault(sessionId, getVaultId())
+
+    @Synchronized
+    override fun recordLocallyDeletedSessionForVault(sessionId: String, targetVaultId: String) {
         val clean = sessionId.trim()
         if (clean.isEmpty()) return
+        val bucketVid = targetVaultId.trim()
         val activeVid = getVaultId()
         val deleted = (readList(KEY_DELETED_SESSIONS) + clean).distinct().takeLast(4096)
         val pendingMap = readVaultListsMap(KEY_PENDING_DELETE_BY_VAULT, KEY_PENDING_DELETE_SESSIONS, activeVid)
             .toMutableMap()
-        pendingMap[activeVid] = ((pendingMap[activeVid].orEmpty()) + clean).distinct().takeLast(4096)
-        // P3-2 / R3-P1: Synchronous commit() with vault-scoped outbox prevents crash loss & cross-vault leaks.
+        pendingMap[bucketVid] = ((pendingMap[bucketVid].orEmpty()) + clean).distinct().takeLast(4096)
+        // P3-2 / R3-P1 / R7-P1-4: Synchronous commit() with session's originating vault outbox prevents leaks.
         prefs.edit()
             .putString(KEY_DELETED_SESSIONS, dailyJson.encodeToString(deleted))
             .putString(KEY_PENDING_DELETE_BY_VAULT, dailyJson.encodeToString(pendingMap))
@@ -633,9 +664,10 @@ class SharedPrefsMemorySyncCursorStore(
     }
 
     @Synchronized
-    override fun adoptUnboundPendingOperations(targetVaultId: String) {
+    override fun adoptUnboundPendingOperations(targetVaultId: String, currentEndpoint: String) {
         val target = targetVaultId.trim()
         if (target.isEmpty()) return
+        val cleanEp = currentEndpoint.trim().trimEnd('/')
         val delMap = readVaultListsMap(KEY_PENDING_DELETE_BY_VAULT, KEY_PENDING_DELETE_SESSIONS, "").toMutableMap()
         delMap.remove("")?.takeIf { it.isNotEmpty() }?.let { unbound ->
             delMap[target] = (delMap[target].orEmpty() + unbound).distinct().takeLast(4096)
@@ -648,19 +680,29 @@ class SharedPrefsMemorySyncCursorStore(
         localRevMap.remove("")?.takeIf { it.isNotEmpty() }?.let { unbound ->
             localRevMap[target] = (localRevMap[target].orEmpty() + unbound).distinct().takeLast(8192)
         }
+        val dismissedMap = readVaultListsMap(KEY_DISMISSED_CARDS_BY_VAULT, KEY_DISMISSED_CARD_IDS, "").toMutableMap()
+        dismissedMap.remove("")?.takeIf { it.isNotEmpty() }?.let { unbound ->
+            dismissedMap[target] = (dismissedMap[target].orEmpty() + unbound).distinct().takeLast(2048)
+        }
         val rjobVaults = readStringMap(KEY_REVIEW_JOB_VAULTS).toMutableMap()
+        val rjobEndpoints = readStringMap(KEY_REVIEW_JOB_ENDPOINTS)
         for ((sid, vid) in rjobVaults.entries) {
-            if (vid.isEmpty()) rjobVaults[sid] = target
+            val jobEp = rjobEndpoints[sid].orEmpty()
+            if (vid.isEmpty() && (cleanEp.isEmpty() || jobEp.isEmpty() || jobEp == cleanEp)) {
+                rjobVaults[sid] = target
+            }
         }
         prefs.edit()
             .putString(KEY_VAULT_ID, target)
             .putString(KEY_PENDING_DELETE_BY_VAULT, dailyJson.encodeToString(delMap))
             .putString(KEY_PENDING_REVOKE_BY_VAULT, dailyJson.encodeToString(revMap))
             .putString(KEY_REVOKED_MEMORIES_BY_VAULT, dailyJson.encodeToString(localRevMap))
+            .putString(KEY_DISMISSED_CARDS_BY_VAULT, dailyJson.encodeToString(dismissedMap))
             .putString(KEY_REVIEW_JOB_VAULTS, dailyJson.encodeToString(rjobVaults))
             .remove(KEY_PENDING_DELETE_SESSIONS)
             .remove(KEY_PENDING_REVOKE_MEMORIES)
             .remove(KEY_REVOKED_MEMORIES)
+            .remove(KEY_DISMISSED_CARD_IDS)
             .commit()
     }
 
@@ -669,6 +711,13 @@ class SharedPrefsMemorySyncCursorStore(
         migrateLegacyV2ListsLocked()
         val prevVid = getVaultId()
         if (prevVid.isNotEmpty()) {
+            val existingDismissed = readVaultListsMap(KEY_DISMISSED_CARDS_BY_VAULT, KEY_DISMISSED_CARD_IDS, prevVid)
+            if (prefs.contains(KEY_DISMISSED_CARD_IDS)) {
+                prefs.edit()
+                    .putString(KEY_DISMISSED_CARDS_BY_VAULT, dailyJson.encodeToString(existingDismissed))
+                    .remove(KEY_DISMISSED_CARD_IDS)
+                    .commit()
+            }
             freezeUnboundReviewJobsToOrigin(prevVid, "")
         }
         val oldCards = readList(KEY_SYNCED_GATEWAY_CARDS).toSet()
@@ -678,7 +727,6 @@ class SharedPrefsMemorySyncCursorStore(
             .remove(KEY_APPLIED_MEMORY_CURSORS)
             .remove(KEY_MEMORY_CONTRIBUTORS)
             .remove(KEY_SYNCED_GATEWAY_CARDS)
-            .remove(KEY_DISMISSED_CARD_IDS)
             .commit()
         return oldCards
     }
@@ -705,12 +753,21 @@ class SharedPrefsMemorySyncCursorStore(
     override fun recordDismissedCardId(cardId: String) {
         val clean = cardId.trim()
         if (clean.isEmpty()) return
-        val merged = (readList(KEY_DISMISSED_CARD_IDS) + clean).distinct().takeLast(2048)
-        prefs.edit().putString(KEY_DISMISSED_CARD_IDS, dailyJson.encodeToString(merged)).commit()
+        val activeVid = getVaultId()
+        val map = readVaultListsMap(KEY_DISMISSED_CARDS_BY_VAULT, KEY_DISMISSED_CARD_IDS, activeVid).toMutableMap()
+        map[activeVid] = ((map[activeVid].orEmpty()) + clean).distinct().takeLast(2048)
+        prefs.edit()
+            .putString(KEY_DISMISSED_CARDS_BY_VAULT, dailyJson.encodeToString(map))
+            .remove(KEY_DISMISSED_CARD_IDS)
+            .commit()
     }
 
     @Synchronized
-    override fun getDismissedCardIds(): Set<String> = readList(KEY_DISMISSED_CARD_IDS).toSet()
+    override fun getDismissedCardIds(): Set<String> {
+        val activeVid = getVaultId()
+        val map = readVaultListsMap(KEY_DISMISSED_CARDS_BY_VAULT, KEY_DISMISSED_CARD_IDS, activeVid)
+        return (map[""].orEmpty() + map[activeVid].orEmpty()).toSet()
+    }
 
     @Synchronized
     override fun recordReviewJobOrigin(sessionId: String, originVaultId: String, originEndpoint: String) {
@@ -720,10 +777,14 @@ class SharedPrefsMemorySyncCursorStore(
         val cleanEp = originEndpoint.trim().trimEnd('/')
         val vMap = readStringMap(KEY_REVIEW_JOB_VAULTS).toMutableMap()
         val epMap = readStringMap(KEY_REVIEW_JOB_ENDPOINTS).toMutableMap()
+        val existingEp = epMap[cleanSid].orEmpty()
+        if (existingEp.isNotEmpty() && cleanEp.isNotEmpty() && existingEp != cleanEp) {
+            return
+        }
         if (vMap[cleanSid].isNullOrEmpty()) {
             vMap[cleanSid] = cleanVid
         }
-        if (epMap[cleanSid].isNullOrEmpty()) {
+        if (existingEp.isEmpty()) {
             epMap[cleanSid] = cleanEp
         }
         prefs.edit()
@@ -749,7 +810,8 @@ class SharedPrefsMemorySyncCursorStore(
         var dirty = false
         if (cleanVid.isNotEmpty()) {
             for ((sid, v) in vMap.entries) {
-                if (v.isEmpty()) {
+                val existingEp = epMap[sid].orEmpty()
+                if (v.isEmpty() && (cleanEp.isEmpty() || existingEp.isEmpty() || existingEp == cleanEp)) {
                     vMap[sid] = cleanVid
                     dirty = true
                 }
@@ -866,6 +928,7 @@ class SharedPrefsMemorySyncCursorStore(
         private const val KEY_SYNCED_GATEWAY_CARDS = "gateway_synced_card_ids_v3"
         private const val KEY_FACT_ORIGIN_VAULTS = "gateway_fact_origin_vaults_v4"
         private const val KEY_DISMISSED_CARD_IDS = "gateway_dismissed_card_ids_v4"
+        private const val KEY_DISMISSED_CARDS_BY_VAULT = "gateway_dismissed_cards_by_vault_v5"
         private const val KEY_REVIEW_JOB_VAULTS = "gateway_review_job_vaults_v4"
         private const val KEY_REVIEW_JOB_ENDPOINTS = "gateway_review_job_endpoints_v4"
     }
@@ -1080,7 +1143,8 @@ class DailyMemoryRepository(
         }
         if (jobOriginVid.isNotBlank()) {
             val probe = gatewayApi.fetchMemorySync(afterCursor = syncCursorStore.getCursor(), limit = 1)
-            if (probe != null && probe.vaultId.isNotBlank() && probe.vaultId.trim() != jobOriginVid) {
+            // R7-P1-2: Require a positive live probe matching jobOriginVid; failed/503 probes MUST NOT upload!
+            if (probe == null || probe.vaultId.trim() != jobOriginVid) {
                 return null to null
             }
             return gatewayApi to jobOriginVid
@@ -1335,8 +1399,11 @@ class DailyMemoryRepository(
         zoneId: ZoneId = ZoneId.systemDefault(),
         nowMs: Long = System.currentTimeMillis(),
     ) = ledgerMutex.withLock {
-        // P3-2: Persist deletion tombstone & Gateway outbox BEFORE Room delete so crash windows never lose it.
-        syncCursorStore.recordLocallyDeletedSession(sessionId)
+        // P3-2 / R7-P1-4: Persist deletion tombstone & queue Gateway outbox under the session's ORIGINATING vault!
+        val targetDeleteVaultId = syncCursorStore.getReviewJobOriginVault(sessionId).ifEmpty {
+            syncCursorStore.getVaultId()
+        }
+        syncCursorStore.recordLocallyDeletedSessionForVault(sessionId, targetDeleteVaultId)
         // R2-P2: Also purge any cross-session merged `second_brain` facts whose contributors included
         // this deleted session so deleted-session text NEVER lingers in Room while offline!
         val taintedMergedMemoryIds = syncCursorStore.getMemoriesContributingFrom(sessionId)
@@ -1583,6 +1650,7 @@ class DailyMemoryRepository(
     suspend fun syncFromGateway(
         gatewayApi: ReviewGatewayApi,
         maxPages: Int = 8,
+        currentEndpoint: String = "",
         onCardsSynced: ((List<SecondBrainInsightCard>, Set<String>) -> Unit)? = null,
         onVaultReset: ((Set<String>) -> Unit)? = null,
         onMemoriesRevoked: ((Set<String>) -> Unit)? = null,
@@ -1646,7 +1714,7 @@ class DailyMemoryRepository(
                 return VaultEpochOutcome.RESET_PERFORMED
             }
             if (storedVid.isBlank() && cleanRemoteVid.isNotBlank()) {
-                syncCursorStore.adoptUnboundPendingOperations(cleanRemoteVid)
+                syncCursorStore.adoptUnboundPendingOperations(cleanRemoteVid, currentEndpoint)
             }
             return VaultEpochOutcome.UNCHANGED
         }
@@ -1896,9 +1964,13 @@ class DailyMemoryRepository(
         sourceExcerpt: String,
         nowMs: Long = System.currentTimeMillis(),
         originVaultId: String = "",
+        cursorSeq: Long = 0L,
+        category: String = "knowledge_insight",
+        trustLevel: String = "knowledge_card",
     ): Boolean = ledgerMutex.withLock {
         val targetSid = sessionId.trim()
-        if (targetSid.isEmpty() || sessionDao.getById(targetSid) == null) {
+        val cleanId = factId.trim()
+        if (targetSid.isEmpty() || cleanId.isEmpty() || sessionDao.getById(targetSid) == null) {
             return@withLock false
         }
         val cleanOriginVid = originVaultId.trim()
@@ -1907,6 +1979,24 @@ class DailyMemoryRepository(
             if (activeVid.isBlank() && syncCursorStore.getCursor() == 0L) {
                 syncCursorStore.adoptUnboundPendingOperations(cleanOriginVid)
             } else if (activeVid != cleanOriginVid) {
+                return@withLock false
+            }
+        }
+        val isGatewaySynced = cleanId.startsWith("mem_")
+        if (isGatewaySynced) {
+            // R7-P1-5: Never allow a delayed knowledge-note HTTP response to resurrect an already-revoked memory!
+            val appliedSeq = syncCursorStore.getAppliedMemoryCursor(cleanId)
+            val revokedIds = syncCursorStore.getLocallyRevokedMemories()
+            val hasPendingRevoke = syncCursorStore.getPendingRevokedMemories().any { tok ->
+                tok == cleanId || tok.startsWith("$cleanId@")
+            }
+            val deletedSessions = syncCursorStore.getLocallyDeletedSessions()
+            if (targetSid in deletedSessions ||
+                cleanId in revokedIds ||
+                hasPendingRevoke ||
+                (appliedSeq > 0L && (cursorSeq <= 0L || cursorSeq < appliedSeq))
+            ) {
+                memoryFactDao.deleteById(cleanId)
                 return@withLock false
             }
         }
@@ -1921,20 +2011,33 @@ class DailyMemoryRepository(
                 append("#").append(tags.joinToString(" #"))
             }
         }.trim()
+        val resolvedTrust = if (isGatewaySynced) {
+            trustLevel.trim().ifBlank {
+                if (category == "media_insight") "external_unverified" else "session_memory"
+            }
+        } else {
+            trustLevel.trim().ifBlank { "knowledge_card" }
+        }
+        val isOwnerApproved = resolvedTrust != "external_unverified"
         memoryFactDao.upsert(
             MemoryFactEntity(
-                factId = factId,
+                factId = cleanId,
                 sessionId = targetSid,
                 scopeId = "knowledge_note",
                 summary = formatted,
-                trustLevel = "knowledge_card",
+                trustLevel = resolvedTrust,
                 sourceRefsJson = sourceExcerpt,
-                ownerApproved = true,
+                ownerApproved = isOwnerApproved,
                 createdAtMs = nowMs,
             ),
         )
-        if (factId.startsWith("mem_")) {
-            syncCursorStore.recordFactOriginVault(factId, cleanOriginVid.ifEmpty { syncCursorStore.getVaultId() })
+        if (isGatewaySynced) {
+            val appliedSeq = syncCursorStore.getAppliedMemoryCursor(cleanId)
+            if (cursorSeq > appliedSeq) {
+                syncCursorStore.setAppliedMemoryCursor(cleanId, cursorSeq)
+            }
+            syncCursorStore.recordFactOriginVault(cleanId, cleanOriginVid.ifEmpty { syncCursorStore.getVaultId() })
+            syncCursorStore.recordMemoryContributors(cleanId, listOf(targetSid))
         }
         true
     }

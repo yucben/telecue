@@ -151,6 +151,10 @@ class SessionController(
     private val onInsightCardsChanged: ((List<SecondBrainInsightCard>) -> Unit)? = null,
     private val onInsightCardReceived: (suspend (SecondBrainInsightCard) -> Boolean)? = null,
     private val onMemorySavedReceived: (suspend (SyncedSecondBrainMemory) -> Boolean)? = null,
+    private val canConnectSessionToGateway: ((String) -> Boolean)? = null,
+    private val getSessionExpectedVaultId: ((String) -> String?)? = null,
+    private val getSessionPinnedWsUrl: ((String) -> String?)? = null,
+    private val onSessionVaultAcked: ((String, String) -> Unit)? = null,
 ) {
     private val _uiState = MutableStateFlow(LiveSessionUiState(insightCards = initialInsightCards.take(30)))
     val uiState: StateFlow<LiveSessionUiState> = _uiState.asStateFlow()
@@ -729,6 +733,13 @@ class SessionController(
             _uiState.value = _uiState.value.copy(canManuallyResume = false)
             return false
         }
+        val existingSid = _uiState.value.session.sessionId
+        if (existingSid != null && canConnectSessionToGateway?.invoke(existingSid) == false) {
+            _uiState.value = _uiState.value.copy(
+                lastError = "endpoint_changed: 当前会话录自原网关，请切回原网关或结束会话后开启新会话",
+            )
+            return false
+        }
         activeRuntimeScope = scope
         val updated = SessionLifecycleReducer.resumeManual(_uiState.value.session)
         interruptionSnapshot = interruptionSnapshot.copy(sessionState = updated)
@@ -1018,6 +1029,15 @@ class SessionController(
         transmittedIntervals.clear()
         playbackTransmittedIntervals.clear()
         lastCaptureEndMs = null
+        if (canConnectSessionToGateway?.invoke(sessionId) == false) {
+            _uiState.value = _uiState.value.copy(
+                connected = false,
+                reconnecting = false,
+                transportState = TransportLinkState.OFFLINE,
+                lastError = "endpoint_changed: 网关地址已切换，已阻止向新网关上传原会话记录",
+            )
+            return
+        }
         streamEpoch += 1
         asrReady = false
         onSessionReset?.invoke()
@@ -1041,11 +1061,20 @@ class SessionController(
                 }
                 .takeLast(8)
         }
-        // Re-verify session identity and ACTIVE lifecycle after suspension so teardown never reopens a stale socket (P1-04).
+        // Re-verify session identity, ACTIVE lifecycle, AND session-origin endpoint guard after suspension (P1-04 / R7-P1-1).
         if (sessionInstanceToken != capturedToken ||
             _uiState.value.session.sessionId != sessionId ||
             _uiState.value.session.status != SessionStatus.ACTIVE
         ) {
+            return
+        }
+        if (canConnectSessionToGateway?.invoke(sessionId) == false) {
+            _uiState.value = _uiState.value.copy(
+                connected = false,
+                reconnecting = false,
+                transportState = TransportLinkState.OFFLINE,
+                lastError = "endpoint_changed: 网关地址已切换，已阻止向新网关上传原会话记录",
+            )
             return
         }
         val firstBuffered = pcmBuffer.peekFirst()
@@ -1057,6 +1086,8 @@ class SessionController(
         handshakeWireAmbientGen = startAmbientGen
         val snapshotProfile = activeSellerProfile
         connectedProfileRevision = snapshotProfile.profileRevision
+        val expectedVid = getSessionExpectedVaultId?.invoke(sessionId)?.trim()?.takeIf { it.isNotEmpty() }
+        val pinnedWsUrl = getSessionPinnedWsUrl?.invoke(sessionId)?.trim()?.takeIf { it.isNotEmpty() }
         val handle: GatewayConnectionHandle = gatewayClient.connectV3(
             sessionId = sessionId,
             sellerProfile = snapshotProfile,
@@ -1067,6 +1098,8 @@ class SessionController(
             protocolVersion = snapshotPreferredProto,
             topicEpoch = startTopicEpoch,
             ambientAuto = startAmbient,
+            expectedVaultId = expectedVid,
+            overrideWsUrl = pinnedWsUrl,
         )
         activeConnectionGeneration = handle.generation
         eventsJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -1528,6 +1561,9 @@ class SessionController(
             }
             is GatewayEvent.SessionAck -> {
                 negotiatedProtocolVersion = maxOf(1, event.protocolVersion)
+                if (event.vaultId.isNotBlank()) {
+                    onSessionVaultAcked?.invoke(sessionId, event.vaultId)
+                }
                 asrReady = true
                 _uiState.value = _uiState.value.copy(transportState = TransportLinkState.ASR_READY)
                 // Reconcile any SellerProfile update that occurred while WebSocket was opening (P0-03).
@@ -1768,7 +1804,7 @@ class SessionController(
                 if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled) return
                 if (event.contextVersion >= cueArbiter.currentContextVersion) {
-                    _uiState.value = _uiState.value.copy(insightLoadingMessage = event.message)
+                    _uiState.value = _uiState.value.copy(insightLoadingMessage = event.message.ifBlank { null })
                 }
             }
             is GatewayEvent.InsightCardReceived -> {

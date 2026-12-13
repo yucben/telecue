@@ -48,6 +48,7 @@ sealed interface GatewayEvent {
         val contextVersion: Int,
         val protocolVersion: Int = 1,
         val streamEpoch: Int = 0,
+        val vaultId: String = "",
     ) : GatewayEvent
 
     data class SessionEnded(
@@ -215,6 +216,30 @@ interface GatewayClient {
         streamEpoch = streamEpoch,
         recentUtterances = recentUtterances,
         profileRevision = profileRevision,
+    )
+
+    suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+        expectedVaultId: String?,
+        overrideWsUrl: String? = null,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = protocolVersion,
+        topicEpoch = topicEpoch,
+        ambientAuto = ambientAuto,
     )
 
     suspend fun sendAudio(pcm16: ByteArray): Boolean
@@ -536,6 +561,32 @@ class OkHttpGatewayClient(
         protocolVersion: Int,
         topicEpoch: Int,
         ambientAuto: Boolean,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = protocolVersion,
+        topicEpoch = topicEpoch,
+        ambientAuto = ambientAuto,
+        expectedVaultId = null,
+        overrideWsUrl = null,
+    )
+
+    override suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
+        ambientAuto: Boolean,
+        expectedVaultId: String?,
+        overrideWsUrl: String?,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
@@ -543,12 +594,16 @@ class OkHttpGatewayClient(
         activeGeneration = generation
         activeChannel = channel
 
-        val base = baseWsUrlProvider().trim().trimEnd('/')
+        val base = (overrideWsUrl?.takeIf { it.isNotBlank() } ?: baseWsUrlProvider()).trim().trimEnd('/')
         val url = "$base/ws/sessions/$sessionId"
         val reqBuilder = Request.Builder().url(url)
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
         }
         val request = reqBuilder.build()
         val startPayload = buildSessionStartJson(
@@ -831,6 +886,7 @@ class OkHttpGatewayClient(
                 contextVersion = obj["context_version"]?.jsonPrimitive?.intOrNull ?: 0,
                 protocolVersion = obj["protocol_version"]?.jsonPrimitive?.intOrNull ?: 1,
                 streamEpoch = obj["stream_epoch"]?.jsonPrimitive?.intOrNull ?: 0,
+                vaultId = obj["vault_id"]?.jsonPrimitive?.content.orEmpty(),
             )
             "session_ended" -> GatewayEvent.SessionEnded(
                 sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),

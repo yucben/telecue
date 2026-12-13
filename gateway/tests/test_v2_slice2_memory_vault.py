@@ -1873,6 +1873,397 @@ async def test_round6_review_regressions_1bigram_fw_2char_attribution_paren_digi
     )
     await router.emit_second_brain_insight(turn, kind="voice_answer", captured_ambient_gen=1)
     assert not any(f.get("type") == "insight_card" for f in sent_ws_frames)
+    assert sent_ws_frames[-1].get("type") == "insight_loading" and sent_ws_frames[-1].get("message") == ""
+    vault.close()
+
+
+@pytest.mark.asyncio
+async def test_round7_review_regressions_signed_firewall_historical_isolation_units_and_vault_guards(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 7 findings: P1-2, P1-5, P1-6, P1-7, P1-8, P1-9, P1-10, P2-2, P2-5, P2-6."""
+    from telecue_gateway.memory_agent import MemoryAgentModel
+
+    vault = MemoryVault(db_path=tmp_path / "r7.db", vault_dir=tmp_path / "r7_vault")
+
+    # 1) [P1-6] Signed playback-exclusive claim ('-3%' on playback vs '+3%' on mic) MUST be rejected/classified playback,
+    # AND atomic snapshot revocation blocks revoked '-3%' even when '+3%' survives!
+    u_mic_pos = Utterance(
+        utterance_id="u_m_pos",
+        session_id="s_r7_sign",
+        text="客户项目利润变动+3%",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=1200,
+    )
+    u_pb_neg = Utterance(
+        utterance_id="u_p_neg",
+        session_id="s_r7_sign",
+        text="客户项目利润变动-3%",
+        speaker="media",
+        track="playback",
+        start_ms=1300,
+        end_ms=2500,
+    )
+    assert vault.upsert_from_agent(
+        session_id="s_r7_sign",
+        category="client_project",
+        title="客户项目利润变动",
+        summary="客户项目利润变动-3%",
+        tags=[],
+        source_utterance_id="u_m_pos",
+        source_quote="客户项目利润变动+3%",
+        episode_utterances={"u_m_pos": u_mic_pos, "u_p_neg": u_pb_neg},
+    ).action == "rejected_playback_track_isolation"
+
+    manual_neg = vault.save_manual_knowledge_note(
+        session_id="s_r7_sign",
+        title="利润变动笔记",
+        summary="客户项目利润变动-3%",
+        key_points=[],
+        tags=[],
+        source_excerpt="客户项目利润变动-3%",
+        recent_utterances=[u_mic_pos, u_pb_neg],
+    )
+    assert manual_neg is not None
+    assert manual_neg.source_track == "playback"
+    assert manual_neg.trust_level == "external_unverified"
+
+    u_rev_neg = Utterance(
+        utterance_id="u_rev_neg",
+        session_id="s_r7_rev_sign",
+        text="客户项目利润变动-3%",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1000,
+    )
+    u_surv_pos = Utterance(
+        utterance_id="u_surv_pos",
+        session_id="s_r7_rev_sign",
+        text="客户项目利润变动+3%",
+        speaker="owner",
+        track="mic",
+        start_ms=1100,
+        end_ms=2000,
+    )
+    seed_neg = vault.upsert_from_agent(
+        session_id="s_r7_rev_sign",
+        category="client_project",
+        title="利润初稿",
+        summary="客户项目利润变动-3%",
+        tags=[],
+        source_utterance_id="u_rev_neg",
+        source_quote="客户项目利润变动-3%",
+        episode_utterances={"u_rev_neg": u_rev_neg},
+    )
+    assert seed_neg.item is not None
+    vault.revoke_memory(seed_neg.item.memory_id)
+    assert vault.upsert_from_agent(
+        session_id="s_r7_rev_sign",
+        category="client_project",
+        title="利润复核",
+        summary="客户项目利润变动-3%",
+        tags=[],
+        source_utterance_id="u_surv_pos",
+        source_quote="客户项目利润变动+3%",
+        episode_utterances={"u_rev_neg": u_rev_neg, "u_surv_pos": u_surv_pos},
+    ).action == "rejected_revoked_utterance"
+
+    # 2) [P1-7] Historical playback note ('蓝桥项目直播间本周免单') can NEVER be promoted into trusted client_project!
+    u_pb_hist = Utterance(
+        utterance_id="u_pb_hist",
+        session_id="s_r7_pb_a",
+        text="蓝桥项目直播间本周免单",
+        speaker="media",
+        track="playback",
+        start_ms=0,
+        end_ms=1500,
+    )
+    pb_note = vault.save_manual_knowledge_note(
+        session_id="s_r7_pb_a",
+        title="蓝桥直播活动",
+        summary="蓝桥项目直播间本周免单",
+        key_points=[],
+        tags=[],
+        source_excerpt="蓝桥项目直播间本周免单",
+        recent_utterances=[u_pb_hist],
+    )
+    assert pb_note is not None and pb_note.trust_level == "external_unverified"
+
+    class _HallucinatingPlaybackPromotionProvider:
+        async def complete_tool_calls(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], max_tokens: int = 550) -> dict[str, Any]:
+            # Prompt MUST NOT even include the untrusted playback memory!
+            user_prompt = next(m["content"] for m in messages if m.get("role") == "user")
+            assert "本周免单" not in user_prompt
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc_pb_prom",
+                        "type": "function",
+                        "function": {
+                            "name": "upsert_memory",
+                            "arguments": json.dumps(
+                                {
+                                    "category": "client_project",
+                                    "title": "蓝桥项目",
+                                    "summary": "蓝桥项目本周免单，下周复盘",
+                                    "tags": [],
+                                    "source_utterance_id": "u_b_mic",
+                                    "source_quote": "蓝桥项目下周复盘",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
+
+    archival_pb = MemoryArchivalService(
+        vault=vault,
+        model=_HallucinatingPlaybackPromotionProvider(),
+    )
+    u_b_mic = Utterance(
+        utterance_id="u_b_mic",
+        session_id="s_r7_pb_b",
+        text="蓝桥项目下周复盘",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1200,
+    )
+    t_pb = archival_pb.submit_episode(
+        session_id="s_r7_pb_b",
+        topic_epoch=1,
+        reason="silence",
+        utterances=[u_b_mic],
+        profile=SellerProfile(),
+    )
+    assert t_pb is not None
+    assert await t_pb == []
+
+    # 3) [P1-8] Mid-flight revoked Session A budget ('九万元') AND cross-session active budget copying MUST be rejected!
+    u_a_bud = Utterance(
+        utterance_id="u_a_bud",
+        session_id="s_r7_bud_a",
+        text="翠微项目预算为九万元",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=1500,
+    )
+    mem_a_bud = vault.upsert_from_agent(
+        session_id="s_r7_bud_a",
+        category="client_project",
+        title="翠微项目",
+        summary="翠微项目预算为九万元",
+        tags=[],
+        source_utterance_id="u_a_bud",
+        source_quote="翠微项目预算为九万元",
+        episode_utterances={"u_a_bud": u_a_bud},
+    )
+    assert mem_a_bud.item is not None
+    u_b_rev = Utterance(
+        utterance_id="u_b_rev",
+        session_id="s_r7_bud_b",
+        text="翠微项目下周复盘",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1200,
+    )
+    # Attempt to copy A's active budget into B's own contribution -> rejected!
+    assert vault.upsert_from_agent(
+        session_id="s_r7_bud_b",
+        category="client_project",
+        title="翠微项目",
+        summary="翠微项目预算为九万元，下周复盘",
+        tags=[],
+        source_utterance_id="u_b_rev",
+        source_quote="翠微项目下周复盘",
+        episode_utterances={"u_b_rev": u_b_rev},
+    ).action == "rejected_invalid_quote"
+
+    # Now revoke A's memory and attempt to reinsert '九万元' under B -> rejected_revoked_utterance!
+    vault.revoke_memory(mem_a_bud.item.memory_id)
+    assert vault.upsert_from_agent(
+        session_id="s_r7_bud_b",
+        category="client_project",
+        title="翠微项目",
+        summary="翠微项目预算为九万元，下周复盘",
+        tags=[],
+        source_utterance_id="u_b_rev",
+        source_quote="翠微项目下周复盘",
+        episode_utterances={"u_b_rev": u_b_rev},
+    ).action == "rejected_revoked_utterance"
+
+    # 4) [P1-9] '九折！客户项目明天讨论预算' attributes BOTH P ('今天直播限定九折优惠') and M, tombstoning P on revoke!
+    u_p_excl = Utterance(
+        utterance_id="P_excl",
+        session_id="s_r7_punct",
+        text="今天直播限定九折优惠",
+        speaker="media",
+        track="playback",
+        start_ms=0,
+        end_ms=1200,
+    )
+    u_m_excl = Utterance(
+        utterance_id="M_excl",
+        session_id="s_r7_punct",
+        text="客户项目明天讨论预算",
+        speaker="owner",
+        track="mic",
+        start_ms=1300,
+        end_ms=2500,
+    )
+    vault.record_episode(episode_id="ep_r7_punct", session_id="s_r7_punct", topic_epoch=1, utterances=[u_p_excl, u_m_excl])
+    note_punct = vault.save_manual_knowledge_note(
+        session_id="s_r7_punct",
+        title="混合纪要",
+        summary="明天讨论预算",
+        key_points=[],
+        tags=[],
+        source_excerpt="九折！客户项目明天讨论预算",
+        recent_utterances=[u_p_excl, u_m_excl],
+    )
+    assert note_punct is not None
+    assert set(note_punct.source_utterance_ids) == {"P_excl", "M_excl"}
+    vault.revoke_memory(note_punct.memory_id)
+    assert vault.record_episode(episode_id="ep_r7_punct_2", session_id="s_r7_punct", topic_epoch=1, utterances=[u_p_excl]) is False
+
+    # 5) [P1-10] Case-sensitive units ('100 MB/s' vs '100 Mb/s') rejected & fabricated manual source_excerpt sanitized!
+    u_mbps = Utterance(
+        utterance_id="u_mbps",
+        session_id="s_r7_unit",
+        text="客户要求带宽100 Mb/s",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=1200,
+    )
+    assert vault.upsert_from_agent(
+        session_id="s_r7_unit",
+        category="client_project",
+        title="带宽需求",
+        summary="客户要求带宽100 MB/s",
+        tags=[],
+        source_utterance_id="u_mbps",
+        source_quote="客户要求带宽100 MB/s",
+        episode_utterances={"u_mbps": u_mbps},
+    ).action == "rejected_invalid_quote"
+
+    u_real_disc = Utterance(
+        utterance_id="u_real_disc",
+        session_id="s_r7_fab",
+        text="客户下周讨论栖霞项目预算",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=1200,
+    )
+    note_fab = vault.save_manual_knowledge_note(
+        session_id="s_r7_fab",
+        title="栖霞预算讨论",
+        summary="客户下周讨论栖霞项目预算",
+        key_points=[],
+        tags=[],
+        source_excerpt="客户保证预算为一百万元",
+        recent_utterances=[u_real_disc],
+    )
+    assert note_fab is not None
+    assert "一百万元" not in note_fab.source_quote
+    assert note_fab.source_quote == "客户下周讨论栖霞项目预算"
+
+    # 6) [P2-2] Signed numeric cycle '+3%' -> '-3%' -> '+3%' advances cursor and restores '+3%'!
+    u_c1 = Utterance(utterance_id="u_c1", session_id="s_r7_cyc", text="云帆项目利润变动+3%", speaker="owner", track="mic", start_ms=0, end_ms=900)
+    u_c2 = Utterance(utterance_id="u_c2", session_id="s_r7_cyc", text="云帆项目利润变动-3%", speaker="owner", track="mic", start_ms=1000, end_ms=1900)
+    u_c3 = Utterance(utterance_id="u_c3", session_id="s_r7_cyc", text="最终确认云帆项目利润变动+3%", speaker="owner", track="mic", start_ms=2000, end_ms=2900)
+    o1 = vault.upsert_from_agent(
+        session_id="s_r7_cyc",
+        category="client_project",
+        title="云帆项目利润",
+        summary="云帆项目利润变动+3%",
+        tags=[],
+        source_utterance_id="u_c1",
+        source_quote="云帆项目利润变动+3%",
+        episode_utterances={"u_c1": u_c1},
+    )
+    o2 = vault.upsert_from_agent(
+        session_id="s_r7_cyc",
+        category="client_project",
+        title="云帆项目利润",
+        summary="云帆项目利润变动-3%",
+        tags=[],
+        source_utterance_id="u_c2",
+        source_quote="云帆项目利润变动-3%",
+        episode_utterances={"u_c2": u_c2},
+    )
+    o3 = vault.upsert_from_agent(
+        session_id="s_r7_cyc",
+        category="client_project",
+        title="云帆项目利润",
+        summary="云帆项目利润变动+3%",
+        tags=[],
+        source_utterance_id="u_c3",
+        source_quote="云帆项目利润变动+3%",
+        episode_utterances={"u_c3": u_c3},
+    )
+    assert o1.action == "inserted" and o2.action == "merged" and o3.action == "merged"
+    assert o3.item is not None and o2.item is not None
+    assert o3.item.cursor_seq > o2.item.cursor_seq
+    assert "+3%" in o3.item.summary and "-3%" not in o3.item.summary
+
+    # 7) [P1-2], [P1-5], [P2-5] /deep-assist, /knowledge-note & WS enforce X-Telecue-Vault-Id, and /knowledge-note returns full playback metadata!
+    app = create_app(
+        asr_provider=_DualTrackScriptedAsrProvider([], []),
+        llm_provider=_InspectingFastLlmProvider(),
+        memory_vault=vault,
+        gateway_auth_token="sec",
+    )
+    with TestClient(app) as client:
+        r_da_409 = client.post(
+            "/api/v1/sessions/s_http/deep-assist",
+            headers={"Authorization": "Bearer sec", "X-Telecue-Vault-Id": "vault_wrong"},
+            json={"session_id": "s_http", "recent_utterances": []},
+        )
+        assert r_da_409.status_code == 409
+
+        r_kn_409 = client.post(
+            "/api/v1/sessions/s_http/knowledge-note",
+            headers={"Authorization": "Bearer sec", "X-Telecue-Vault-Id": "vault_wrong"},
+            json={"session_id": "s_http", "recent_utterances": []},
+        )
+        assert r_kn_409.status_code == 409
+
+        r_kn_pb = client.post(
+            "/api/v1/sessions/s_http_pb/knowledge-note",
+            headers={"Authorization": "Bearer sec", "X-Telecue-Vault-Id": vault.vault_id},
+            json={
+                "session_id": "s_http_pb",
+                "recent_utterances": [
+                    {
+                        "utterance_id": "u_pb_only",
+                        "session_id": "s_http_pb",
+                        "text": "耳机播客拆解生成式搜索流量趋势",
+                        "speaker": "media",
+                        "track": "playback",
+                        "start_ms": 0,
+                        "end_ms": 1500,
+                        "is_final": True,
+                    }
+                ],
+            },
+        )
+        assert r_kn_pb.status_code == 200
+        kn_body = r_kn_pb.json()
+        assert kn_body["title"].startswith("[来源：耳机媒体]")
+        assert kn_body["trust_level"] == "external_unverified"
+        assert kn_body["category"] == "media_insight"
+        assert kn_body["cursor_seq"] > 0
+
     vault.close()
 
 

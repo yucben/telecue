@@ -819,9 +819,18 @@ class AttentionRouter:
         if self._record_insight_card is not None:
             res = self._record_insight_card(card)
             recorded = await res if asyncio.iscoroutine(res) else res
-            # R6-P1-9: If record_insight_card returned None (session was deleted remotely mid-flight),
-            # suppress the WebSocket push so an unbound deleted-session card is never emitted!
+            # R6-P1-9 / R7-P2-6: If record_insight_card returned None (session was deleted remotely mid-flight),
+            # clear insight_loading on the client and suppress the WebSocket card push!
             if recorded is None:
+                await self._send_json(
+                    {
+                        "type": "insight_loading",
+                        "trace_id": trace_id,
+                        "turn_id": turn.turn_id,
+                        "context_version": turn.context_version,
+                        "message": "",
+                    }
+                )
                 return
             card = card.model_copy(
                 update={

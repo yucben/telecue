@@ -83,6 +83,10 @@ data class KnowledgeNoteResult(
     val channel: String,
     val memoryId: String = "",
     val vaultId: String = "",
+    val cursorSeq: Long = 0L,
+    val category: String = "knowledge_insight",
+    val trustLevel: String = "session_memory",
+    val sourceTrack: String = "mic",
 )
 
 interface ReviewGatewayApi {
@@ -108,11 +112,26 @@ interface ReviewGatewayApi {
         currentCueLines: List<String> = emptyList(),
     ): DeepAssistResult? = null
 
+    suspend fun fetchDeepAssist(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+        currentCueLines: List<String> = emptyList(),
+        expectedVaultId: String?,
+    ): DeepAssistResult? = fetchDeepAssist(sessionId, utterances, profile, currentCueLines)
+
     suspend fun captureKnowledgeNote(
         sessionId: String,
         utterances: List<UtteranceEntity>,
         profile: SellerProfile,
     ): KnowledgeNoteResult? = null
+
+    suspend fun captureKnowledgeNote(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+        expectedVaultId: String?,
+    ): KnowledgeNoteResult? = captureKnowledgeNote(sessionId, utterances, profile)
 
     suspend fun fetchMemorySync(
         afterCursor: Long = 0L,
@@ -148,6 +167,7 @@ class OkHttpReviewGatewayApi(
         readTimeoutSeconds = 25L,
         writeTimeoutSeconds = 15L,
     ),
+    private val defaultExpectedVaultId: String? = null,
 ) : ReviewGatewayApi {
     constructor(
         baseHttpUrl: String,
@@ -158,6 +178,20 @@ class OkHttpReviewGatewayApi(
             writeTimeoutSeconds = 15L,
         ),
     ) : this({ baseHttpUrl }, { authToken }, httpClient)
+
+    fun pinnedTo(
+        fixedHttpUrl: String,
+        fixedAuthToken: String,
+        fixedExpectedVaultId: String? = defaultExpectedVaultId,
+    ): OkHttpReviewGatewayApi = OkHttpReviewGatewayApi(
+        baseHttpUrlProvider = { fixedHttpUrl },
+        authTokenProvider = { fixedAuthToken },
+        httpClient = httpClient,
+        defaultExpectedVaultId = fixedExpectedVaultId,
+    )
+
+    private fun resolveExpectedVaultHeader(explicitExpectedVaultId: String?): String =
+        (explicitExpectedVaultId ?: defaultExpectedVaultId)?.trim().orEmpty()
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -194,7 +228,7 @@ class OkHttpReviewGatewayApi(
         val reqBuilder = Request.Builder()
             .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/review")
             .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
+        val cleanExpectedVid = resolveExpectedVaultHeader(expectedVaultId)
         if (cleanExpectedVid.isNotEmpty()) {
             reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
         }
@@ -217,6 +251,14 @@ class OkHttpReviewGatewayApi(
         utterances: List<UtteranceEntity>,
         profile: SellerProfile,
         currentCueLines: List<String>,
+    ): DeepAssistResult? = fetchDeepAssist(sessionId, utterances, profile, currentCueLines, expectedVaultId = null)
+
+    override suspend fun fetchDeepAssist(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+        currentCueLines: List<String>,
+        expectedVaultId: String?,
     ): DeepAssistResult? = withContext(Dispatchers.IO) {
         val bodyJson = buildJsonObject {
             put("session_id", sessionId)
@@ -258,6 +300,10 @@ class OkHttpReviewGatewayApi(
         val reqBuilder = Request.Builder()
             .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/deep-assist")
             .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val cleanExpectedVid = resolveExpectedVaultHeader(expectedVaultId)
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
+        }
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -282,6 +328,13 @@ class OkHttpReviewGatewayApi(
         sessionId: String,
         utterances: List<UtteranceEntity>,
         profile: SellerProfile,
+    ): KnowledgeNoteResult? = captureKnowledgeNote(sessionId, utterances, profile, expectedVaultId = null)
+
+    override suspend fun captureKnowledgeNote(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        profile: SellerProfile,
+        expectedVaultId: String?,
     ): KnowledgeNoteResult? = withContext(Dispatchers.IO) {
         val bodyJson = buildJsonObject {
             put("session_id", sessionId)
@@ -316,6 +369,10 @@ class OkHttpReviewGatewayApi(
         val reqBuilder = Request.Builder()
             .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/knowledge-note")
             .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val cleanExpectedVid = resolveExpectedVaultHeader(expectedVaultId)
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
+        }
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -334,6 +391,10 @@ class OkHttpReviewGatewayApi(
                     channel = root["channel"]?.jsonPrimitive?.content ?: "slow",
                     memoryId = root["memory_id"]?.jsonPrimitive?.content.orEmpty(),
                     vaultId = root["vault_id"]?.jsonPrimitive?.content.orEmpty(),
+                    cursorSeq = root["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    category = root["category"]?.jsonPrimitive?.content ?: "knowledge_insight",
+                    trustLevel = root["trust_level"]?.jsonPrimitive?.content ?: "session_memory",
+                    sourceTrack = root["source_track"]?.jsonPrimitive?.content ?: "mic",
                 )
             }
         }.getOrNull()
@@ -379,7 +440,7 @@ class OkHttpReviewGatewayApi(
     ): Pair<Boolean, SyncedSecondBrainMemory?> = withContext(Dispatchers.IO) {
         val cleanId = memoryId.trim()
         val cleanSid = sessionId?.trim().orEmpty()
-        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
+        val cleanExpectedVid = resolveExpectedVaultHeader(expectedVaultId)
         val base = baseHttpUrlProvider().trim().trimEnd('/')
         if (cleanId.isEmpty() || base.isEmpty()) return@withContext (false to null)
         val payloadJson = if (cleanSid.isNotEmpty()) {
@@ -423,7 +484,7 @@ class OkHttpReviewGatewayApi(
         expectedVaultId: String?,
     ): Boolean = withContext(Dispatchers.IO) {
         val cleanSid = sessionId.trim()
-        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
+        val cleanExpectedVid = resolveExpectedVaultHeader(expectedVaultId)
         val base = baseHttpUrlProvider().trim().trimEnd('/')
         if (cleanSid.isEmpty() || base.isEmpty()) return@withContext false
         val reqBuilder = Request.Builder()
@@ -650,8 +711,9 @@ class SellerReviewRepository(
         return sessionLock.withLock {
             val allUtterances = utteranceDao.listForSession(sessionId)
             val cues = cueDao.listForSession(sessionId)
+            val profile = profileRepository.loadOrDefault()
             val sessionStatus = sessionDao?.getById(sessionId)?.status.orEmpty()
-            val inputFp = computeReviewInputFingerprint(sessionStatus, allUtterances, cues)
+            val inputFp = computeReviewInputFingerprint(sessionStatus, allUtterances, cues, profile)
             if (preferCachedOnline) {
                 val cachedOnline = reviewMutex.withLock {
                     reviewDao.getBySessionId(sessionId)
@@ -670,7 +732,6 @@ class SellerReviewRepository(
                 .filter { it.track == "playback" || it.speakerRole.equals("MEDIA", ignoreCase = true) }
                 .mapTo(mutableSetOf()) { it.utteranceId }
             val refreshed = if (onlineApi != null) {
-                val profile = profileRepository.loadOrDefault()
                 onlineApi.fetchReview(sessionId, allUtterances, cues, profile, expectedVaultId)?.let { online ->
                     // N17: Reject any online commitment referencing a playback/MEDIA utterance!
                     online.copy(
@@ -689,10 +750,12 @@ class SellerReviewRepository(
                 val sessionDeleted = sessionDao != null && sessionDao.getById(sessionId) == null
                 val latestUtterances = utteranceDao.listForSession(sessionId)
                 val latestCues = cueDao.listForSession(sessionId)
+                val latestProfile = profileRepository.loadOrDefault()
                 val latestFp = computeReviewInputFingerprint(
                     sessionDao?.getById(sessionId)?.status.orEmpty(),
                     latestUtterances,
                     latestCues,
+                    latestProfile,
                 )
                 val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
                 if (refreshed != null) {
@@ -813,16 +876,34 @@ class SellerReviewRepository(
         sessionStatus: String,
         utterances: List<UtteranceEntity>,
         cues: List<CueEntity>,
+        profile: SellerProfile,
     ): String {
         val raw = buildString {
             append(sessionStatus).append("::")
             utterances.forEach { u ->
-                append(u.utteranceId).append('|').append(u.track).append('|').append(u.text).append('\n')
+                append(u.utteranceId).append('|')
+                    .append(u.track).append('|')
+                    .append(u.speakerRole).append('|')
+                    .append(u.text).append('\n')
             }
             append("::")
             cues.forEach { c ->
-                append(c.cueId).append('|').append(c.dismissed).append('\n')
+                append(c.cueId).append('|')
+                    .append(c.dismissed).append('|')
+                    .append(c.topicKey).append('|')
+                    .append(c.category).append('|')
+                    .append(c.line1).append('|')
+                    .append(c.line2).append('\n')
             }
+            append("::")
+            append(profile.ownerName).append('|')
+                .append(profile.productSummary).append('|')
+                .append(profile.profileRevision).append('\n')
+            append(profile.pricingBoundaries.joinToString("\u001f")).append('\n')
+            append(profile.deliveryBoundaries.joinToString("\u001f")).append('\n')
+            append(profile.capabilities.joinToString("\u001f")).append('\n')
+            append(profile.knownTopics.joinToString("\u001f")).append('\n')
+            append(profile.blindSpots.joinToString("\u001f"))
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }

@@ -450,7 +450,12 @@ fun TelecueShellScreen(
                                             is CueSlotState.Showing -> listOfNotNull(s.cue.line1, s.cue.line2)
                                             else -> emptyList()
                                         }
-                                        val allowed = container.canUploadSessionToCurrentGateway(sid)
+                                        val (allowed, fetchedAssist) = container.executeDeepAssistSafely(
+                                            sessionId = sid,
+                                            utterances = fallbackUtts,
+                                            profile = sellerProfile,
+                                            currentCueLines = cueLines,
+                                        )
                                         deepAssistResult = if (!allowed) {
                                             DeepAssistResult(
                                                 headline = "已隔离原网关会话",
@@ -460,12 +465,7 @@ fun TelecueShellScreen(
                                                 channel = "fallback",
                                             )
                                         } else {
-                                            container.reviewApi.fetchDeepAssist(
-                                                sessionId = sid,
-                                                utterances = fallbackUtts,
-                                                profile = sellerProfile,
-                                                currentCueLines = cueLines,
-                                            ) ?: DeepAssistResult(
+                                            fetchedAssist ?: DeepAssistResult(
                                                 headline = "未能获取深度解答",
                                                 conceptBreakdown = "请确认网关在线且已转写出几句内容后再试。",
                                                 keyPoints = emptyList(),
@@ -507,16 +507,14 @@ fun TelecueShellScreen(
                                         } else {
                                             dbUtts
                                         }
-                                        val note = if (container.canUploadSessionToCurrentGateway(sid)) {
-                                            container.reviewApi.captureKnowledgeNote(
-                                                sessionId = sid,
-                                                utterances = fallbackUtts,
-                                                profile = sellerProfile,
-                                            )
-                                        } else {
-                                            null
-                                        }
-                                        if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
+                                        val (allowedNote, note) = container.captureKnowledgeNoteSafely(
+                                            sessionId = sid,
+                                            utterances = fallbackUtts,
+                                            profile = sellerProfile,
+                                        )
+                                        if (!allowedNote) {
+                                            noteBanner = "该会话录自原网关，请切回原网关或开启新会话后再保存知识卡片"
+                                        } else if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
                                             val syncedToGateway = note.memoryId.startsWith("mem_")
                                             val resolvedFactId = note.memoryId.ifBlank {
                                                 "kn_${UUID.randomUUID().toString().take(8)}"
@@ -530,6 +528,9 @@ fun TelecueShellScreen(
                                                 tags = note.tags,
                                                 sourceExcerpt = note.sourceExcerpt,
                                                 originVaultId = if (syncedToGateway) note.vaultId else "",
+                                                cursorSeq = note.cursorSeq,
+                                                category = note.category,
+                                                trustLevel = if (syncedToGateway) note.trustLevel else "knowledge_card",
                                             )
                                             if (saved) {
                                                 noteBanner = if (syncedToGateway) {
@@ -538,7 +539,7 @@ fun TelecueShellScreen(
                                                     "已保存在本机知识卡：${note.title}（未写入电脑记忆库）"
                                                 }
                                             } else {
-                                                noteBanner = "请先开启或选择一个有效会话再保存知识卡片"
+                                                noteBanner = "该知识卡片已被撤销或请先开启有效会话"
                                             }
                                         } else {
                                             noteBanner = "暂无足够转写内容，请先收听几句再点「记为知识」"

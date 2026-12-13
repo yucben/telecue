@@ -231,9 +231,13 @@ def create_app(
         session_id: str,
         payload: DeepAssistRequest,
         authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
     ) -> DeepAssistResponse:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
         utterances_text = "\n".join(
             f"[{u.speaker}] {u.text.strip()}"
             for u in payload.recent_utterances[-16:]
@@ -310,9 +314,13 @@ def create_app(
         session_id: str,
         payload: KnowledgeNoteRequest,
         authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
     ) -> KnowledgeNoteResponse:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
         raw_recent = payload.recent_utterances[-16:]
         snapshot_by_id = {u.utterance_id: u for u in raw_recent if u.utterance_id}
         active_recent = await asyncio.to_thread(
@@ -404,11 +412,15 @@ def create_app(
                 session_id=session_id,
                 vault_id=vault.vault_id,
                 memory_id=saved_fb.memory_id,
-                title=fb_title,
+                cursor_seq=saved_fb.cursor_seq,
+                category=saved_fb.category,
+                trust_level=saved_fb.trust_level,
+                source_track=saved_fb.source_track,
+                title=saved_fb.title,
                 summary=post_excerpt,
                 key_points=fb_pts,
-                tags=fb_tags,
-                source_excerpt=post_excerpt,
+                tags=saved_fb.tags or fb_tags,
+                source_excerpt=saved_fb.source_quote,
                 channel="fallback",
             )
         title = str(parsed.get("title") or f"知识摘录：{joined_excerpt[:16]}").strip()[:80]
@@ -454,11 +466,15 @@ def create_app(
             session_id=session_id,
             vault_id=vault.vault_id,
             memory_id=saved_note.memory_id,
-            title=title,
+            cursor_seq=saved_note.cursor_seq,
+            category=saved_note.category,
+            trust_level=saved_note.trust_level,
+            source_track=saved_note.source_track,
+            title=saved_note.title,
             summary=summary,
             key_points=key_points,
-            tags=tags,
-            source_excerpt=source_excerpt,
+            tags=saved_note.tags or tags,
+            source_excerpt=saved_note.source_quote,
             channel=channel,
         )
 
@@ -564,6 +580,10 @@ def create_app(
         provided_token = _extract_bearer(websocket.headers.get("authorization"))
         if not _token_matches(auth_token, provided_token):
             await websocket.close(code=4401, reason="Unauthorized")
+            return
+        expected_ws_vid = (websocket.headers.get("x-telecue-vault-id") or "").strip()
+        if expected_ws_vid and expected_ws_vid != vault.vault_id:
+            await websocket.close(code=4409, reason="vault_id_mismatch")
             return
 
         await websocket.accept()
@@ -1244,6 +1264,8 @@ def create_app(
                     if protocol_version >= 2:
                         ack_payload["protocol_version"] = protocol_version
                         ack_payload["stream_epoch"] = stream_epoch
+                        if protocol_version >= 3:
+                            ack_payload["vault_id"] = vault.vault_id
                         caps = [
                             "audio_sequence",
                             "cumulative_ack",

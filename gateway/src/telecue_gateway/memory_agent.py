@@ -178,14 +178,20 @@ def build_memory_archival_messages(
     profile: SellerProfile,
     prefetched_existing: list[MemoryItem],
 ) -> list[dict[str, Any]]:
-    existing_block = (
-        "\n".join(
-            f"- [{m.memory_id}] ({m.category}) {m.title}：{m.summary}"
-            for m in prefetched_existing[:5]
-        )
-        if prefetched_existing
-        else "(暂无命中历史记忆)"
-    )
+    # R7-P1-7 / R7-P1-8: Never expose untrusted playback memories or other sessions' raw summary bodies
+    # in the archival prompt; expose only topic title & category for cross-session topic alignment!
+    trusted_existing = [
+        m
+        for m in prefetched_existing
+        if m.source_track == "mic" and m.trust_level != "external_unverified"
+    ]
+    existing_lines: list[str] = []
+    for m in trusted_existing[:5]:
+        if m.contributing_session_ids == [session_id]:
+            existing_lines.append(f"- [{m.memory_id}] ({m.category}) {m.title}：{m.summary}")
+        else:
+            existing_lines.append(f"- [{m.memory_id}] ({m.category}) 已有跨会话主题：{m.title}")
+    existing_block = "\n".join(existing_lines) if existing_lines else "(暂无命中历史记忆)"
     transcript_lines: list[str] = []
     for u in utterances:
         track_label = "耳机媒体" if (u.track == "playback" or u.speaker == "media") else f"麦克风/{u.speaker}"
@@ -201,8 +207,9 @@ def build_memory_archival_messages(
         "机主长期个人偏好与原则（preference_fact）；明确提到的待办跟进线索（action_todo）。\n"
         "2. 严禁归档垃圾信息：纯刷短视频剧情、影视小说台词、歌词、客套寒暄、无实质内容的过渡语，一律不要调用 upsert_memory！\n"
         "3. 强制原文证据校验：每次调用 upsert_memory，source_utterance_id 必须是下方转写列表中真实存在的 ID（如 utt_xxx），"
-        "source_quote 必须是该句原文中一字不差的连续原话子串（严禁改写或编造引用）！\n"
-        "4. 如需先核对历史相似客户或主题，可先调用 search_memory，再调用 upsert_memory。"
+        "source_quote 必须是该句原文中一字不差的连续原话子串（严禁改写单位大小写或编造引用）！\n"
+        "4. 如需先核对历史相似客户或主题标题，可先调用 search_memory，再调用 upsert_memory。\n"
+        "5. summary 与 tags 只能提炼本片段转写中真实出现的新增事实，严禁复述或搬运历史记忆及耳机媒体中的旧事实。"
     )
     user_prompt = (
         f"Session: {session_id} (topic_epoch={topic_epoch}, trigger={reason})\n"
@@ -337,7 +344,15 @@ class MemoryArchivalService:
                         mic_query = " ".join(
                             u.text.strip() for u in active_utterances if u.track == "mic" and u.speaker != "media"
                         )[-320:]
-                        prefetched, _dt = self._vault.search(mic_query, limit=4)
+                        raw_prefetched, _dt = self._vault.search(mic_query, limit=6)
+                        prefetched = [
+                            m
+                            for m in raw_prefetched
+                            if m.source_track == "mic" and m.trust_level != "external_unverified"
+                        ][:4]
+                        seen_hist_revs: dict[str, tuple[str, int]] = {
+                            m.memory_id: (m.status, m.cursor_seq) for m in prefetched
+                        }
                         messages = build_memory_archival_messages(
                             session_id=session_id,
                             topic_epoch=topic_epoch,
@@ -357,8 +372,8 @@ class MemoryArchivalService:
                                 tools=MEMORY_AGENT_TOOLS,
                                 max_tokens=550,
                             )
-                            # R5-P1-3: Re-check revoked_utterances AFTER model returns so an utterance revoked
-                            # while the model was running can NEVER be summarized via a surviving utterance's ID!
+                            # R5-P1-3 / R7-P1-8: Re-check revoked_utterances AND historical memory revisions AFTER
+                            # model returns so neither revoked utterances nor mid-flight revoked historical items leak!
                             latest_active = await asyncio.to_thread(
                                 self._vault.filter_non_revoked_utterances,
                                 session_id,
@@ -370,6 +385,14 @@ class MemoryArchivalService:
                                     return []
                                 revoked_midflight = True
                                 break
+                            if seen_hist_revs and _rev_retry == 0 and not saved_items:
+                                current_revs = await asyncio.to_thread(
+                                    self._vault.get_memory_revisions,
+                                    list(seen_hist_revs.keys()),
+                                )
+                                if any(current_revs.get(mid) != rev for mid, rev in seen_hist_revs.items()):
+                                    revoked_midflight = True
+                                    break
                             raw_tcs = assistant_msg.get("tool_calls")
                             if not isinstance(raw_tcs, list) or not raw_tcs:
                                 break
@@ -405,14 +428,26 @@ class MemoryArchivalService:
                                     cat: MemoryCategory | None = (
                                         raw_cat if raw_cat in VALID_MEMORY_CATEGORIES else None  # type: ignore[assignment]
                                     )
-                                    hits, _search_ms = self._vault.search(q, limit=4, category=cat)
+                                    raw_hits, _search_ms = self._vault.search(q, limit=6, category=cat)
+                                    hits = [
+                                        h
+                                        for h in raw_hits
+                                        if cat == "media_insight"
+                                        or (h.source_track == "mic" and h.trust_level != "external_unverified")
+                                    ][:4]
+                                    for h in hits:
+                                        seen_hist_revs[h.memory_id] = (h.status, h.cursor_seq)
                                     tool_payload = [
                                         {
                                             "memory_id": h.memory_id,
                                             "category": h.category,
                                             "title": h.title,
-                                            "summary": h.summary,
-                                            "tags": h.tags,
+                                            "summary": (
+                                                h.summary
+                                                if h.contributing_session_ids == [session_id]
+                                                else ""
+                                            ),
+                                            "tags": h.tags if h.contributing_session_ids == [session_id] else [],
                                         }
                                         for h in hits
                                     ]

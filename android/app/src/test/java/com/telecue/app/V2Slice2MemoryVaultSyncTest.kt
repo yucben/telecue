@@ -1397,4 +1397,264 @@ class V2Slice2MemoryVaultSyncTest {
         assertEquals(CommitmentStatus.CONFIRMED, thirdCall.commitmentCandidates.first().status)
         assertEquals(2, fpCalls)
     }
+
+    @Test
+    fun `r7 regressions ws reconnect origin guard failed probe pinned api delete target delayed note profile fp and dismissed roundtrip`() = runTest {
+        // 1) [R7-P1-1] & [R7-P2-6] WS reconnect/resume MUST NOT transmit recentUtterances when endpoint changes,
+        // and blank InsightLoading clears stuck loading indicator!
+        var connectCalls = 0
+        var activeHttpEp = "https://ep-a.example"
+        val wsGw = MemoryPushFakeGateway()
+        val countingGw = object : GatewayClient by wsGw {
+            override suspend fun connectV3(
+                sessionId: String,
+                sellerProfile: SellerProfile,
+                contextVersion: Int,
+                streamEpoch: Int,
+                recentUtterances: List<UtteranceEntity>,
+                profileRevision: Int,
+                protocolVersion: Int,
+                topicEpoch: Int,
+                ambientAuto: Boolean,
+                expectedVaultId: String?,
+                overrideWsUrl: String?,
+            ): GatewayConnectionHandle {
+                connectCalls += 1
+                return wsGw.connectV3(
+                    sessionId,
+                    sellerProfile,
+                    contextVersion,
+                    streamEpoch,
+                    recentUtterances,
+                    profileRevision,
+                    protocolVersion,
+                    topicEpoch,
+                    ambientAuto,
+                    expectedVaultId,
+                    overrideWsUrl,
+                )
+            }
+        }
+        val profileRepo = SellerProfileRepository(db.sellerProfileDao())
+        val wsController = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = countingGw,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = profileRepo,
+            tickIntervalMs = 0L,
+            canConnectSessionToGateway = { sid ->
+                cursorStore.recordReviewJobOrigin(sid, "vault_A", activeHttpEp)
+                cursorStore.getReviewJobOriginEndpoint(sid) == activeHttpEp
+            },
+        )
+        wsController.startSession(this, "sess_ws_a")
+        advanceUntilIdle()
+        assertEquals(1, connectCalls)
+        wsGw.eventsChannel.trySend(GatewayEvent.InsightLoading("tr_1", "turn_1", 1, "第二大脑思考中…"))
+        advanceUntilIdle()
+        assertEquals("第二大脑思考中…", wsController.uiState.value.insightLoadingMessage)
+        wsGw.eventsChannel.trySend(GatewayEvent.InsightLoading("tr_1", "turn_1", 1, ""))
+        advanceUntilIdle()
+        assertEquals(null, wsController.uiState.value.insightLoadingMessage)
+
+        // Switch active endpoint to B and simulate WebSocket drop -> automatic reconnect MUST be blocked!
+        activeHttpEp = "https://ep-b.example"
+        wsGw.eventsChannel.trySend(GatewayEvent.Disconnected("network_drop"))
+        advanceUntilIdle()
+        assertEquals(1, connectCalls)
+        wsController.pauseManual()
+        assertTrue(!wsController.resumeManual(this))
+        assertEquals(1, connectCalls)
+
+        // 2) [R7-P1-2] Failed / 503 vault probe (fetchMemorySync == null) MUST block upload when originVaultId is non-blank!
+        db.sessionDao().upsert(SessionEntity("sess_probe_503", "Probe503", "ENDED", "NONE", 1000L, 2000L))
+        cursorStore.recordReviewJobOrigin("sess_probe_503", "vault_A", "https://ep-a.example")
+        val failingProbeApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch? = null
+        }
+        val (safeTargetOn503, _) = memoryRepo.resolveSafeReviewTarget(
+            sessionId = "sess_probe_503",
+            gatewayApi = failingProbeApi,
+            currentEndpoint = "https://ep-a.example",
+        )
+        assertEquals(null, safeTargetOn503)
+
+        // 3) [R7-P1-3] Pinned OkHttpReviewGatewayApi stays bound to fixed URL & X-Telecue-Vault-Id even if mutable provider changes!
+        var mutableUrl = "http://127.0.0.1:9"
+        val dynamicApi = com.telecue.app.review.OkHttpReviewGatewayApi(
+            baseHttpUrlProvider = { mutableUrl },
+            authTokenProvider = { "tok_a" },
+        )
+        val pinned = dynamicApi.pinnedTo("http://127.0.0.1:9", "tok_a", "vault_A")
+        mutableUrl = "http://127.0.0.1:1"
+        assertEquals(null, pinned.captureKnowledgeNote("sess_pin", emptyList(), SellerProfile()))
+
+        // 4) [R7-P1-4] Deleting session S (recorded on vault_A) while active on vault_B queues deletion ONLY under vault_A!
+        db.sessionDao().upsert(SessionEntity("sess_del_origin_a", "OriginA", "ENDED", "NONE", 1000L, 2000L))
+        cursorStore.recordReviewJobOrigin("sess_del_origin_a", "vault_A", "https://ep-a.example")
+        cursorStore.resetActiveVaultMirror("vault_B")
+        memoryRepo.deleteSessionCascade("sess_del_origin_a")
+        // Vault B's pending deletion outbox MUST NOT contain sess_del_origin_a!
+        assertTrue("sess_del_origin_a" !in cursorStore.getPendingDeletedSessions())
+        var deletedOnB = false
+        var deletedOnA = false
+        val syncBApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_B", nextCursor = 1L)
+            override suspend fun deleteGatewaySession(sessionId: String, expectedVaultId: String?): Boolean {
+                deletedOnB = true
+                return true
+            }
+        }
+        memoryRepo.syncFromGateway(syncBApi, currentEndpoint = "https://ep-b.example")
+        assertTrue(!deletedOnB)
+
+        val syncAApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_A", nextCursor = 5L)
+            override suspend fun deleteGatewaySession(sessionId: String, expectedVaultId: String?): Boolean {
+                if (sessionId == "sess_del_origin_a" && expectedVaultId == "vault_A") {
+                    deletedOnA = true
+                    return true
+                }
+                return false
+            }
+        }
+        memoryRepo.syncFromGateway(syncAApi, currentEndpoint = "https://ep-a.example")
+        assertTrue(deletedOnA)
+
+        // 5) [R7-P1-5] & [R7-P2-5] Delayed knowledge-note response cannot resurrect remotely revoked memory,
+        // and playback knowledge notes preserve external_unverified & ownerApproved=false!
+        db.sessionDao().upsert(SessionEntity("sess_kn_race", "KnRace", "ACTIVE", "NONE", 1000L, null))
+        val revokeSyncApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(
+                    vaultId = "vault_A",
+                    memories = listOf(
+                        SyncedSecondBrainMemory(
+                            memoryId = "mem_delayed_kn",
+                            vaultId = "vault_A",
+                            cursorSeq = 20L,
+                            sessionId = "sess_kn_race",
+                            status = "revoked",
+                        ),
+                    ),
+                    nextCursor = 20L,
+                )
+        }
+        memoryRepo.syncFromGateway(revokeSyncApi, currentEndpoint = "https://ep-a.example")
+        val savedDelayed = memoryRepo.saveKnowledgeNoteFact(
+            sessionId = "sess_kn_race",
+            factId = "mem_delayed_kn",
+            title = "不应复活的旧知识卡",
+            summary = "游标19已被游标20撤销",
+            keyPoints = emptyList(),
+            tags = emptyList(),
+            sourceExcerpt = "",
+            originVaultId = "vault_A",
+            cursorSeq = 19L,
+            trustLevel = "session_memory",
+        )
+        assertTrue(!savedDelayed)
+        assertNull(db.memoryFactDao().getById("mem_delayed_kn"))
+
+        val savedPbKn = memoryRepo.saveKnowledgeNoteFact(
+            sessionId = "sess_kn_race",
+            factId = "mem_pb_kn",
+            title = "[来源：耳机媒体] 播客洞察",
+            summary = "播客媒体内容",
+            keyPoints = emptyList(),
+            tags = listOf("媒体"),
+            sourceExcerpt = "播客媒体内容",
+            originVaultId = "vault_A",
+            cursorSeq = 21L,
+            category = "media_insight",
+            trustLevel = "external_unverified",
+        )
+        assertTrue(savedPbKn)
+        val pbFact = db.memoryFactDao().getById("mem_pb_kn")!!
+        assertEquals("external_unverified", pbFact.trustLevel)
+        assertTrue(!pbFact.ownerApproved)
+
+        // 6) [R7-P2-1] Session started on endpoint B while vaultId is unbound ("") is NEVER contaminated by vault_A!
+        cursorStore.resetActiveVaultMirror("")
+        cursorStore.recordReviewJobOrigin("sess_new_on_b", "", "https://ep-b.example")
+        cursorStore.recordReviewJobOrigin("sess_new_on_b", "vault_A", "https://ep-a.example")
+        assertEquals("", cursorStore.getReviewJobOriginVault("sess_new_on_b"))
+        assertEquals("https://ep-b.example", cursorStore.getReviewJobOriginEndpoint("sess_new_on_b"))
+        cursorStore.adoptUnboundPendingOperations("vault_B", "https://ep-b.example")
+        assertEquals("vault_B", cursorStore.getReviewJobOriginVault("sess_new_on_b"))
+
+        // 7) [R7-P2-3] Editing SellerProfile pricingBoundaries invalidates cached online review fingerprint!
+        val sellerReviewRepo = SellerReviewRepository(
+            reviewDao = db.sessionReviewDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            profileRepository = profileRepo,
+            sessionDao = db.sessionDao(),
+        )
+        db.sessionDao().upsert(SessionEntity("sess_prof_fp", "ProfFp", "ENDED", "NONE", 1000L, 2000L))
+        db.utteranceDao().upsert(UtteranceEntity("u_pf_1", "sess_prof_fp", "客户问报价底线", "INTERLOCUTOR", null, 0L, 1000L))
+        var profReviewCalls = 0
+        val profApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData {
+                profReviewCalls += 1
+                return SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = profile.pricingBoundaries,
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = emptyList(),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow",
+                )
+            }
+        }
+        profileRepo.save(SellerProfile(pricingBoundaries = listOf("年付最低9折")))
+        assertEquals(listOf("年付最低9折"), sellerReviewRepo.loadOfflineOrRefresh("sess_prof_fp", profApi, preferCachedOnline = true).newKnowledgeAndBlindSpots)
+        assertEquals(1, profReviewCalls)
+        profileRepo.save(SellerProfile(pricingBoundaries = listOf("一口价不打折")))
+        assertEquals(listOf("一口价不打折"), sellerReviewRepo.loadOfflineOrRefresh("sess_prof_fp", profApi, preferCachedOnline = true).newKnowledgeAndBlindSpots)
+        assertEquals(2, profReviewCalls)
+
+        // 8) [R7-P2-4] Dismissed card on vault_A stays dismissed after vault_A -> vault_B -> vault_A round trip!
+        cursorStore.resetActiveVaultMirror("vault_A")
+        val cardRoundTripApiA = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                if (afterCursor == 0L) {
+                    GatewayMemorySyncBatch(
+                        vaultId = "vault_A",
+                        cards = listOf(
+                            SyncedInsightCardDelta(
+                                card = SecondBrainInsightCard("c_rt_a", "tr", "sess_a", "u", "voice_answer", "卡片A", "内容A", vaultId = "vault_A", cursorSeq = 1L),
+                                cursorSeq = 1L,
+                                status = "active",
+                            ),
+                        ),
+                        nextCursor = 1L,
+                    )
+                } else {
+                    GatewayMemorySyncBatch(vaultId = "vault_A", nextCursor = 1L)
+                }
+        }
+        memoryRepo.syncFromGateway(cardRoundTripApiA, currentEndpoint = "https://ep-a.example")
+        assertEquals(listOf("c_rt_a"), memoryRepo.loadActiveInsightCards().map { it.cardId })
+        memoryRepo.dismissSyncedInsightCard("c_rt_a")
+        assertTrue(memoryRepo.loadActiveInsightCards().isEmpty())
+        memoryRepo.syncFromGateway(syncBApi, currentEndpoint = "https://ep-b.example")
+        memoryRepo.syncFromGateway(cardRoundTripApiA, currentEndpoint = "https://ep-a.example")
+        assertTrue(memoryRepo.loadActiveInsightCards().none { it.cardId == "c_rt_a" })
+    }
 }
