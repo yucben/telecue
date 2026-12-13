@@ -64,13 +64,18 @@ def encode_v3_audio_frame(
     return header + pcm_bytes
 
 
-def parse_binary_audio_frame(raw: bytes, *, negotiated_v2: bool = True) -> DecodedAudioFrame:
-    """Decode a sequenced binary audio frame (TCQ2 or TCQ3) when protocol_version >= 2 was negotiated.
-
-    In sequenced mode, unframed or truncated payloads raise ValueError rather than falling back silently.
-    """
-    if negotiated_v2:
+def parse_binary_audio_frame(
+    raw: bytes,
+    *,
+    negotiated_v2: bool = True,
+    negotiated_version: int | None = None,
+) -> DecodedAudioFrame:
+    """Decode a sequenced binary audio frame matching the negotiated protocol version (1, 2, or 3)."""
+    eff_ver = negotiated_version if negotiated_version is not None else (3 if negotiated_v2 else 1)
+    if eff_ver >= 2:
         if len(raw) >= 4 and raw[:4] == V3_AUDIO_MAGIC:
+            if eff_ver < 3:
+                raise ValueError("TCQ3 frame received on protocol_version < 3 connection")
             if len(raw) < V3_AUDIO_HEADER_SIZE:
                 raise ValueError("Truncated v3 TCQ3 frame header")
             _magic, stream_epoch, audio_seq, sample_count, track_id, capture_wall_ms = (

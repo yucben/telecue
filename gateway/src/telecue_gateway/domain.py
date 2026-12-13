@@ -48,7 +48,9 @@ class Utterance(BaseModel):
     text: str
     speaker: SpeakerRole = "uncertain"
     track: AudioTrack = "mic"
+    capture_start_wall_ms: int = Field(default=0, ge=0)
     capture_wall_ms: int = Field(default=0, ge=0)
+    topic_epoch: int = Field(default=1, ge=1)
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     is_final: bool = True

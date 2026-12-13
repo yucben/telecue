@@ -6,13 +6,64 @@ from dataclasses import dataclass
 
 from telecue_gateway.domain import SellerProfile
 
-# Concrete commercial commitments: Arabic & Chinese discounts, prices (including 块/元/万/¥/$), hard delivery/SLA.
+# Concrete commercial commitments: Arabic & Chinese discounts (bounded so "八五折"/"85折" never matches suffix "五折"/"5折", B02).
 _DISCOUNT_RE = re.compile(
-    r"(?:(?:打\s*)?(?:[1-9](?:\.\d)?|[一二三四五六七八九两半](?:点[一二三四五六七八九])?)\s*折"
-    r"|[1-9]\d?\s*%\s*(?:off|折扣|优惠)"
+    r"(?:(?<![\d.一二三四五六七八九十零两半点])(?:打\s*)?(?:[1-9](?:\.\d|[0-9])?|[一二三四五六七八九两](?:点?[一二三四五六七八九零五])?|半)\s*折"
+    r"|(?<!\d)[1-9]\d?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价)",
     re.IGNORECASE,
 )
+
+_CN_DIGIT_MAP: dict[str, int] = {
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+
+def _canonical_discount_token(raw: str) -> str | None:
+    """Normalize equivalent Chinese/Arabic discount expressions to exact folded value (e.g. 八五折/85折/8.5折 -> discount:8.5)."""
+    s = re.sub(r"\s+", "", raw).lower()
+    if s in ("半价", "打半折", "半折"):
+        return "discount:5.0"
+    if s in ("免费赠送", "全免", "免单"):
+        return f"discount:{s}"
+    m_pct = re.fullmatch(r"([1-9]\d?)%(?:off|折扣|优惠)", s)
+    if m_pct:
+        pct_off = int(m_pct.group(1))
+        fold = round((100 - pct_off) / 10.0, 2)
+        return f"discount:{fold:.1f}"
+    if not s.endswith("折"):
+        return None
+    core = s[:-1]
+    if core.startswith("打"):
+        core = core[1:]
+    if not core:
+        return None
+    if re.fullmatch(r"[1-9]\.\d", core):
+        return f"discount:{float(core):.1f}"
+    if re.fullmatch(r"[1-9]", core):
+        return f"discount:{float(core):.1f}"
+    if re.fullmatch(r"[1-9][0-9]", core):
+        val = int(core) / 10.0
+        return f"discount:{val:.1f}"
+    # Chinese digits: e.g. 七, 八五, 八点五
+    cleaned_cn = core.replace("点", "")
+    if all(ch in _CN_DIGIT_MAP for ch in cleaned_cn):
+        if len(cleaned_cn) == 1:
+            return f"discount:{float(_CN_DIGIT_MAP[cleaned_cn]):.1f}"
+        if len(cleaned_cn) == 2:
+            val = _CN_DIGIT_MAP[cleaned_cn[0]] + (_CN_DIGIT_MAP[cleaned_cn[1]] / 10.0)
+            return f"discount:{val:.1f}"
+    return None
 _PRICE_QUOTE_RE = re.compile(
     r"(?:[¥￥$]\s*\d+(?:[.,]\d+)?(?:\s*[万千kKwW])?(?:/[年月天周])?"
     r"|\d+(?:\.\d+)?\s*(?:万元|万块|块钱|块(?:/[年月天周])?|元(?:/[年月天周])?|美元|美金|USD|RMB|CNY))",
@@ -61,6 +112,9 @@ class PolicyValidationResult:
 
 
 def _normalize_token(token: str) -> str:
+    canon = _canonical_discount_token(token)
+    if canon is not None:
+        return canon
     return re.sub(r"\s+", "", token).lower()
 
 

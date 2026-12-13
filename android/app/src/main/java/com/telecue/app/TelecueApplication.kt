@@ -87,6 +87,7 @@ class TelecueAppContainer(private val appContext: Context) {
         memoryFactDao = database.memoryFactDao(),
         dailyReviewDao = database.dailyReviewDao(),
         database = database,
+        onSessionDeleted = { sid -> purgeDeletedSessionUiState(sid) },
     )
 
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
@@ -188,6 +189,10 @@ class TelecueAppContainer(private val appContext: Context) {
     fun refreshInterruptionObserverAfterPermissions() {
         interruptionObserver.start()
         interruptionObserver.refreshTelephonyRegistration()
+    }
+
+    private fun purgeDeletedSessionUiState(sessionId: String) {
+        sessionController.purgeSessionCards(sessionId)
     }
 
     suspend fun startExclusiveSession(): Boolean = sessionRuntime.startSession()

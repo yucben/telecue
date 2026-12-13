@@ -7,6 +7,7 @@ import com.telecue.app.data.db.CueDao
 import com.telecue.app.data.db.DailyReviewDao
 import com.telecue.app.data.db.DailyReviewEntity
 import com.telecue.app.data.db.MemoryFactDao
+import com.telecue.app.data.db.MemoryFactEntity
 import com.telecue.app.data.db.ReviewJobDao
 import com.telecue.app.data.db.ReviewJobEntity
 import com.telecue.app.data.db.SessionDao
@@ -16,6 +17,7 @@ import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.data.db.UtteranceDao
 import com.telecue.app.domain.CommitmentLifecycle
 import com.telecue.app.domain.CommitmentStatus
+import com.telecue.app.network.SecondBrainInsightCard
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -69,6 +71,7 @@ class DailyMemoryRepository(
     private val memoryFactDao: MemoryFactDao,
     private val dailyReviewDao: DailyReviewDao,
     private val database: TelecueDatabase? = null,
+    private val onSessionDeleted: ((String) -> Unit)? = null,
 ) {
     private val ledgerMutex = Mutex()
 
@@ -481,6 +484,45 @@ class DailyMemoryRepository(
                 generateOrLoadDailyReviewLocked(localDate, zoneId, nowMs)
             }
         }
+        onSessionDeleted?.invoke(sessionId)
+    }
+
+    /**
+     * Saves a SecondBrainInsightCard strictly under its originating `card.sessionId` and refuses
+     * to recreate orphaned memory_facts if that session has already been deleted (B11).
+     */
+    suspend fun saveInsightCardFact(
+        card: SecondBrainInsightCard,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = ledgerMutex.withLock {
+        val targetSid = card.sessionId.trim()
+        if (targetSid.isEmpty() || sessionDao.getById(targetSid) == null) {
+            return@withLock false
+        }
+        val formatted = buildString {
+            append("【").append(card.headline).append("】\n")
+            append(card.summary)
+            if (card.keyPoints.isNotEmpty()) {
+                append("\n")
+                card.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
+            }
+            if (card.suggestedAction.isNotBlank()) {
+                append("→ ").append(card.suggestedAction)
+            }
+        }.trim()
+        memoryFactDao.upsert(
+            MemoryFactEntity(
+                factId = "kn_${card.cardId}",
+                sessionId = targetSid,
+                scopeId = "knowledge_note",
+                summary = formatted,
+                trustLevel = "second_brain_card",
+                sourceRefsJson = card.triggerTurnId,
+                ownerApproved = true,
+                createdAtMs = nowMs,
+            ),
+        )
+        true
     }
 
     private fun decodeList(raw: String): List<String> =

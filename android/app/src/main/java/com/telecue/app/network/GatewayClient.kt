@@ -148,6 +148,24 @@ interface GatewayClient {
         profileRevision: Int = 1,
     ): GatewayConnectionHandle = connect(sessionId, sellerProfile, contextVersion)
 
+    suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int = 1,
+        recentUtterances: List<UtteranceEntity> = emptyList(),
+        profileRevision: Int = 1,
+        protocolVersion: Int = 3,
+        topicEpoch: Int = 1,
+    ): GatewayConnectionHandle = connectV2(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+    )
+
     suspend fun sendAudio(pcm16: ByteArray): Boolean
     suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean =
         sendAudio(pcm16)
@@ -362,6 +380,26 @@ class OkHttpGatewayClient(
         streamEpoch: Int,
         recentUtterances: List<UtteranceEntity>,
         profileRevision: Int,
+    ): GatewayConnectionHandle = connectV3(
+        sessionId = sessionId,
+        sellerProfile = sellerProfile,
+        contextVersion = contextVersion,
+        streamEpoch = streamEpoch,
+        recentUtterances = recentUtterances,
+        profileRevision = profileRevision,
+        protocolVersion = 3,
+        topicEpoch = 1,
+    )
+
+    override suspend fun connectV3(
+        sessionId: String,
+        sellerProfile: SellerProfile,
+        contextVersion: Int,
+        streamEpoch: Int,
+        recentUtterances: List<UtteranceEntity>,
+        profileRevision: Int,
+        protocolVersion: Int,
+        topicEpoch: Int,
     ): GatewayConnectionHandle {
         disconnect()
         val generation = generationSeq.incrementAndGet()
@@ -383,6 +421,8 @@ class OkHttpGatewayClient(
             streamEpoch = streamEpoch,
             recentUtterances = recentUtterances,
             profileRevision = profileRevision,
+            protocolVersion = protocolVersion,
+            topicEpoch = topicEpoch,
         )
 
         val disconnectEmitted = AtomicBoolean(false)
@@ -570,18 +610,25 @@ class OkHttpGatewayClient(
             )
         }
 
-    private fun buildSessionStartJson(
+    internal fun buildSessionStartJson(
         profile: SellerProfile,
         contextVersion: Int,
         streamEpoch: Int = 1,
         recentUtterances: List<UtteranceEntity> = emptyList(),
         profileRevision: Int = 1,
-    ): String =
-        buildJsonObject {
+        protocolVersion: Int = 3,
+        topicEpoch: Int = 1,
+    ): String {
+        val cleanProto = protocolVersion.coerceIn(1, 3)
+        val cleanTopicEpoch = topicEpoch.coerceAtLeast(1)
+        return buildJsonObject {
             put("type", "session_start")
-            put("protocol_version", 3)
+            put("protocol_version", cleanProto)
             put("stream_epoch", streamEpoch)
             put("context_version", contextVersion)
+            if (cleanProto >= 3) {
+                put("topic_epoch", cleanTopicEpoch)
+            }
             put("profile_revision", maxOf(profileRevision, profile.profileRevision))
             put("seller_profile", buildSellerProfileJsonObject(profile))
             if (recentUtterances.isNotEmpty()) {
@@ -594,7 +641,19 @@ class OkHttpGatewayClient(
                                     put("utterance_id", u.utteranceId)
                                     put("session_id", u.sessionId)
                                     put("text", u.text)
-                                    put("speaker", u.speakerRole.lowercase())
+                                    val wireTrack = if (u.track == "playback") "playback" else "mic"
+                                    val wireSpeaker = if (wireTrack == "playback") {
+                                        "media"
+                                    } else {
+                                        val lower = u.speakerRole.lowercase()
+                                        if (lower in setOf("owner", "interlocutor", "uncertain", "media")) lower else "uncertain"
+                                    }
+                                    put("speaker", wireSpeaker)
+                                    if (cleanProto >= 3) {
+                                        put("track", wireTrack)
+                                        put("capture_wall_ms", u.captureWallMs.coerceAtLeast(0L))
+                                        put("topic_epoch", u.topicEpoch.coerceAtLeast(1))
+                                    }
                                     put("start_ms", u.startMs)
                                     put("end_ms", u.endMs)
                                     put("is_final", u.isFinal)
@@ -605,6 +664,7 @@ class OkHttpGatewayClient(
                 )
             }
         }.toString()
+    }
 
     internal fun parseGatewayMessage(raw: String): GatewayEvent? {
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null

@@ -71,9 +71,12 @@ object TelecueNotificationHelper {
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .build()
 
-        runCatching { manager.notify(id, notification) }
-        return true
+        return runCatching {
+            manager.notify(id, notification)
+            true
+        }.getOrDefault(false)
     }
 }

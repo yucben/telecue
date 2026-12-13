@@ -1,37 +1,52 @@
 package com.telecue.app
 
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.telecue.app.audio.AudioCaptureConfig
 import com.telecue.app.audio.AudioFrame
 import com.telecue.app.audio.AudioStreamSource
 import com.telecue.app.audio.AudioTrackKind
 import com.telecue.app.audio.RmsEnergySpeechDetector
+import com.telecue.app.audio.SpeechSegment
 import com.telecue.app.audio.VadConfig
 import com.telecue.app.audio.VadSegmenter
 import com.telecue.app.cue.CueSlotState
 import com.telecue.app.cue.LiveCue
 import com.telecue.app.data.SellerProfileRepository
+import com.telecue.app.data.db.SessionEntity
 import com.telecue.app.data.db.TelecueDatabase
 import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
 import com.telecue.app.domain.SellerProfile
+import com.telecue.app.network.ExponentialBackoffPolicy
 import com.telecue.app.network.GatewayClient
 import com.telecue.app.network.GatewayConnectionHandle
 import com.telecue.app.network.GatewayEvent
+import com.telecue.app.network.OkHttpGatewayClient
 import com.telecue.app.network.SecondBrainInsightCard
 import com.telecue.app.network.encodeV3AudioFrame
+import com.telecue.app.review.DailyMemoryRepository
 import com.telecue.app.session.SessionController
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -65,31 +80,55 @@ class V2Slice1DualTrackAndInsightTest {
         private var gen = 0L
         var channel: Channel<GatewayEvent>? = null
         val dualSent = mutableListOf<SentDualFrame>()
+        val v2SentSeqs = mutableListOf<Long>()
         val resetFlags = mutableListOf<Boolean>()
+        val connectCalls = mutableListOf<Triple<Int, Int, List<UtteranceEntity>>>()
+        val ambientModesSent = mutableListOf<Boolean>()
+        var rejectV3Handshake: Boolean = false
 
         override suspend fun connect(
             sessionId: String,
             sellerProfile: SellerProfile,
             contextVersion: Int,
-        ): GatewayConnectionHandle = connectV2(sessionId, sellerProfile, contextVersion, 1, emptyList())
+        ): GatewayConnectionHandle = connectV3(sessionId, sellerProfile, contextVersion)
 
-        override suspend fun connectV2(
+        override suspend fun connectV3(
             sessionId: String,
             sellerProfile: SellerProfile,
             contextVersion: Int,
             streamEpoch: Int,
             recentUtterances: List<UtteranceEntity>,
             profileRevision: Int,
+            protocolVersion: Int,
+            topicEpoch: Int,
         ): GatewayConnectionHandle {
             gen += 1
+            connectCalls.add(Triple(protocolVersion, topicEpoch, recentUtterances))
             val c = Channel<GatewayEvent>(Channel.UNLIMITED)
             channel = c
             c.trySend(GatewayEvent.Connected)
-            c.trySend(GatewayEvent.SessionAck(sessionId, contextVersion, protocolVersion = 3, streamEpoch = streamEpoch))
+            if (rejectV3Handshake && protocolVersion >= 3) {
+                c.trySend(GatewayEvent.GatewayError("invalid_session_start", "protocol_version<=2 required"))
+            } else {
+                c.trySend(
+                    GatewayEvent.SessionAck(
+                        sessionId = sessionId,
+                        contextVersion = contextVersion,
+                        protocolVersion = protocolVersion,
+                        streamEpoch = streamEpoch,
+                    ),
+                )
+            }
             return GatewayConnectionHandle(sessionId, gen, c.receiveAsFlow())
         }
 
         override suspend fun sendAudio(pcm16: ByteArray): Boolean = true
+
+        override suspend fun sendSequencedAudio(streamEpoch: Int, audioSeq: Long, pcm16: ByteArray): Boolean {
+            v2SentSeqs.add(audioSeq)
+            channel?.trySend(GatewayEvent.AudioAck(streamEpoch, audioSeq))
+            return true
+        }
 
         override suspend fun sendDualTrackAudio(
             streamEpoch: Int,
@@ -103,6 +142,10 @@ class V2Slice1DualTrackAndInsightTest {
             return true
         }
 
+        override suspend fun setAmbientAutoMode(enabled: Boolean) {
+            ambientModesSent.add(enabled)
+        }
+
         override suspend fun triggerManualCue(traceId: String, triggerUtteranceId: String?, contextVersion: Int) {}
 
         override suspend fun updateContextVersion(contextVersion: Int) {
@@ -114,7 +157,7 @@ class V2Slice1DualTrackAndInsightTest {
         }
 
         override suspend fun endSession() {
-            val last = dualSent.lastOrNull()?.seq ?: 0L
+            val last = maxOf(dualSent.lastOrNull()?.seq ?: 0L, v2SentSeqs.lastOrNull() ?: 0L)
             channel?.trySend(GatewayEvent.SessionEnded("", lastAckedSeq = last, audioGapCount = 0))
         }
 
@@ -271,5 +314,341 @@ class V2Slice1DualTrackAndInsightTest {
 
         controller.endSession()
         advanceUntilIdle()
+    }
+
+    @Test
+    fun `B05 and P1 - reconnect restores only active topicEpoch with playback provenance and independent stream offsets`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway()
+        val capturedSegments = mutableListOf<SpeechSegment>()
+        val fastVadCfg = VadConfig(speechThreshold = 0.5f, preSpeechFrames = 0, postSpeechFrames = 1, streamEmitChunkFrames = 1)
+
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            vadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            playbackVadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            backoffPolicy = ExponentialBackoffPolicy(initialDelayMs = 20L, maxDelayMs = 50L),
+            tickIntervalMs = 0L,
+            onSpeechSegmentCaptured = { _, seg -> capturedSegments.add(seg) },
+        )
+
+        controller.startSession(this, "sess_b05")
+        advanceUntilIdle()
+
+        // P1: PLAYBACK chunk transmitted first must NOT shift MIC streamStartMs!
+        val loud = ByteArray(1024) { if (it % 2 == 1) 0x40 else 0x00 }
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1000L, track = AudioTrackKind.PLAYBACK))
+        audio.frames.emit(AudioFrame(loud, timestampMs = 2000L, track = AudioTrackKind.MIC))
+        advanceUntilIdle()
+
+        val pbSeg = capturedSegments.first { it.track == AudioTrackKind.PLAYBACK }
+        val micSeg = capturedSegments.first { it.track == AudioTrackKind.MIC }
+        assertEquals(0L, pbSeg.streamStartMs)
+        assertEquals(0L, micSeg.streamStartMs)
+
+        // Emit topic 1 playback utterance, then advanceTopicContext (-> topicEpoch 2)
+        gateway.channel?.trySend(
+            GatewayEvent.UtteranceReceived(
+                utteranceId = "u_ep1_old",
+                text = "第一话题旧视频",
+                startMs = 0L,
+                endMs = 32L,
+                isFinal = true,
+                track = "playback",
+                speaker = "media",
+            ),
+        )
+        advanceUntilIdle()
+        controller.advanceTopicContext()
+        // Profile update MUST NOT advance topicEpoch!
+        controller.onSellerProfileUpdated(SellerProfile(ownerName = "Owner", profileRevision = 2))
+        advanceUntilIdle()
+
+        gateway.channel?.trySend(
+            GatewayEvent.UtteranceReceived(
+                utteranceId = "u_ep2_pb",
+                text = "第二话题耳机播客内容",
+                startMs = 0L,
+                endMs = 32L,
+                isFinal = true,
+                track = "playback",
+                speaker = "media",
+            ),
+        )
+        advanceUntilIdle()
+
+        // Force disconnect & reconnect
+        gateway.channel?.trySend(GatewayEvent.Disconnected("network_blip"))
+        advanceTimeBy(40L)
+        advanceUntilIdle()
+
+        assertEquals(2, gateway.connectCalls.size)
+        val (reconProto, reconTopicEpoch, restoredUtts) = gateway.connectCalls.last()
+        assertEquals(3, reconProto)
+        assertEquals(2, reconTopicEpoch)
+        assertEquals(1, restoredUtts.size)
+        assertEquals("u_ep2_pb", restoredUtts.single().utteranceId)
+        assertEquals("playback", restoredUtts.single().track)
+        assertEquals("MEDIA", restoredUtts.single().speakerRole)
+
+        // Verify OkHttpGatewayClient wire JSON serializes topic_epoch + track + speaker=media
+        val client = OkHttpGatewayClient("ws://127.0.0.1:8000")
+        val jsonStr = client.buildSessionStartJson(
+            profile = SellerProfile(),
+            contextVersion = 3,
+            streamEpoch = 2,
+            recentUtterances = restoredUtts,
+            profileRevision = 2,
+            protocolVersion = 3,
+            topicEpoch = reconTopicEpoch,
+        )
+        val parsed = Json.parseToJsonElement(jsonStr).jsonObject
+        assertEquals(3, parsed["protocol_version"]?.jsonPrimitive?.int)
+        assertEquals(2, parsed["topic_epoch"]?.jsonPrimitive?.int)
+        val uJson = parsed["recent_utterances"]!!.jsonArray.single().jsonObject
+        assertEquals("playback", uJson["track"]?.jsonPrimitive?.content)
+        assertEquals("media", uJson["speaker"]?.jsonPrimitive?.content)
+        assertEquals(2, uJson["topic_epoch"]?.jsonPrimitive?.int)
+
+        controller.endSession()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `B07 - legacy v2 Gateway invalid_session_start triggers automatic v2 downgrade and keeps MIC streaming lossless`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway().apply { rejectV3Handshake = true }
+        val fastVadCfg = VadConfig(speechThreshold = 0.5f, preSpeechFrames = 0, postSpeechFrames = 1, streamEmitChunkFrames = 1)
+
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            vadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            playbackVadSegmenter = VadSegmenter(RmsEnergySpeechDetector(1000f), fastVadCfg),
+            tickIntervalMs = 0L,
+        )
+
+        controller.startSession(this, "sess_b07_downgrade")
+        advanceUntilIdle()
+
+        // First attempt tried v3, immediately downgraded and reconnected on v2!
+        assertEquals(listOf(3, 2), gateway.connectCalls.map { it.first })
+        assertTrue(controller.uiState.value.connected)
+
+        // Emit both PLAYBACK and MIC frames after v2 downgrade: PLAYBACK is dropped cleanly, MIC sends TCQ2!
+        val loud = ByteArray(1024) { if (it % 2 == 1) 0x40 else 0x00 }
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1000L, track = AudioTrackKind.PLAYBACK))
+        audio.frames.emit(AudioFrame(loud, timestampMs = 1500L, track = AudioTrackKind.MIC))
+        advanceUntilIdle()
+
+        assertEquals(0, gateway.dualSent.size)
+        assertEquals(listOf(1L), gateway.v2SentSeqs)
+
+        controller.endSession()
+        advanceUntilIdle()
+        val savedSession = db.sessionDao().getById("sess_b07_downgrade")
+        assertNotNull(savedSession)
+        assertEquals("COMPLETE", savedSession?.deliveryStatus)
+    }
+
+    @Test
+    fun `B10 - muting ambientAutoEnabled clears and blocks auto cards and auto cues while manual rescue still works`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway()
+        val alerts = mutableListOf<Pair<String, String>>()
+
+        val controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+            onProactiveAlert = { t, b -> alerts.add(t to b) },
+        )
+
+        controller.startSession(this, "sess_b10_mute")
+        advanceUntilIdle()
+
+        // Start in-flight auto cue delta + insight loading
+        gateway.channel?.trySend(GatewayEvent.CueDelta("tr_auto_inflight", "c_auto", 1, "不应残留"))
+        gateway.channel?.trySend(GatewayEvent.InsightLoading("tr_sb_inflight", "turn_1", 1, "加载中…"))
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.cueSlot is CueSlotState.Loading)
+        assertEquals("加载中…", controller.uiState.value.insightLoadingMessage)
+
+        // User mutes ambient auto mode!
+        controller.setAmbientAutoEnabled(false)
+        advanceUntilIdle()
+        assertEquals(listOf(false), gateway.ambientModesSent)
+        assertEquals(CueSlotState.Idle, controller.uiState.value.cueSlot)
+        assertNull(controller.uiState.value.insightLoadingMessage)
+
+        // Late arriving auto insight card & auto cue MUST be suppressed completely!
+        gateway.channel?.trySend(
+            GatewayEvent.InsightCardReceived(
+                SecondBrainInsightCard(
+                    cardId = "card_muted",
+                    traceId = "tr_sb_inflight",
+                    sessionId = "sess_b10_mute",
+                    triggerTurnId = "turn_1",
+                    kind = "voice_answer",
+                    headline = "静音后不应弹出",
+                    summary = "静音后不应弹出",
+                ),
+            ),
+        )
+        gateway.channel?.trySend(
+            GatewayEvent.CueFinal(
+                LiveCue(
+                    cueId = "c_auto",
+                    traceId = "tr_auto_inflight",
+                    triggerUtteranceId = "u1",
+                    topicKey = "muted_topic",
+                    category = CueCategory.BLIND_SPOT_RESCUE,
+                    priority = 90,
+                    contextVersion = 1,
+                    expiresAtMs = System.currentTimeMillis() + 15_000L,
+                    line1 = "静音后不应显示自动救场",
+                    source = CueSource.AUTO_LIVE,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.insightCards.isEmpty())
+        assertTrue(alerts.isEmpty())
+        assertEquals(CueSlotState.Idle, controller.uiState.value.cueSlot)
+
+        // Explicit manual rescue MUST still work while muted!
+        controller.triggerManualRescue("tr_manual_ok")
+        gateway.channel?.trySend(GatewayEvent.CueDelta("tr_manual_ok", "c_man", 1, "手动救场正常"))
+        gateway.channel?.trySend(
+            GatewayEvent.CueFinal(
+                LiveCue(
+                    cueId = "c_man",
+                    traceId = "tr_manual_ok",
+                    triggerUtteranceId = "u1",
+                    topicKey = "manual_topic",
+                    category = CueCategory.BLIND_SPOT_RESCUE,
+                    priority = 95,
+                    contextVersion = 1,
+                    expiresAtMs = System.currentTimeMillis() + 15_000L,
+                    line1 = "手动救场正常",
+                    source = CueSource.MANUAL,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.cueSlot is CueSlotState.Showing)
+
+        controller.endSession()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `B11 and MIGRATION_4_5 - insight card saves to originating card sessionId, blocks deleted sessions, and SQLite v4 to v5 migrates cleanly`() = runTest {
+        val audio = DualFakeAudio()
+        val gateway = V3FakeGateway()
+        lateinit var controller: SessionController
+        val memoryRepo = DailyMemoryRepository(
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            shadowLogDao = db.shadowLogDao(),
+            sessionReviewDao = db.sessionReviewDao(),
+            reviewJobDao = db.reviewJobDao(),
+            commitmentLedgerDao = db.commitmentLedgerDao(),
+            memoryFactDao = db.memoryFactDao(),
+            dailyReviewDao = db.dailyReviewDao(),
+            database = db,
+            onSessionDeleted = { sid -> controller.purgeSessionCards(sid) },
+        )
+        controller = SessionController(
+            audioSource = audio,
+            gatewayClient = gateway,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+        )
+
+        // Session A emits an insight card, then ends; Session B starts!
+        controller.startSession(this, "sess_A")
+        advanceUntilIdle()
+        val cardFromA = SecondBrainInsightCard(
+            cardId = "card_from_A",
+            traceId = "tr_A",
+            sessionId = "sess_A",
+            triggerTurnId = "turn_A",
+            kind = "voice_answer",
+            headline = "会话A保留洞察",
+            summary = "必须绑定到会话A而不是会话B",
+        )
+        gateway.channel?.trySend(GatewayEvent.InsightCardReceived(cardFromA))
+        advanceUntilIdle()
+        controller.endSession()
+        advanceUntilIdle()
+
+        controller.startSession(this, "sess_B")
+        advanceUntilIdle()
+        assertEquals(1, controller.uiState.value.insightCards.size)
+
+        // Saving cardFromA while sess_B is active MUST bind to sess_A (NOT sess_B)!
+        assertTrue(memoryRepo.saveInsightCardFact(cardFromA, nowMs = 9999L))
+        assertEquals(1, db.memoryFactDao().listForSession("sess_A").size)
+        assertEquals(0, db.memoryFactDao().listForSession("sess_B").size)
+
+        // Deleting sess_A cascades memory_facts, purges cardFromA from controller UI, and blocks stale re-save!
+        memoryRepo.deleteSessionCascade("sess_A")
+        assertTrue(controller.uiState.value.insightCards.isEmpty())
+        assertEquals(0, db.memoryFactDao().listForSession("sess_A").size)
+        assertFalse(memoryRepo.saveInsightCardFact(cardFromA, nowMs = 10000L))
+        assertEquals(0, db.memoryFactDao().listForSession("sess_A").size)
+
+        controller.endSession()
+        advanceUntilIdle()
+
+        // Verify Room MIGRATION_4_5 upgrades a v4 SQLite schema cleanly
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(ApplicationProvider.getApplicationContext())
+                .name(null)
+                .callback(
+                    object : SupportSQLiteOpenHelper.Callback(4) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            db.execSQL("CREATE TABLE sessions (sessionId TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, pauseReason TEXT NOT NULL, startedAtMs INTEGER NOT NULL, endedAtMs INTEGER, contextVersion INTEGER NOT NULL, deliveryStatus TEXT NOT NULL, lastCapturedSeq INTEGER NOT NULL, lastAckedSeq INTEGER NOT NULL, missingAudioMs INTEGER NOT NULL, finalizationReason TEXT NOT NULL)")
+                            db.execSQL("CREATE TABLE utterances (utteranceId TEXT NOT NULL PRIMARY KEY, sessionId TEXT NOT NULL, text TEXT NOT NULL, speakerRole TEXT NOT NULL, voiceprintConfidence REAL, startMs INTEGER NOT NULL, endMs INTEGER NOT NULL, isFinal INTEGER NOT NULL)")
+                        }
+
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                    },
+                )
+                .build(),
+        )
+        val rawDb = helper.writableDatabase
+        rawDb.execSQL("INSERT INTO sessions VALUES ('s_v4', 'Old', 'ENDED', 'NONE', 100, 200, 1, 'COMPLETE', 0, 0, 0, 'ok')")
+        rawDb.execSQL("INSERT INTO utterances VALUES ('u_v4', 's_v4', 'hi', 'UNCERTAIN', NULL, 0, 500, 1)")
+        TelecueDatabase.MIGRATION_4_5.migrate(rawDb)
+        rawDb.query("SELECT topicEpoch FROM sessions WHERE sessionId = 's_v4'").use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(1, c.getInt(0))
+        }
+        rawDb.query("SELECT track, captureWallMs, topicEpoch FROM utterances WHERE utteranceId = 'u_v4'").use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals("mic", c.getString(0))
+            assertEquals(0L, c.getLong(1))
+            assertEquals(1, c.getInt(2))
+        }
+        helper.close()
     }
 }

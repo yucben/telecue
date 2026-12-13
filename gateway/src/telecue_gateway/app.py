@@ -17,7 +17,9 @@ from telecue_gateway.ambient import (
     DualTrackAckTracker,
     EpisodeBuffer,
     SemanticTurn,
+    TrackTimelineMapper,
     TurnAggregator,
+    sanitize_insight_card_fields,
 )
 from telecue_gateway.config import SlowChannelCircuitBreaker
 from telecue_gateway.deep_pipeline import (
@@ -244,21 +246,20 @@ def create_app(
             else []
         )
         raw_reply = str(parsed.get("suggested_reply") or "").strip()[:240]
-        if raw_reply:
-            policy_res = validate_cue_commercial_safety(
-                [raw_reply],
-                profile=payload.seller_profile,
-                now_ms=int(time.time() * 1000),
-            )
-            safe_reply = " ".join(policy_res.safe_lines) if policy_res.downgraded else raw_reply
-        else:
-            safe_reply = ""
+        safe_head, safe_break, safe_points, safe_reply = sanitize_insight_card_fields(
+            headline=headline,
+            summary=breakdown,
+            key_points=key_points,
+            suggested_action=raw_reply,
+            profile=payload.seller_profile,
+            now_ms=int(time.time() * 1000),
+        )
         safe_logger.log("deep_assist_completed", session_id=session_id, channel=channel)
         return DeepAssistResponse(
             session_id=session_id,
-            headline=headline,
-            concept_breakdown=breakdown,
-            key_points=key_points,
+            headline=safe_head,
+            concept_breakdown=safe_break,
+            key_points=safe_points,
             suggested_reply=safe_reply,
             channel=channel,
         )
@@ -380,19 +381,23 @@ def create_app(
         handshake_completed = False
         protocol_version = 1
         ambient_auto_enabled = False
+        ambient_generation = 1
+        topic_epoch = 1
         stream_epoch = 0
         last_forwarded_seq = 0
         last_acked_seq = 0
         audio_gap_count = 0
         reported_gap_seqs: set[int] = set()
-        audio_write_queue: asyncio.Queue[DecodedAudioFrame | None] = asyncio.Queue(maxsize=32)
+        audio_write_queue: asyncio.Queue[tuple[DecodedAudioFrame, int] | None] = asyncio.Queue(maxsize=32)
         ack_tracker = DualTrackAckTracker()
-        last_capture_wall_by_track: dict[AudioTrack, int] = {"mic": 0, "playback": 0}
+        timeline_mapper = TrackTimelineMapper(sample_rate_hz=16000)
         playback_asr_stream: Any = None
         playback_asr_task: asyncio.Task[None] | None = None
         episode_buffer = EpisodeBuffer()
 
         async def _trigger_ambient_fast_cue(turn: SemanticTurn, episode_ctx: str) -> None:
+            if not ambient_auto_enabled or turn.topic_epoch < topic_epoch:
+                return
             trace_id = f"tr_auto_{uuid.uuid4().hex[:8]}"
             cached_ev = deep_pipeline.active_context_evidence(
                 context_version=turn.context_version,
@@ -428,6 +433,8 @@ def create_app(
             send_json_fn=send_json,
             get_profile_fn=lambda: seller_profile,
             get_context_version_fn=lambda: coordinator.current_context_version,
+            get_topic_epoch_fn=lambda: topic_epoch,
+            get_ambient_state_fn=lambda: (ambient_auto_enabled, ambient_generation),
             logger=safe_logger,
         )
 
@@ -436,10 +443,19 @@ def create_app(
                 return
             await attention_router.route_turn(turn)
 
+        def _has_pending_mic_audio() -> bool:
+            if not audio_write_queue.empty():
+                return True
+            stream_pending_fn = getattr(asr_stream, "has_pending_audio", None)
+            if callable(stream_pending_fn):
+                return bool(stream_pending_fn())
+            return timeline_mapper.has_pending_audio("mic")
+
         turn_aggregator = TurnAggregator(
             session_id=session_id,
             episode_buffer=episode_buffer,
             on_mic_turn=_on_mic_turn,
+            has_pending_mic_audio_fn=_has_pending_mic_audio,
             settle_ms=ambient_settle_ms,
         )
 
@@ -499,9 +515,10 @@ def create_app(
             nonlocal last_forwarded_seq, audio_gap_count
             try:
                 while True:
-                    frame = await audio_write_queue.get()
-                    if frame is None:
+                    queued_item = await audio_write_queue.get()
+                    if queued_item is None:
                         break
+                    frame, frame_topic_epoch = queued_item
                     target_track: AudioTrack = frame.track
                     if frame.is_v2:
                         # Enforce negotiated epoch & monotonic sequence integrity (P1-01).
@@ -547,8 +564,6 @@ def create_app(
                                     }
                                 )
                         last_forwarded_seq = frame.audio_seq
-                        if frame.capture_wall_ms > 0:
-                            last_capture_wall_by_track[target_track] = frame.capture_wall_ms
 
                     target_stream = (
                         await ensure_playback_stream() if target_track == "playback" else asr_stream
@@ -556,6 +571,13 @@ def create_app(
                     target_deferred = bool(getattr(target_stream, "uses_deferred_ack", False))
 
                     if frame.pcm_bytes:
+                        timeline_mapper.record_frame(
+                            track=target_track,
+                            pcm_byte_len=len(frame.pcm_bytes),
+                            capture_wall_ms=frame.capture_wall_ms,
+                            fallback_now_ms=int(time.time() * 1000),
+                            topic_epoch=frame_topic_epoch,
+                        )
                         if frame.is_v2:
                             ack_tracker.enqueue(target_track, frame.audio_seq)
                         if target_deferred:
@@ -578,7 +600,7 @@ def create_app(
                     "Failed to forward PCM frame to ASR",
                 )
 
-        async def enqueue_audio_or_sentinel(item: DecodedAudioFrame | None) -> bool:
+        async def enqueue_audio_or_sentinel(item: tuple[DecodedAudioFrame, int] | None) -> bool:
             """Wait for queue capacity without deadlocking if audio_writer_task exits (P0-08/P0-09)."""
             while True:
                 if asr_failed or audio_writer_task.done():
@@ -595,19 +617,36 @@ def create_app(
                 async for event in stream_obj.events():
                     # ACK-only silence marker from deferred HTTP ASR (P0-06).
                     if not event.utterance_id and not event.text:
+                        timeline_mapper.mark_completed(track=track, asr_end_ms=event.end_ms)
                         if event.ack_seq > 0:
                             safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                             await emit_audio_ack(safe_seq)
                         continue
                     now_ms = int(time.time() * 1000)
-                    wall_ms = last_capture_wall_by_track[track] or now_ms
+                    wall_start_ms, wall_end_ms, orig_topic_epoch = timeline_mapper.resolve_interval(
+                        track=track,
+                        asr_start_ms=event.start_ms,
+                        asr_end_ms=event.end_ms,
+                        fallback_now_ms=now_ms,
+                        current_topic_epoch=topic_epoch,
+                        is_final=event.is_final,
+                    )
+                    # B04: Stale in-flight ASR results from before an explicit topic reset MUST NOT enter active context,
+                    # while their deferred audio_ack is still honored so transport accounting never stalls!
+                    if orig_topic_epoch < topic_epoch:
+                        if event.ack_seq > 0:
+                            safe_seq = ack_tracker.complete_through(track, event.ack_seq)
+                            await emit_audio_ack(safe_seq)
+                        continue
                     utt = Utterance(
                         utterance_id=event.utterance_id,
                         session_id=session_id,
                         text=event.text,
                         speaker="media" if track == "playback" else "uncertain",
                         track=track,
-                        capture_wall_ms=wall_ms,
+                        capture_start_wall_ms=wall_start_ms,
+                        capture_wall_ms=wall_end_ms,
+                        topic_epoch=orig_topic_epoch,
                         start_ms=event.start_ms,
                         end_ms=event.end_ms,
                         is_final=event.is_final,
@@ -660,12 +699,13 @@ def create_app(
                             await turn_aggregator.ingest_final_utterance(
                                 utt,
                                 context_version=coordinator.current_context_version,
+                                topic_epoch=orig_topic_epoch,
                             )
                         else:
                             episode_buffer.append(
                                 utt,
-                                now_wall_ms=wall_ms,
-                                context_version=coordinator.current_context_version,
+                                now_wall_ms=wall_end_ms,
+                                topic_epoch=orig_topic_epoch,
                             )
                 # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
                 if not session_end_requested:
@@ -697,6 +737,7 @@ def create_app(
                         decoded_frame = parse_binary_audio_frame(
                             raw_message["bytes"],
                             negotiated_v2=(protocol_version >= 2),
+                            negotiated_version=protocol_version,
                         )
                     except ValueError as exc:
                         await send_json(
@@ -731,10 +772,10 @@ def create_app(
                                     }
                                 )
                             continue
-                        audio_write_queue.put_nowait(decoded_frame)
+                        audio_write_queue.put_nowait((decoded_frame, topic_epoch))
                     else:
                         # Legacy v1 clients have no audio_gap protocol: apply backpressure instead of silent loss (P0-08).
-                        ok = await enqueue_audio_or_sentinel(decoded_frame)
+                        ok = await enqueue_audio_or_sentinel((decoded_frame, topic_epoch))
                         if not ok:
                             break
                     continue
@@ -796,6 +837,11 @@ def create_app(
                             if "context_version" in msg
                             else None
                         )
+                        parsed_topic_epoch = (
+                            _parse_bounded_int(msg["topic_epoch"], minimum=1)
+                            if "topic_epoch" in msg
+                            else 1
+                        )
                     except (ValidationError, ValueError, TypeError):
                         await send_json(
                             {
@@ -807,6 +853,8 @@ def create_app(
                         continue
 
                     protocol_version = parsed_proto
+                    topic_epoch = parsed_topic_epoch
+                    episode_buffer.advance_topic_epoch(topic_epoch)
                     if "ambient_auto" in msg and isinstance(msg["ambient_auto"], bool):
                         ambient_auto_enabled = msg["ambient_auto"]
                     else:
@@ -815,13 +863,29 @@ def create_app(
                     seller_profile = parsed_profile
                     coordinator.initialize_profile_revision(seller_profile.profile_revision)
                     if parsed_restored and not recent_utterances:
-                        recent_utterances.extend(parsed_restored)
                         restore_wall = int(time.time() * 1000)
-                        for item in parsed_restored:
+                        for raw_item in parsed_restored:
+                            # B05: Never restore old-topic entries across explicit topic resets, and preserve playback/media provenance!
+                            if "topic_epoch" in msg and raw_item.topic_epoch != topic_epoch:
+                                continue
+                            norm_track: AudioTrack = (
+                                "playback"
+                                if (raw_item.track == "playback" or raw_item.speaker == "media")
+                                else "mic"
+                            )
+                            norm_speaker = "media" if norm_track == "playback" else raw_item.speaker
+                            norm_item = raw_item.model_copy(
+                                update={
+                                    "track": norm_track,
+                                    "speaker": norm_speaker,
+                                    "topic_epoch": topic_epoch,
+                                }
+                            )
+                            recent_utterances.append(norm_item)
                             episode_buffer.append(
-                                item,
-                                now_wall_ms=item.capture_wall_ms or restore_wall,
-                                context_version=parsed_ctx or coordinator.current_context_version,
+                                norm_item,
+                                now_wall_ms=norm_item.capture_wall_ms or restore_wall,
+                                topic_epoch=topic_epoch,
                             )
                     if parsed_ctx is not None:
                         await coordinator.update_context_version(
@@ -852,8 +916,13 @@ def create_app(
                 elif msg_type == "ambient_mode":
                     if isinstance(msg.get("enabled"), bool):
                         ambient_auto_enabled = msg["enabled"]
+                        ambient_generation += 1
                         if not ambient_auto_enabled:
-                            turn_aggregator.clear_for_topic_advance()
+                            turn_aggregator.clear_and_cancel_active()
+                            await coordinator.cancel_auto_only(
+                                session_id=session_id,
+                                send_json=send_json,
+                            )
 
                 elif msg_type == "context_update":
                     try:
@@ -869,10 +938,18 @@ def create_app(
                         continue
                     reset_topic = msg.get("reset_topic") is not False
                     if reset_topic and new_ver > coordinator.current_context_version:
-                        turn_aggregator.clear_for_topic_advance()
-                        episode_buffer.advance_context_version(new_ver)
+                        topic_epoch += 1
+                        turn_aggregator.clear_and_cancel_active()
+                        episode_buffer.advance_topic_epoch(topic_epoch)
                         recent_utterances.clear()
                         active_partial = None
+                        reset_mic = getattr(asr_stream, "reset_prompt_context", None)
+                        if callable(reset_mic):
+                            reset_mic()
+                        if playback_asr_stream is not None:
+                            reset_pb = getattr(playback_asr_stream, "reset_prompt_context", None)
+                            if callable(reset_pb):
+                                reset_pb()
                     await coordinator.update_context_version(
                         new_ver,
                         session_id=session_id,
@@ -981,7 +1058,10 @@ def create_app(
                         context_version=ctx_ver,
                         manual_trigger=is_manual,
                         cue_source=cue_source,
-                        episode_context=episode_buffer.render_window(max_entries=24, context_version=ctx_ver),
+                        episode_context=episode_buffer.render_window(
+                            max_entries=24,
+                            topic_epoch=topic_epoch,
+                        ),
                         verified_evidence=[
                             {
                                 "trust_level": ev.trust_level,

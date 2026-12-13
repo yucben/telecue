@@ -18,6 +18,7 @@ data class SessionEntity(
     val lastAckedSeq: Long = 0L,
     val missingAudioMs: Long = 0L,
     val finalizationReason: String = "",
+    val topicEpoch: Int = 1,
 )
 
 @Entity(
@@ -33,6 +34,9 @@ data class UtteranceEntity(
     val startMs: Long,
     val endMs: Long,
     val isFinal: Boolean = true,
+    val track: String = "mic",
+    val captureWallMs: Long = 0L,
+    val topicEpoch: Int = 1,
 )
 
 @Entity(

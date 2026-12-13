@@ -378,7 +378,7 @@ fun TelecueShellScreen(
                                 )
                             }
                         }
-                        liveUi.insightCards.take(5).forEach { card ->
+                        liveUi.insightCards.take(15).forEach { card ->
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -399,32 +399,14 @@ fun TelecueShellScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         OutlinedButton(
                                             onClick = {
-                                                val sid = liveUi.session.sessionId ?: sessions.firstOrNull()?.sessionId ?: "knowledge_inbox"
                                                 uiScope.launch {
-                                                    val formatted = buildString {
-                                                        append("【").append(card.headline).append("】\n")
-                                                        append(card.summary)
-                                                        if (card.keyPoints.isNotEmpty()) {
-                                                            append("\n")
-                                                            card.keyPoints.forEach { pt -> append("• ").append(pt).append("\n") }
-                                                        }
-                                                        if (card.suggestedAction.isNotBlank()) {
-                                                            append("→ ").append(card.suggestedAction)
-                                                        }
-                                                    }.trim()
-                                                    container.database.memoryFactDao().upsert(
-                                                        MemoryFactEntity(
-                                                            factId = "kn_${card.cardId}",
-                                                            sessionId = sid,
-                                                            scopeId = "knowledge_note",
-                                                            summary = formatted,
-                                                            trustLevel = "second_brain_card",
-                                                            sourceRefsJson = card.triggerTurnId,
-                                                            ownerApproved = true,
-                                                            createdAtMs = System.currentTimeMillis(),
-                                                        ),
-                                                    )
-                                                    noteBanner = "已存入知识卡片：${card.headline}"
+                                                    val saved = container.dailyMemoryRepository.saveInsightCardFact(card)
+                                                    if (saved) {
+                                                        noteBanner = "已存入知识卡片：${card.headline}"
+                                                    } else {
+                                                        container.sessionController.purgeSessionCards(card.sessionId)
+                                                        noteBanner = "原会话已删除，无法保存该卡片"
+                                                    }
                                                 }
                                             },
                                         ) {
