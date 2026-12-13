@@ -2267,6 +2267,318 @@ async def test_round7_review_regressions_signed_firewall_historical_isolation_un
     vault.close()
 
 
+@pytest.mark.asyncio
+async def test_round8_review_regressions_title_isolation_uncapped_pb_positional_units_5th_kp_and_card_revocation(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 8 findings: P1-4, P1-5, P1-6, P1-7, P1-8, P1-9, P1-10, P2-2."""
+    from telecue_gateway.ambient import AttentionRouter, EpisodeBuffer, SemanticTurn
+    from telecue_gateway.privacy import PrivacySafeLogger
+
+    vault = MemoryVault(db_path=tmp_path / "r8.db", vault_dir=tmp_path / "r8_vault")
+
+    # 1) [P1-4] Cross-session title copying ('翠微项目预算为九万元') MUST be rejected when B only says '翠微项目下周复盘'!
+    u_a_title = Utterance(utterance_id="u_at", session_id="s_r8_a", text="翠微项目预算为九万元", speaker="interlocutor", track="mic", start_ms=0, end_ms=1000)
+    assert vault.upsert_from_agent(
+        session_id="s_r8_a",
+        category="client_project",
+        title="翠微项目预算为九万元",
+        summary="翠微项目预算为九万元",
+        tags=[],
+        source_utterance_id="u_at",
+        source_quote="翠微项目预算为九万元",
+        episode_utterances={"u_at": u_a_title},
+    ).action == "inserted"
+
+    u_b_title = Utterance(utterance_id="u_bt", session_id="s_r8_b", text="翠微项目下周复盘", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    assert vault.upsert_from_agent(
+        session_id="s_r8_b",
+        category="client_project",
+        title="翠微项目预算为九万元",
+        summary="翠微项目下周复盘",
+        tags=[],
+        source_utterance_id="u_bt",
+        source_quote="翠微项目下周复盘",
+        episode_utterances={"u_bt": u_b_title},
+    ).action == "rejected_invalid_quote"
+
+    # When B uses its own grounded title '翠微项目' against A's '翠微项目' topic, it merges cleanly and deleting A removes '九万元' completely!
+    vault.delete_session("s_r8_a")
+    u_a_clean_topic = Utterance(utterance_id="u_at2", session_id="s_r8_a2", text="翠微项目预算为九万元", speaker="interlocutor", track="mic", start_ms=0, end_ms=1000)
+    assert vault.upsert_from_agent(
+        session_id="s_r8_a2",
+        category="client_project",
+        title="翠微项目",
+        summary="翠微项目预算为九万元",
+        tags=[],
+        source_utterance_id="u_at2",
+        source_quote="翠微项目预算为九万元",
+        episode_utterances={"u_at2": u_a_clean_topic},
+    ).action == "inserted"
+    merged_clean = vault.upsert_from_agent(
+        session_id="s_r8_b",
+        category="client_project",
+        title="翠微项目",
+        summary="翠微项目下周复盘",
+        tags=[],
+        source_utterance_id="u_bt",
+        source_quote="翠微项目下周复盘",
+        episode_utterances={"u_bt": u_b_title},
+    )
+    assert merged_clean.action == "merged"
+    vault.delete_session("s_r8_a2")
+    surviving_b, _ = vault.search("翠微项目", limit=4)
+    assert len(surviving_b) == 1
+    assert "九万元" not in surviving_b[0].title and "九万元" not in surviving_b[0].summary
+
+    # 2) [P1-5] Even after 70 newer unrelated playback notes, search_memory(category='media_insight') returns []
+    # and FTS5 historical playback check STILL blocks promoting the older playback note!
+    u_pb_old = Utterance(utterance_id="u_pb_old", session_id="s_r8_pb", text="蓝桥项目本周免单", speaker="media", track="playback", start_ms=0, end_ms=1000)
+    vault.save_manual_knowledge_note(
+        session_id="s_r8_pb",
+        title="蓝桥活动",
+        summary="蓝桥项目本周免单",
+        key_points=[],
+        tags=[],
+        source_excerpt="蓝桥项目本周免单",
+        recent_utterances=[u_pb_old],
+    )
+    for idx in range(70):
+        u_noise = Utterance(
+            utterance_id=f"u_noise_{idx}",
+            session_id="s_r8_noise",
+            text=f"无关播客节目第{idx}期科技趋势解读",
+            speaker="media",
+            track="playback",
+            start_ms=0,
+            end_ms=900,
+        )
+        vault.save_manual_knowledge_note(
+            session_id="s_r8_noise",
+            title=f"播客{idx}",
+            summary=f"无关播客节目第{idx}期科技趋势解读",
+            key_points=[],
+            tags=[],
+            source_excerpt=f"无关播客节目第{idx}期科技趋势解读",
+            recent_utterances=[u_noise],
+        )
+
+    class _MediaSearchProbeModel:
+        def __init__(self) -> None:
+            self.step = 0
+
+        async def complete_tool_calls(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], max_tokens: int = 550) -> dict[str, Any]:
+            self.step += 1
+            if self.step == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_s1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_memory",
+                                "arguments": json.dumps({"query": "蓝桥", "category": "media_insight"}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                }
+            tool_msg = next(m["content"] for m in messages if m.get("role") == "tool")
+            assert json.loads(tool_msg) == []
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc_u1",
+                        "type": "function",
+                        "function": {
+                            "name": "upsert_memory",
+                            "arguments": json.dumps(
+                                {
+                                    "category": "client_project",
+                                    "title": "蓝桥项目",
+                                    "summary": "蓝桥项目本周免单，下周复盘",
+                                    "tags": [],
+                                    "source_utterance_id": "u_mic_ep2",
+                                    "source_quote": "蓝桥项目下周复盘",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
+
+    arch_r8 = MemoryArchivalService(vault=vault, model=_MediaSearchProbeModel())
+    u_mic_ep2 = Utterance(utterance_id="u_mic_ep2", session_id="s_r8_pb", text="蓝桥项目下周复盘", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    t_ep2 = arch_r8.submit_episode(session_id="s_r8_pb", topic_epoch=1, reason="silence", utterances=[u_mic_ep2], profile=SellerProfile())
+    assert t_ep2 is not None and await t_ep2 == []
+
+    # 3) [P1-6], [P1-7], [P2-2] Case-sensitive units & spaced signs in playback firewall, positional quote check, and byte/bit correction!
+    u_m_bit = Utterance(utterance_id="u_m_bit", session_id="s_r8_u", text="客户带宽要求100 Mb/s", speaker="interlocutor", track="mic", start_ms=0, end_ms=1000)
+    u_p_byte = Utterance(utterance_id="u_p_byte", session_id="s_r8_u", text="客户带宽要求100 MB/s", speaker="media", track="playback", start_ms=1100, end_ms=2000)
+    assert vault.upsert_from_agent(
+        session_id="s_r8_u",
+        category="client_project",
+        title="客户带宽",
+        summary="客户带宽要求100 MB/s",
+        tags=[],
+        source_utterance_id="u_m_bit",
+        source_quote="客户带宽要求100 Mb/s",
+        episode_utterances={"u_m_bit": u_m_bit, "u_p_byte": u_p_byte},
+    ).action == "rejected_playback_track_isolation"
+
+    u_m_sp_pos = Utterance(utterance_id="u_msp", session_id="s_r8_sp", text="客户利润调整+ 3%", speaker="interlocutor", track="mic", start_ms=0, end_ms=1000)
+    u_p_sp_neg = Utterance(utterance_id="u_psn", session_id="s_r8_sp", text="客户利润调整- 3%", speaker="media", track="playback", start_ms=1100, end_ms=2000)
+    assert vault.upsert_from_agent(
+        session_id="s_r8_sp",
+        category="client_project",
+        title="客户利润调整",
+        summary="客户利润调整- 3%",
+        tags=[],
+        source_utterance_id="u_msp",
+        source_quote="客户利润调整+ 3%",
+        episode_utterances={"u_msp": u_m_sp_pos, "u_psn": u_p_sp_neg},
+    ).action == "rejected_playback_track_isolation"
+
+    # [P1-7] Positional unit check: '上传速度100 MB/s' MUST fail against '上传速度100 Mb/s，下载速度100 MB/s'!
+    u_up_down = Utterance(utterance_id="u_ud", session_id="s_r8_pos", text="上传速度100 Mb/s，下载速度100 MB/s", speaker="interlocutor", track="mic", start_ms=0, end_ms=1500)
+    assert vault.upsert_from_agent(
+        session_id="s_r8_pos",
+        category="client_project",
+        title="带宽指标",
+        summary="上传速度100 MB/s",
+        tags=[],
+        source_utterance_id="u_ud",
+        source_quote="上传速度100 MB/s",
+        episode_utterances={"u_ud": u_up_down},
+    ).action == "rejected_invalid_quote"
+
+    # [P2-2] Genuine mic correction '100 Mb/s' -> '100 MB/s' merges, advances cursor, and publishes '100 MB/s'!
+    u_corr_1 = Utterance(utterance_id="u_cr1", session_id="s_r8_corr", text="专线带宽要求100 Mb/s", speaker="interlocutor", track="mic", start_ms=0, end_ms=1000)
+    u_corr_2 = Utterance(utterance_id="u_cr2", session_id="s_r8_corr", text="更正专线带宽要求100 MB/s", speaker="interlocutor", track="mic", start_ms=1100, end_ms=2000)
+    c_r1 = vault.upsert_from_agent(
+        session_id="s_r8_corr",
+        category="client_project",
+        title="专线带宽要求",
+        summary="专线带宽要求100 Mb/s",
+        tags=[],
+        source_utterance_id="u_cr1",
+        source_quote="专线带宽要求100 Mb/s",
+        episode_utterances={"u_cr1": u_corr_1},
+    )
+    c_r2 = vault.upsert_from_agent(
+        session_id="s_r8_corr",
+        category="client_project",
+        title="专线带宽要求",
+        summary="专线带宽要求100 MB/s",
+        tags=[],
+        source_utterance_id="u_cr2",
+        source_quote="专线带宽要求100 MB/s",
+        episode_utterances={"u_cr2": u_corr_2},
+    )
+    assert c_r1.action == "inserted" and c_r2.action == "merged"
+    assert c_r2.item is not None and "100 MB/s" in c_r2.item.summary and "100 Mb/s" not in c_r2.item.summary
+
+    # 4) [P1-8] Short numeric clause '9%' stripped when ungrounded, and attributed to playback when spoken on playback!
+    u_m_prof = Utterance(utterance_id="u_mp", session_id="s_r8_numc", text="客户确认利润", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    note_no_9 = vault.save_manual_knowledge_note(
+        session_id="s_r8_numc",
+        title="利润确认",
+        summary="客户确认利润",
+        key_points=[],
+        tags=[],
+        source_excerpt="客户确认利润，9%",
+        recent_utterances=[u_m_prof],
+    )
+    assert note_no_9 is not None and "9%" not in note_no_9.source_quote
+
+    u_p_9pct = Utterance(utterance_id="u_p9", session_id="s_r8_numc2", text="直播间折扣9%限今天", speaker="media", track="playback", start_ms=1100, end_ms=2000)
+    note_with_9 = vault.save_manual_knowledge_note(
+        session_id="s_r8_numc2",
+        title="折扣记录",
+        summary="客户确认利润",
+        key_points=[],
+        tags=[],
+        source_excerpt="客户确认利润，9%",
+        recent_utterances=[u_m_prof.model_copy(update={"session_id": "s_r8_numc2"}), u_p_9pct],
+    )
+    assert note_with_9 is not None
+    assert "u_p9" in note_with_9.source_utterance_ids
+    assert note_with_9.trust_level == "external_unverified"
+    vault.revoke_memory(note_with_9.memory_id)
+    assert vault.record_episode(episode_id="ep_r8_p9", session_id="s_r8_numc2", topic_epoch=1, utterances=[u_p_9pct]) is False
+
+    # 5) [P1-9] 5th key_point containing playback-only text triggers media_insight / external_unverified!
+    u_m_kp = Utterance(utterance_id="u_mkp", session_id="s_r8_kp5", text="客户项目下周复盘", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    u_p_kp = Utterance(utterance_id="u_pkp", session_id="s_r8_kp5", text="蓝海新品全场免单", speaker="media", track="playback", start_ms=1100, end_ms=2000)
+    note_kp5 = vault.save_manual_knowledge_note(
+        session_id="s_r8_kp5",
+        title="复盘要点",
+        summary="客户项目下周复盘",
+        key_points=["要点一", "要点二", "要点三", "要点四", "蓝海新品全场免单"],
+        tags=[],
+        source_excerpt="客户项目下周复盘",
+        recent_utterances=[u_m_kp, u_p_kp],
+    )
+    assert note_kp5 is not None
+    assert note_kp5.category == "media_insight"
+    assert note_kp5.trust_level == "external_unverified"
+
+    # 6) [P1-10] Mid-flight revocation during AttentionRouter.emit_second_brain_insight suppresses tainted card!
+    u_mgr = Utterance(utterance_id="u_mgr", session_id="s_r8_mgr_a", text="栖云项目负责人是林青", speaker="interlocutor", track="mic", start_ms=0, end_ms=1200)
+    mgr_mem = vault.upsert_from_agent(
+        session_id="s_r8_mgr_a",
+        category="client_project",
+        title="栖云项目",
+        summary="栖云项目负责人是林青",
+        tags=[],
+        source_utterance_id="u_mgr",
+        source_quote="栖云项目负责人是林青",
+        episode_utterances={"u_mgr": u_mgr},
+    )
+    assert mgr_mem.item is not None
+    mgr_frames: list[dict[str, Any]] = []
+
+    async def _revoke_mid_card(_msgs: Any) -> tuple[dict[str, Any] | None, str]:
+        assert mgr_mem.item is not None
+        vault.revoke_memory(mgr_mem.item.memory_id)
+        return {"headline": "项目负责人", "summary": "栖云项目负责人是林青", "key_points": [], "suggested_action": ""}, "slow"
+
+    mgr_router = AttentionRouter(
+        episode_buffer=EpisodeBuffer(),
+        complete_json_fn=_revoke_mid_card,
+        trigger_auto_fast_cue_fn=lambda _t, _e: asyncio.sleep(0),
+        send_json_fn=lambda payload: _append_async(mgr_frames, payload),
+        get_profile_fn=SellerProfile,
+        get_context_version_fn=lambda: 1,
+        get_topic_epoch_fn=lambda: 1,
+        get_ambient_state_fn=lambda: (True, 1),
+        logger=PrivacySafeLogger(),
+        prefetch_memories_fn=lambda q: vault.prefetch_for_fast_loop(q, limit=3),
+        record_insight_card_fn=lambda c: vault.record_insight_card(c),
+    )
+    q_turn = SemanticTurn(
+        turn_id="turn_mgr",
+        session_id="s_r8_mgr_b",
+        track="mic",
+        text="栖云项目负责人是谁",
+        trigger_utterance_id="u_qmgr",
+        utterance_ids=("u_qmgr",),
+        start_wall_ms=100,
+        end_wall_ms=900,
+        context_version=1,
+        topic_epoch=1,
+    )
+    await mgr_router.emit_second_brain_insight(q_turn, kind="voice_answer", captured_ambient_gen=1)
+    assert not any(f.get("type") == "insight_card" for f in mgr_frames)
+    assert mgr_frames[-1].get("type") == "insight_loading" and mgr_frames[-1].get("message") == ""
+    assert vault.sync_changes(after_cursor=0).cards == []
+    vault.close()
+
+
 async def _append_async(target: list[dict[str, Any]], item: dict[str, Any]) -> None:
     target.append(item)
 

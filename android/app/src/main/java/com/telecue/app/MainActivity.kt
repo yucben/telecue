@@ -507,31 +507,16 @@ fun TelecueShellScreen(
                                         } else {
                                             dbUtts
                                         }
-                                        val (allowedNote, note) = container.captureKnowledgeNoteSafely(
+                                        val (allowedNote, note, saved) = container.captureAndSaveKnowledgeNoteSafely(
                                             sessionId = sid,
                                             utterances = fallbackUtts,
                                             profile = sellerProfile,
+                                            fallbackFactIdProvider = { "kn_${UUID.randomUUID().toString().take(8)}" },
                                         )
                                         if (!allowedNote) {
                                             noteBanner = "该会话录自原网关，请切回原网关或开启新会话后再保存知识卡片"
                                         } else if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
                                             val syncedToGateway = note.memoryId.startsWith("mem_")
-                                            val resolvedFactId = note.memoryId.ifBlank {
-                                                "kn_${UUID.randomUUID().toString().take(8)}"
-                                            }
-                                            val saved = container.dailyMemoryRepository.saveKnowledgeNoteFact(
-                                                sessionId = sid,
-                                                factId = resolvedFactId,
-                                                title = note.title,
-                                                summary = note.summary,
-                                                keyPoints = note.keyPoints,
-                                                tags = note.tags,
-                                                sourceExcerpt = note.sourceExcerpt,
-                                                originVaultId = if (syncedToGateway) note.vaultId else "",
-                                                cursorSeq = note.cursorSeq,
-                                                category = note.category,
-                                                trustLevel = if (syncedToGateway) note.trustLevel else "knowledge_card",
-                                            )
                                             if (saved) {
                                                 noteBanner = if (syncedToGateway) {
                                                     "已存入第二大脑：${note.title}（已同步电脑记忆库，可在「复盘」页查看）"
@@ -539,7 +524,7 @@ fun TelecueShellScreen(
                                                     "已保存在本机知识卡：${note.title}（未写入电脑记忆库）"
                                                 }
                                             } else {
-                                                noteBanner = "该知识卡片已被撤销或请先开启有效会话"
+                                                noteBanner = "该知识卡片已被撤销或网关已切换"
                                             }
                                         } else {
                                             noteBanner = "暂无足够转写内容，请先收听几句再点「记为知识」"

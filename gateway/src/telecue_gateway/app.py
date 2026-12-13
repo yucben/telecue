@@ -383,7 +383,7 @@ def create_app(
                     channel="rejected",
                 )
             fb_title = f"知识摘录：{post_excerpt[:16]}"
-            fb_pts = post_texts[-3:]
+            fb_pts = [pt[:160] for pt in post_texts[-3:]]
             fb_tags = ["实时摘录"]
             saved_fb = await asyncio.to_thread(
                 vault.save_manual_knowledge_note,
@@ -427,7 +427,7 @@ def create_app(
         summary = str(parsed.get("summary") or joined_excerpt).strip()[:300]
         raw_points = parsed.get("key_points")
         key_points = (
-            [str(p).strip()[:160] for p in raw_points if str(p).strip()][:5]
+            [" ".join(str(p).split())[:160] for p in raw_points if " ".join(str(p).split())][:5]
             if isinstance(raw_points, list)
             else []
         )

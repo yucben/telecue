@@ -190,7 +190,7 @@ def build_memory_archival_messages(
         if m.contributing_session_ids == [session_id]:
             existing_lines.append(f"- [{m.memory_id}] ({m.category}) {m.title}：{m.summary}")
         else:
-            existing_lines.append(f"- [{m.memory_id}] ({m.category}) 已有跨会话主题：{m.title}")
+            existing_lines.append(f"- [{m.memory_id}] ({m.category}) 已存在跨会话同主题记录（切勿搬运旧标题中的价格/预算/旧事实）")
     existing_block = "\n".join(existing_lines) if existing_lines else "(暂无命中历史记忆)"
     transcript_lines: list[str] = []
     for u in utterances:
@@ -208,8 +208,8 @@ def build_memory_archival_messages(
         "2. 严禁归档垃圾信息：纯刷短视频剧情、影视小说台词、歌词、客套寒暄、无实质内容的过渡语，一律不要调用 upsert_memory！\n"
         "3. 强制原文证据校验：每次调用 upsert_memory，source_utterance_id 必须是下方转写列表中真实存在的 ID（如 utt_xxx），"
         "source_quote 必须是该句原文中一字不差的连续原话子串（严禁改写单位大小写或编造引用）！\n"
-        "4. 如需先核对历史相似客户或主题标题，可先调用 search_memory，再调用 upsert_memory。\n"
-        "5. summary 与 tags 只能提炼本片段转写中真实出现的新增事实，严禁复述或搬运历史记忆及耳机媒体中的旧事实。"
+        "4. 如需先核对历史相似客户或主题，可先调用 search_memory，再调用 upsert_memory。\n"
+        "5. title、summary 与 tags 必须完全来源于本片段转写中真实出现的客户/项目名与新增事实，严禁复制或复述历史记忆及耳机媒体中的任何旧事实。"
     )
     user_prompt = (
         f"Session: {session_id} (topic_epoch={topic_epoch}, trigger={reason})\n"
@@ -429,11 +429,11 @@ class MemoryArchivalService:
                                         raw_cat if raw_cat in VALID_MEMORY_CATEGORIES else None  # type: ignore[assignment]
                                     )
                                     raw_hits, _search_ms = self._vault.search(q, limit=6, category=cat)
+                                    # R8-P1-5: NEVER return untrusted playback memories to archival search_memory!
                                     hits = [
                                         h
                                         for h in raw_hits
-                                        if cat == "media_insight"
-                                        or (h.source_track == "mic" and h.trust_level != "external_unverified")
+                                        if h.source_track == "mic" and h.trust_level != "external_unverified"
                                     ][:4]
                                     for h in hits:
                                         seen_hist_revs[h.memory_id] = (h.status, h.cursor_seq)
@@ -441,7 +441,11 @@ class MemoryArchivalService:
                                         {
                                             "memory_id": h.memory_id,
                                             "category": h.category,
-                                            "title": h.title,
+                                            "title": (
+                                                h.title
+                                                if h.contributing_session_ids == [session_id]
+                                                else ""
+                                            ),
                                             "summary": (
                                                 h.summary
                                                 if h.contributing_session_ids == [session_id]

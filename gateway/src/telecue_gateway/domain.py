@@ -73,6 +73,8 @@ class InsightCardEnvelope(BaseModel):
     context_version: int = Field(ge=0)
     created_at_ms: int = Field(ge=0)
     channel: str = "slow"
+    source_memory_revisions: dict[str, int] = Field(default_factory=dict, exclude=True)
+    turn_context_text: str = Field(default="", exclude=True)
 
 
 class CueEnvelope(BaseModel):

@@ -759,6 +759,12 @@ class AttentionRouter:
             now_wall_ms=turn.end_wall_ms,
         )
         memories = prefetched_memories if prefetched_memories is not None else self._prefetch_memories(turn.text)
+        source_mem_revs: dict[str, int] = {}
+        for ev in memories:
+            src_ref = str(ev.get("source") or "").strip()
+            seq_raw = str(ev.get("cursor_seq") or "").strip()
+            if src_ref.startswith("memory:") and seq_raw.isdigit():
+                source_mem_revs[src_ref.removeprefix("memory:")] = int(seq_raw)
         profile = self._get_profile()
         msgs = build_second_brain_voice_answer_messages(
             episode_context=episode_ctx,
@@ -772,6 +778,7 @@ class AttentionRouter:
             return
         now_ms = self._clock_ms()
         latest_profile = self._get_profile()
+        combined_turn_ctx = f"{episode_ctx}\n{turn.text}"
         if parsed is None:
             card = InsightCardEnvelope(
                 card_id=f"card_{uuid.uuid4().hex[:10]}",
@@ -786,6 +793,8 @@ class AttentionRouter:
                 context_version=turn.context_version,
                 created_at_ms=now_ms,
                 channel="fallback",
+                source_memory_revisions=source_mem_revs,
+                turn_context_text=combined_turn_ctx,
             )
         else:
             raw_points = parsed.get("key_points")
@@ -815,6 +824,8 @@ class AttentionRouter:
                 context_version=turn.context_version,
                 created_at_ms=now_ms,
                 channel=channel,
+                source_memory_revisions=source_mem_revs,
+                turn_context_text=combined_turn_ctx,
             )
         if self._record_insight_card is not None:
             res = self._record_insight_card(card)

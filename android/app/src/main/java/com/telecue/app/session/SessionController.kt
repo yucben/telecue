@@ -1013,6 +1013,37 @@ class SessionController(
         }
     }
 
+    /**
+     * R8-P1-1: Cleanly tears down the active WebSocket transport on endpoint switch while updating
+     * controller state (`connected=false`, `asrReady=false`, `needsReconnectOnResume=true`) and
+     * re-queuing unacknowledged audio so switching back to the originating endpoint and resuming
+     * immediately opens a fresh connection instead of recording into a closed socket!
+     */
+    fun disconnectTransportForEndpointSwitch() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        eventsJob?.cancel()
+        eventsJob = null
+        activeConnectionGeneration = -1L
+        asrReady = false
+        needsReconnectOnResume = true
+        gatewayClient.disconnect()
+        if (negotiatedProtocolVersion >= 2 && unackedAudio.isNotEmpty()) {
+            val toReplay = unackedAudio.toList().asReversed()
+            unackedAudio.clear()
+            for (chunk in toReplay) {
+                pcmBuffer.prepend(chunk)
+            }
+        }
+        _uiState.value = _uiState.value.copy(
+            connected = false,
+            reconnecting = false,
+            bufferedAudioBytes = pcmBuffer.bufferedBytes,
+            insightLoadingMessage = null,
+            transportState = TransportLinkState.OFFLINE,
+        )
+    }
+
     private suspend fun openScopedConnection(
         scope: CoroutineScope,
         sessionId: String,

@@ -1657,4 +1657,198 @@ class V2Slice2MemoryVaultSyncTest {
         memoryRepo.syncFromGateway(cardRoundTripApiA, currentEndpoint = "https://ep-a.example")
         assertTrue(memoryRepo.loadActiveInsightCards().none { it.cardId == "c_rt_a" })
     }
+
+    @Test
+    fun `r8 regressions endpoint switch resume reconnect stale sync abort unbound delete isolation stale note preserves active and reset freeze isolation`() = runTest {
+        // 1) [R8-P1-1] Switching A -> B (disconnectTransportForEndpointSwitch + pause) -> back to A -> resume MUST reconnect!
+        var connectCount = 0
+        var activeEp = "https://ep-a.example"
+        val baseGw = MemoryPushFakeGateway()
+        val trackingGw = object : GatewayClient by baseGw {
+            override suspend fun connectV3(
+                sessionId: String,
+                sellerProfile: SellerProfile,
+                contextVersion: Int,
+                streamEpoch: Int,
+                recentUtterances: List<UtteranceEntity>,
+                profileRevision: Int,
+                protocolVersion: Int,
+                topicEpoch: Int,
+                ambientAuto: Boolean,
+                expectedVaultId: String?,
+                overrideWsUrl: String?,
+            ): GatewayConnectionHandle {
+                connectCount += 1
+                return baseGw.connectV3(
+                    sessionId,
+                    sellerProfile,
+                    contextVersion,
+                    streamEpoch,
+                    recentUtterances,
+                    profileRevision,
+                    protocolVersion,
+                    topicEpoch,
+                    ambientAuto,
+                    expectedVaultId,
+                    overrideWsUrl,
+                )
+            }
+        }
+        val controller = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = trackingGw,
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            tickIntervalMs = 0L,
+            canConnectSessionToGateway = { sid ->
+                cursorStore.recordReviewJobOrigin(sid, "vault_A", activeEp)
+                cursorStore.getReviewJobOriginEndpoint(sid) == activeEp
+            },
+        )
+        controller.startSession(this, "sess_aba")
+        advanceUntilIdle()
+        assertEquals(1, connectCount)
+        assertTrue(controller.uiState.value.connected)
+
+        // Simulate TelecueApplication.updateEndpointConfig switching to B
+        activeEp = "https://ep-b.example"
+        controller.disconnectTransportForEndpointSwitch()
+        controller.pauseManual()
+        assertTrue(!controller.uiState.value.connected)
+
+        // Switch back to A and resume -> MUST open a fresh connection (connectCount == 2)!
+        activeEp = "https://ep-a.example"
+        assertTrue(controller.resumeManual(this))
+        advanceUntilIdle()
+        assertEquals(2, connectCount)
+        assertTrue(controller.uiState.value.connected)
+        controller.endSession()
+        advanceUntilIdle()
+
+        // 2) [R8-P1-2] Outstanding sync against A delayed until after switching to B MUST abort without restoring A's data!
+        cursorStore.resetActiveVaultMirror("")
+        db.memoryFactDao().deleteAllSecondBrainFacts()
+        var currentEpoch = 1L
+        val syncEntered = CompletableDeferred<Unit>()
+        val releaseSync = CompletableDeferred<Unit>()
+        val delayedAApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch {
+                syncEntered.complete(Unit)
+                releaseSync.await()
+                return GatewayMemorySyncBatch(
+                    vaultId = "vault_A",
+                    memories = listOf(
+                        SyncedSecondBrainMemory(
+                            memoryId = "mem_stale_a",
+                            vaultId = "vault_A",
+                            cursorSeq = 5L,
+                            sessionId = "sess_a",
+                            title = "旧库机密",
+                            summary = "切换后不应恢复",
+                            status = "active",
+                        ),
+                    ),
+                    nextCursor = 5L,
+                )
+            }
+        }
+        val inflightSync = async {
+            memoryRepo.syncFromGateway(
+                gatewayApi = delayedAApi,
+                currentEndpoint = "https://ep-a.example",
+                isTargetStillCurrent = { currentEpoch == 1L },
+            )
+        }
+        syncEntered.await()
+        // Switch to B while A's response is still in flight!
+        currentEpoch = 2L
+        cursorStore.resetActiveVaultMirror("")
+        releaseSync.complete(Unit)
+        assertEquals(0, inflightSync.await())
+        assertEquals("", cursorStore.getVaultId())
+        assertNull(db.memoryFactDao().getById("mem_stale_a"))
+
+        // 3) [R8-P1-3] & [R8-P2-3] Unbound session created & deleted offline on A MUST NOT migrate to B on B's first sync,
+        // AND resetActiveVaultMirror("") after visiting B MUST NOT stamp vault_B onto A's unbound review session!
+        cursorStore.resetActiveVaultMirror("")
+        cursorStore.recordReviewJobOrigin("sess_unbound_del_a", "", "https://ep-a.example")
+        cursorStore.recordReviewJobOrigin("sess_unbound_keep_a", "", "https://ep-a.example")
+        db.sessionDao().upsert(SessionEntity("sess_unbound_del_a", "UnboundDelA", "ENDED", "NONE", 1000L, 2000L))
+        memoryRepo.deleteSessionCascade("sess_unbound_del_a")
+
+        var bReceivedDelete = false
+        val firstSyncB = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_B", nextCursor = 1L)
+            override suspend fun deleteGatewaySession(sessionId: String, expectedVaultId: String?): Boolean {
+                bReceivedDelete = true
+                return true
+            }
+        }
+        memoryRepo.syncFromGateway(firstSyncB, currentEndpoint = "https://ep-b.example")
+        assertTrue(!bReceivedDelete)
+        assertEquals("", cursorStore.getReviewJobOriginVault("sess_unbound_keep_a"))
+
+        // Switch back to A -> resetActiveVaultMirror("") MUST leave sess_unbound_keep_a unbound ("") so it binds to vault_A!
+        cursorStore.resetActiveVaultMirror("")
+        assertEquals("", cursorStore.getReviewJobOriginVault("sess_unbound_keep_a"))
+        var aReceivedDelete = false
+        val firstSyncA = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_A", nextCursor = 2L)
+            override suspend fun deleteGatewaySession(sessionId: String, expectedVaultId: String?): Boolean {
+                if (sessionId == "sess_unbound_del_a" && expectedVaultId == "vault_A") {
+                    aReceivedDelete = true
+                    return true
+                }
+                return false
+            }
+        }
+        memoryRepo.syncFromGateway(firstSyncA, currentEndpoint = "https://ep-a.example")
+        assertTrue(aReceivedDelete)
+        assertEquals("vault_A", cursorStore.getReviewJobOriginVault("sess_unbound_keep_a"))
+
+        // 4) [R8-P2-1] Delayed knowledge-note response at cursorSeq=1 MUST NOT delete newer active Room record at cursorSeq=2!
+        db.sessionDao().upsert(SessionEntity("sess_kn_newer", "KnNewer", "ACTIVE", "NONE", 1000L, null))
+        val newerActiveSync = object : ReviewGatewayApi {
+            override suspend fun fetchReview(sessionId: String, utterances: List<UtteranceEntity>, cues: List<CueEntity>, profile: SellerProfile): SessionReviewData? = null
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(
+                    vaultId = "vault_A",
+                    memories = listOf(
+                        SyncedSecondBrainMemory(
+                            memoryId = "mem_active_v2",
+                            vaultId = "vault_A",
+                            cursorSeq = 2L,
+                            sessionId = "sess_kn_newer",
+                            title = "合并后新版本",
+                            summary = "最新版本摘要v2",
+                            status = "active",
+                        ),
+                    ),
+                    nextCursor = 3L,
+                )
+        }
+        memoryRepo.syncFromGateway(newerActiveSync, currentEndpoint = "https://ep-a.example")
+        assertNotNull(db.memoryFactDao().getById("mem_active_v2"))
+        memoryRepo.saveKnowledgeNoteFact(
+            sessionId = "sess_kn_newer",
+            factId = "mem_active_v2",
+            title = "延迟返回的旧版本v1",
+            summary = "旧版本摘要v1",
+            keyPoints = emptyList(),
+            tags = emptyList(),
+            sourceExcerpt = "",
+            originVaultId = "vault_A",
+            cursorSeq = 1L,
+        )
+        val preservedActive = db.memoryFactDao().getById("mem_active_v2")
+        assertNotNull(preservedActive)
+        assertTrue(preservedActive!!.summary.contains("最新版本摘要v2"))
+    }
 }

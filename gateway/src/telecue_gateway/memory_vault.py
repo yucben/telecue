@@ -157,6 +157,7 @@ def build_cjk_fts_grams(text: str) -> list[str]:
 _PROSE_STRIP_CHARS = r"\s，、；！？“”‘’（）【】《》()\[\]\"'!;?…"
 _PROSE_BETWEEN_DIGITS_RE = re.compile(rf"(?<=\d)[{_PROSE_STRIP_CHARS}。]+(?=\d)")
 _PROSE_PUNCT_ONLY_RE = re.compile(rf"[{_PROSE_STRIP_CHARS}]+")
+_UNARY_SPACED_SIGN_RE = re.compile(r"(?:^|(?<=[^0-9%\s]))(\s*[+\-±¥$€])\s+(?=\d)")
 _SIGNED_NUMERIC_RE = re.compile(r"(?<!\d)[+\-±¥$€]?\d+(?:[.,:/]\d+)*%?")
 _CASE_SENSITIVE_NUMBER_UNIT_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*([KMGTPEZY]?i?(?:B/s|b/s|Bps|bps|B|b)|mW|MW|mA|MA|mV|MV|mHz|MHz|kHz|GHz|ms|MS|dBm|dB)(?![a-zA-Z])"
@@ -169,9 +170,30 @@ _EXCERPT_CLAUSE_SPLIT_RE = re.compile(
 )
 
 
+def _collapse_unary_spaced_signs(text: str) -> str:
+    return _UNARY_SPACED_SIGN_RE.sub(lambda m: m.group(1), text)
+
+
+def _encode_unit_case(unit: str) -> str:
+    return "".join(f"_u{ch.lower()}_" if ch.isupper() else ch for ch in unit)
+
+
+def _encode_case_sensitive_units_before_lower(raw_text: str) -> str:
+    norm = unicodedata.normalize("NFKC", raw_text)
+    norm = _CASE_SENSITIVE_NUMBER_UNIT_RE.sub(
+        lambda m: f"{m.group(1)}{_encode_unit_case(m.group(2))}",
+        norm,
+    )
+    norm = _CASE_SENSITIVE_STANDALONE_UNIT_RE.sub(
+        lambda m: _encode_unit_case(m.group(1)),
+        norm,
+    )
+    return norm
+
+
 def _strip_prose_punctuation_preserving_numbers(text: str) -> str:
     """Strip prose punctuation while preserving all arithmetic/decimal/unit operators and never fusing separated digits ('12（34）' != '1234', '12 - 34' != '12 + 34', '12.5' != '125')."""
-    norm = unicodedata.normalize("NFKC", text).lower()
+    norm = _collapse_unary_spaced_signs(unicodedata.normalize("NFKC", text)).lower()
     norm = _PROSE_BETWEEN_DIGITS_RE.sub("_", norm)
     norm = _PROSE_PUNCT_ONLY_RE.sub("", norm)
     norm = re.sub(r"(?<!\d)[。.,:]+(?!\d)", "", norm)
@@ -183,22 +205,8 @@ def _sign_neutral_skeleton(text: str) -> str:
 
 
 def _extract_numeric_tokens(text: str) -> set[str]:
-    norm = unicodedata.normalize("NFKC", text).lower()
+    norm = _collapse_unary_spaced_signs(unicodedata.normalize("NFKC", text)).lower()
     return set(_SIGNED_NUMERIC_RE.findall(norm))
-
-
-def _extract_firewall_tokens(text: str) -> set[str]:
-    norm = unicodedata.normalize("NFKC", text)
-    return set(build_cjk_fts_grams(norm)) | _extract_numeric_tokens(norm)
-
-
-_GENERIC_PARAPHRASE_TOKENS: frozenset[str] = frozenset(
-    build_cjk_fts_grams(
-        "客户 项目 方案 需求 记录 总结 要点 知识 笔记 待办 跟进 偏好 原则 "
-        "目前 需要 进行 计划 准备 讨论 确认 提出 希望 要求 表示 提到 关于 以及 "
-        "已经 正在 后续 使用 启动 推进 完成 沟通 安排 补充 说明 反馈 建议 目标 阶段 内容 问题 情况"
-    )
-)
 
 
 def _extract_case_sensitive_units(raw_text: str) -> set[str]:
@@ -208,25 +216,60 @@ def _extract_case_sensitive_units(raw_text: str) -> set[str]:
     return units
 
 
+def _extract_firewall_tokens(text: str) -> set[str]:
+    norm = _collapse_unary_spaced_signs(unicodedata.normalize("NFKC", text))
+    return set(build_cjk_fts_grams(norm)) | _extract_numeric_tokens(norm) | _extract_case_sensitive_units(norm)
+
+
+_GENERIC_PARAPHRASE_WORDS: tuple[str, ...] = tuple(
+    (
+        "客户 项目 方案 需求 记录 总结 要点 知识 笔记 待办 跟进 偏好 原则 "
+        "目前 需要 进行 计划 准备 讨论 确认 提出 希望 要求 表示 提到 关于 以及 "
+        "已经 正在 后续 使用 启动 推进 完成 沟通 安排 补充 说明 反馈 建议 目标 阶段 内容 问题 情况"
+    ).split()
+)
+_GENERIC_PARAPHRASE_TOKENS: frozenset[str] = frozenset(
+    build_cjk_fts_grams(" ".join(_GENERIC_PARAPHRASE_WORDS))
+)
+
+
+def _strip_unspoken_generic_words(raw_text: str, norm_surv_mic: str) -> str:
+    cleaned = unicodedata.normalize("NFKC", raw_text)
+    for gw in _GENERIC_PARAPHRASE_WORDS:
+        if gw not in norm_surv_mic:
+            cleaned = cleaned.replace(gw, " ")
+    return cleaned
+
+
 def verify_utterance_quote(quote: str, utterance_text: str, *, min_substantive_chars: int = 4) -> bool:
-    """Deterministic anti-hallucination check preserving numeric decimals, separators, operators, and case-sensitive units (P1-1 / R5-P1 / R7-P1-10)."""
-    quote_units = _extract_case_sensitive_units(quote)
-    if quote_units:
-        text_units = _extract_case_sensitive_units(utterance_text)
-        if not quote_units.issubset(text_units):
+    """Deterministic anti-hallucination check preserving numeric decimals, separators, operators, and positional case-sensitive units (P1-1 / R7-P1-10 / R8-P1-7)."""
+    enc_quote = _collapse_unary_spaced_signs(_encode_case_sensitive_units_before_lower(quote))
+    enc_text = _collapse_unary_spaced_signs(_encode_case_sensitive_units_before_lower(utterance_text))
+    norm_quote = re.sub(r"\s+", " ", enc_quote).strip().lower()
+    norm_text = re.sub(r"\s+", " ", enc_text).strip().lower()
+    if not norm_quote or not norm_text or is_trivial_utterance(quote):
+        return False
+    raw_norm_quote = unicodedata.normalize("NFKC", quote).strip().lower()
+    alnum_quote = re.sub(r"[^\w\u4e00-\u9fff]+", "", raw_norm_quote)
+    if len(alnum_quote) < max(1, min_substantive_chars):
+        return False
+    quote_nums = _extract_numeric_tokens(quote)
+    if quote_nums and len(alnum_quote) < 2:
+        if not quote_nums.issubset(_extract_numeric_tokens(utterance_text)):
             return False
-    norm_quote = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", quote)).strip().lower()
-    norm_text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", utterance_text)).strip().lower()
-    if not norm_quote or not norm_text or is_trivial_utterance(norm_quote):
-        return False
-    alnum_quote = re.sub(r"[^\w\u4e00-\u9fff]+", "", norm_quote)
-    if len(alnum_quote) < max(2, min_substantive_chars):
-        return False
     if norm_quote in norm_text:
         return True
-    num_safe_quote = _strip_prose_punctuation_preserving_numbers(norm_quote)
-    num_safe_text = _strip_prose_punctuation_preserving_numbers(norm_text)
+    num_safe_quote = _strip_prose_punctuation_preserving_numbers(enc_quote)
+    num_safe_text = _strip_prose_punctuation_preserving_numbers(enc_text)
     return bool(num_safe_quote) and (num_safe_quote in num_safe_text)
+
+
+def _verify_manual_clause_quote(clause: str, utterance_text: str) -> bool:
+    clause_nums = _extract_numeric_tokens(clause)
+    min_chars = 1 if clause_nums else 2
+    if clause_nums and not clause_nums.issubset(_extract_numeric_tokens(utterance_text)):
+        return False
+    return verify_utterance_quote(clause, utterance_text, min_substantive_chars=min_chars)
 
 
 def _single_line(text: str, max_len: int) -> str:
@@ -474,10 +517,10 @@ class MemoryVault:
         tags: list[str],
     ) -> None:
         clean_title = title.replace(_MEDIA_PREFIX.strip(), "").strip()
-        topic_tokens = frozenset(_extract_firewall_tokens(f"{clean_title} {summary} {' '.join(tags)}"))
-        body_tokens = frozenset(_extract_firewall_tokens(f"{summary} {' '.join(tags)}"))
-        if topic_tokens and body_tokens:
-            self._recent_revoked_guards.append((source_track, topic_tokens, body_tokens))
+        full_raw = f"{clean_title} {summary} {' '.join(tags)}".strip()
+        topic_tokens = frozenset(_extract_firewall_tokens(full_raw))
+        if topic_tokens and full_raw:
+            self._recent_revoked_guards.append((source_track, topic_tokens, frozenset([full_raw])))
 
     def is_session_deleted(self, session_id: str) -> bool:
         clean_sid = session_id.strip()
@@ -675,6 +718,7 @@ class MemoryVault:
                     "trust_level": item.trust_level,
                     "summary": f"[{item.category}] {item.title}：{item.summary}{tag_suffix}"[:260],
                     "source": f"memory:{item.memory_id}",
+                    "cursor_seq": str(item.cursor_seq),
                 }
             )
         return out
@@ -859,12 +903,14 @@ class MemoryVault:
         """Persist explicit Owner-tapped '记为知识' card isolated to its session with strict media tagging (P2-1/P2-3)."""
         clean_sid = session_id.strip() or "knowledge_inbox"
         clean_title = _single_line(title, 96)
-        full_summary = summary.strip()
-        if key_points:
-            joined_pts = "；".join(_single_line(pt, 120) for pt in key_points[:4] if pt.strip())
+        raw_summary = summary.strip()
+        clean_key_points = [_single_line(pt, 160) for pt in key_points[:5] if _single_line(pt, 160)]
+        full_summary = raw_summary
+        if clean_key_points:
+            joined_pts = "；".join(clean_key_points)
             if joined_pts:
-                full_summary = f"{full_summary}（要点：{joined_pts}）"
-        clean_summary = _single_line(full_summary, 420)
+                full_summary = f"{full_summary}（要点：{joined_pts}）" if full_summary else joined_pts
+        clean_summary = _single_line(full_summary, 640)
         if not clean_title or not clean_summary:
             return None
 
@@ -879,8 +925,10 @@ class MemoryVault:
         clean_tags = [_single_line(t, 28) for t in tags if _single_line(t, 28)][:6]
         clean_excerpt = _single_line(source_excerpt, 220)
 
-        # P2-1 / R2-P3 / R3-P1 / R4-P1: Include tags & numeric claims in playback overlap!
-        combined_note_text = f"{clean_title} {clean_summary} {clean_excerpt} {' '.join(clean_tags)}"
+        # P2-1 / R4-P1 / R8-P1-9: Inspect ALL 5 key_points & full untruncated summary/tags/units in playback classification!
+        combined_note_text = (
+            f"{clean_title} {raw_summary} {' '.join(clean_key_points)} {clean_excerpt} {' '.join(clean_tags)}"
+        )
         mic_text = " ".join(u.text for u in substantive_mic_utts)
         pb_text = " ".join(u.text for u in pb_utts)
         note_grams = _extract_firewall_tokens(combined_note_text)
@@ -908,45 +956,42 @@ class MemoryVault:
         if pb_dominated and not clean_title.startswith(_MEDIA_PREFIX.strip()):
             clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
 
-        # R3-P1 / R4-P1 / R5-P1-2 / R6-P1-6 / R7-P1-9 / R7-P1-10: Match clean_excerpt across ALL non-empty utterances
-        # (including 2-character substantive claims separated by any punctuation like '九折！') and NEVER store unverified quotes!
+        # R7-P1-9 / R7-P1-10 / R8-P1-8: Split ALL clauses (including short numeric clauses like '9%'), attribute every
+        # matching utterance across all tracks, and NEVER keep unverified clauses in source_quote!
         track_pool = pb_utts if pb_dominated else (substantive_mic_utts or non_empty_utts)
         utt_by_id = {u.utterance_id: u for u in non_empty_utts if u.utterance_id}
         matched_utt_ids: list[str] = []
         verified_clauses: list[str] = []
         full_excerpt_verified = False
         if clean_excerpt and non_empty_utts:
-            excerpt_clauses = [
+            all_raw_clauses = [
                 seg.strip()
                 for seg in _EXCERPT_CLAUSE_SPLIT_RE.split(clean_excerpt)
-                if len(re.sub(r"[^\w\u4e00-\u9fff]+", "", seg)) >= 2
+                if seg.strip()
             ]
             for u in non_empty_utts:
-                if verify_utterance_quote(clean_excerpt, u.text, min_substantive_chars=2):
+                if _verify_manual_clause_quote(clean_excerpt, u.text):
                     full_excerpt_verified = True
                     if u.utterance_id not in matched_utt_ids:
                         matched_utt_ids.append(u.utterance_id)
-                elif verify_utterance_quote(u.text, clean_excerpt, min_substantive_chars=2):
+                elif _verify_manual_clause_quote(u.text, clean_excerpt):
                     if u.utterance_id not in matched_utt_ids:
                         matched_utt_ids.append(u.utterance_id)
-                for seg in excerpt_clauses:
-                    if verify_utterance_quote(seg, u.text, min_substantive_chars=2):
+                for seg in all_raw_clauses:
+                    if _verify_manual_clause_quote(seg, u.text):
                         if u.utterance_id not in matched_utt_ids:
                             matched_utt_ids.append(u.utterance_id)
                         if seg not in verified_clauses:
                             verified_clauses.append(seg)
-                    elif verify_utterance_quote(u.text, seg, min_substantive_chars=2):
+                    elif _verify_manual_clause_quote(u.text, seg):
                         if u.utterance_id not in matched_utt_ids:
                             matched_utt_ids.append(u.utterance_id)
                         u_single = _single_line(u.text, 220)
                         if u_single and u_single not in verified_clauses:
                             verified_clauses.append(u_single)
-            all_clauses_verified = bool(excerpt_clauses) and all(
-                any(
-                    verify_utterance_quote(seg, u.text, min_substantive_chars=2)
-                    for u in non_empty_utts
-                )
-                for seg in excerpt_clauses
+            all_clauses_verified = bool(all_raw_clauses) and all(
+                any(_verify_manual_clause_quote(seg, u.text) for u in non_empty_utts)
+                for seg in all_raw_clauses
             )
         else:
             all_clauses_verified = False
@@ -1054,38 +1099,77 @@ class MemoryVault:
                         for uid, u in snapshot_utterances.items()
                         if uid not in revoked_utts and u.track == "mic" and u.speaker != "media"
                     )
-                    norm_surv_mic = unicodedata.normalize("NFKC", surv_mic_text).lower()
+                    norm_surv_mic = _collapse_unary_spaced_signs(
+                        unicodedata.normalize("NFKC", surv_mic_text)
+                    ).lower()
+                    raw_surv_mic = unicodedata.normalize("NFKC", surv_mic_text)
                     ep_mic_tokens = _extract_firewall_tokens(surv_mic_text)
                     mem_all_tokens = _extract_firewall_tokens(f"{title} {summary} {' '.join(tags)}")
-                    summary_tag_tokens = _extract_firewall_tokens(f"{summary} {' '.join(tags)}")
 
-                    def _not_in_episode_mic(tokens: set[str]) -> set[str]:
-                        return {
-                            tok
-                            for tok in (tokens - ep_mic_tokens) - _GENERIC_PARAPHRASE_TOKENS
-                            if _SIGNED_NUMERIC_RE.fullmatch(tok) is not None or tok not in norm_surv_mic
-                        }
+                    def _is_condensation_bridge_in_mic(tok: str) -> bool:
+                        if len(tok) != 2 or not ("\u4e00" <= tok[0] <= "\u9fff" and "\u4e00" <= tok[1] <= "\u9fff"):
+                            return False
+                        first_pos = norm_surv_mic.find(tok[0])
+                        return first_pos != -1 and norm_surv_mic.find(tok[1], first_pos + 1) != -1
 
-                    # R7-P1-7: Block historical playback memories (active or revoked) from being promoted
-                    # into trusted microphone memories when those playback claims were not spoken on MIC!
+                    def _foreign_exclusive_from_text(
+                        foreign_raw: str,
+                        *,
+                        allow_condensation_bridges: bool = False,
+                    ) -> set[str]:
+                        stripped_generic = _strip_unspoken_generic_words(foreign_raw, norm_surv_mic)
+                        raw_tokens = _extract_firewall_tokens(stripped_generic)
+                        out: set[str] = set()
+                        for tok in (raw_tokens - ep_mic_tokens) - _GENERIC_PARAPHRASE_TOKENS:
+                            if _SIGNED_NUMERIC_RE.fullmatch(tok) is not None:
+                                out.add(tok)
+                            elif any(ch.isupper() for ch in tok):
+                                # Case-sensitive unit token (e.g. '100MB/s' vs '100Mb/s')
+                                if tok not in ep_mic_tokens:
+                                    out.add(tok)
+                            elif tok not in norm_surv_mic and tok not in raw_surv_mic:
+                                if allow_condensation_bridges and _is_condensation_bridge_in_mic(tok):
+                                    continue
+                                out.add(tok)
+                        return out
+
+                    # R7-P1-7 / R8-P1-5: Block historical playback memories (via uncapped FTS5 match + recent rows +
+                    # in-RAM revoked guards) from ever being promoted into trusted microphone memories!
                     if source_track == "mic":
-                        pb_hist_rows = self._conn.execute(
-                            """
-                            SELECT title, summary, tags_json
-                            FROM memory_items
-                            WHERE source_track = 'playback'
-                            ORDER BY updated_at_ms DESC, cursor_seq DESC
-                            LIMIT 64
-                            """
-                        ).fetchall()
-                        for pb_r in pb_hist_rows:
+                        pb_candidate_rows: list[sqlite3.Row] = list(
+                            self._conn.execute(
+                                """
+                                SELECT title, summary, tags_json
+                                FROM memory_items
+                                WHERE source_track = 'playback'
+                                ORDER BY updated_at_ms DESC, cursor_seq DESC
+                                LIMIT 64
+                                """
+                            ).fetchall()
+                        )
+                        fts_grams = build_cjk_fts_grams(f"{title} {summary} {' '.join(tags)}")[:24]
+                        if fts_grams:
+                            or_expr = " OR ".join(f'"{g}"' for g in fts_grams)
+                            pb_fts_rows = self._conn.execute(
+                                """
+                                SELECT m.title, m.summary, m.tags_json
+                                FROM memory_items_fts f
+                                JOIN memory_items m ON m.rowid = f.rowid
+                                WHERE memory_items_fts MATCH ?
+                                  AND m.source_track = 'playback'
+                                  AND m.status = 'active'
+                                LIMIT 64
+                                """,
+                                (or_expr,),
+                            ).fetchall()
+                            pb_candidate_rows.extend(pb_fts_rows)
+                        for pb_r in pb_candidate_rows:
                             pb_clean_title = str(pb_r["title"] or "").replace(_MEDIA_PREFIX.strip(), "").strip()
                             pb_tags = json.loads(pb_r["tags_json"] or "[]")
-                            pb_tokens = _extract_firewall_tokens(
-                                f"{pb_clean_title} {pb_r['summary'] or ''} {' '.join(str(t) for t in pb_tags)}"
-                            )
+                            pb_raw = f"{pb_clean_title} {pb_r['summary'] or ''} {' '.join(str(t) for t in pb_tags)}"
+                            pb_tokens = _extract_firewall_tokens(pb_raw)
                             if pb_tokens & (ep_mic_tokens | mem_all_tokens):
-                                pb_untrusted = _not_in_episode_mic(pb_tokens)
+                                pb_untrusted = _foreign_exclusive_from_text(pb_raw)
                                 if mem_all_tokens & pb_untrusted:
                                     if category in ("client_project", "preference_fact", "action_todo"):
                                         return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
@@ -1096,9 +1180,10 @@ class MemoryVault:
                                         title = _single_line(f"{_MEDIA_PREFIX}{title}", 96)
                                     break
                         if source_track == "mic":
-                            for g_track, g_topic, _g_body in self._recent_revoked_guards:
+                            for g_track, g_topic, g_raw_set in self._recent_revoked_guards:
                                 if g_track == "playback" and (g_topic & (ep_mic_tokens | mem_all_tokens)):
-                                    pb_untrusted = _not_in_episode_mic(set(g_topic))
+                                    g_raw = next(iter(g_raw_set), "")
+                                    pb_untrusted = _foreign_exclusive_from_text(g_raw)
                                     if mem_all_tokens & pb_untrusted:
                                         if category in ("client_project", "preference_fact", "action_todo"):
                                             return MemoryUpsertOutcome(action="rejected_playback_track_isolation")
@@ -1109,30 +1194,33 @@ class MemoryVault:
                                             title = _single_line(f"{_MEDIA_PREFIX}{title}", 96)
                                         break
 
-                    # R7-P1-8: Prevent mid-flight-revoked historical memories OR other sessions' ungrounded
-                    # summary facts from being copied into THIS session's own contribution!
-                    for _g_track, g_topic, g_body in self._recent_revoked_guards:
+                    # R7-P1-8 / R8-P1-4: Prevent mid-flight-revoked historical memories OR other sessions' ungrounded
+                    # title/summary/tag facts from being copied into THIS session's own contribution (including title)!
+                    for _g_track, g_topic, g_raw_set in self._recent_revoked_guards:
                         if g_topic & (ep_mic_tokens | mem_all_tokens):
-                            rev_body_exclusive = _not_in_episode_mic(set(g_body))
-                            if summary_tag_tokens & rev_body_exclusive:
+                            g_raw = next(iter(g_raw_set), "")
+                            rev_exclusive = _foreign_exclusive_from_text(g_raw)
+                            if mem_all_tokens & rev_exclusive:
                                 return MemoryUpsertOutcome(action="rejected_revoked_utterance")
 
                     for t_cand in topic_candidates:
                         if any(s != session_id for s in t_cand.contributing_session_ids):
                             c_row = self._conn.execute(
-                                "SELECT contributions_json FROM memory_items WHERE memory_id = ?",
+                                "SELECT title, contributions_json FROM memory_items WHERE memory_id = ?",
                                 (t_cand.memory_id,),
                             ).fetchone()
                             if c_row is not None:
                                 for foreign_c in json.loads(c_row["contributions_json"] or "[]"):
                                     if str(foreign_c.get("session_id") or "") == session_id:
                                         continue
+                                    f_title = str(foreign_c.get("title") or c_row["title"] or "")
                                     f_sum = str(foreign_c.get("summary") or "")
                                     f_tags = [str(t) for t in (foreign_c.get("tags") or [])]
-                                    foreign_exclusive = _not_in_episode_mic(
-                                        _extract_firewall_tokens(f"{f_sum} {' '.join(f_tags)}")
+                                    foreign_exclusive = _foreign_exclusive_from_text(
+                                        f"{f_title} {f_sum} {' '.join(f_tags)}",
+                                        allow_condensation_bridges=True,
                                     )
-                                    if summary_tag_tokens & foreign_exclusive:
+                                    if mem_all_tokens & foreign_exclusive:
                                         return MemoryUpsertOutcome(action="rejected_invalid_quote")
 
                 candidates = [c for c in topic_candidates if c.category == category][:6]
@@ -1178,11 +1266,13 @@ class MemoryVault:
                     rowid = int(row["rowid"])
                     contribs = list(json.loads(row["contributions_json"] or "[]"))
 
-                    # P1-2 / R3-P2 / R6-P2-2 / R7-P2-2: Only return zero-write noop_duplicate when THIS session's
-                    # LATEST contribution AND the currently published summary cover the new summary & exact signed numbers!
+                    # P1-2 / R3-P2 / R7-P2-2 / R8-P2-2: Only return zero-write noop_duplicate when THIS session's
+                    # LATEST contribution AND the currently published summary cover the new summary, signed numbers, AND exact units!
                     new_sum_grams = set(build_cjk_fts_grams(summary))
                     new_numbers = _extract_numeric_tokens(summary)
                     cand_numbers = _extract_numeric_tokens(cand.summary)
+                    new_units = _extract_case_sensitive_units(summary)
+                    cand_units = _extract_case_sensitive_units(cand.summary)
                     latest_own = next(
                         (
                             prev_c
@@ -1192,11 +1282,16 @@ class MemoryVault:
                         None,
                     )
                     is_own_dup = False
-                    if latest_own is not None and new_numbers.issubset(cand_numbers):
+                    if (
+                        latest_own is not None
+                        and new_numbers.issubset(cand_numbers)
+                        and new_units.issubset(cand_units)
+                    ):
                         prev_s = str(latest_own.get("summary") or "")
                         norm_prev_s = _strip_prose_punctuation_preserving_numbers(prev_s)
                         prev_numbers = _extract_numeric_tokens(prev_s)
-                        if new_numbers.issubset(prev_numbers):
+                        prev_units = _extract_case_sensitive_units(prev_s)
+                        if new_numbers.issubset(prev_numbers) and new_units.issubset(prev_units):
                             if norm_new_summary and norm_new_summary in norm_prev_s:
                                 is_own_dup = True
                             else:
@@ -1770,6 +1865,35 @@ class MemoryVault:
         with self._lock:
             if self.is_session_deleted(clean_sid):
                 return None
+            # R8-P1-10: Reject persistent insight card if any retrieved historical memory was revoked or mutated mid-flight!
+            if card.source_memory_revisions:
+                placeholders = ",".join("?" for _ in card.source_memory_revisions)
+                mem_rows = self._conn.execute(
+                    f"SELECT memory_id, status, cursor_seq FROM memory_items WHERE memory_id IN ({placeholders})",
+                    tuple(card.source_memory_revisions.keys()),
+                ).fetchall()
+                actual_revs = {
+                    str(r["memory_id"]): (str(r["status"]), int(r["cursor_seq"])) for r in mem_rows
+                }
+                for mid, expected_seq in card.source_memory_revisions.items():
+                    if actual_revs.get(mid) != ("active", int(expected_seq)):
+                        return None
+            if self._recent_revoked_guards:
+                card_tokens = _extract_firewall_tokens(
+                    f"{card.headline} {card.summary} {' '.join(card.key_points)} {card.suggested_action}"
+                )
+                ctx_norm = _collapse_unary_spaced_signs(
+                    unicodedata.normalize("NFKC", card.turn_context_text)
+                ).lower()
+                ctx_tokens = _extract_firewall_tokens(card.turn_context_text)
+                for _g_track, _g_topic, g_raw_set in self._recent_revoked_guards:
+                    g_raw = next(iter(g_raw_set), "")
+                    stripped = _strip_unspoken_generic_words(g_raw, ctx_norm)
+                    rev_only = (
+                        _extract_firewall_tokens(stripped) - ctx_tokens
+                    ) - _GENERIC_PARAPHRASE_TOKENS
+                    if card_tokens & rev_only:
+                        return None
             cursor_seq = self._next_cursor_locked()
             created_ms = card.created_at_ms if card.created_at_ms > 0 else ts_ms
             self._conn.execute(
