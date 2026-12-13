@@ -389,8 +389,13 @@ class SessionController(
     suspend fun setAmbientAutoEnabled(enabled: Boolean) {
         var activeSid: String? = null
         var isActive = false
-        val newAmbientGen: Int
+        var newAmbientGen = 0
+        var changed = false
         vadMutex.withLock {
+            if (enabled == _uiState.value.ambientAutoEnabled) {
+                return@withLock
+            }
+            changed = true
             val currentSession = _uiState.value.session
             activeSid = currentSession.sessionId
             isActive = currentSession.status == SessionStatus.ACTIVE
@@ -411,10 +416,11 @@ class SessionController(
                 assistedSuggestion = if (!enabled) null else _uiState.value.assistedSuggestion,
             )
         }
+        if (!changed) return
         if (activeSid != null && isActive) {
             drainOrBufferVadAudio(activeSid!!, allowTransmit = asrReady)
         }
-        if (asrReady && _uiState.value.connected) {
+        if (negotiatedProtocolVersion >= 3 && asrReady && _uiState.value.connected) {
             handshakeWireAmbientEnabled = enabled
             handshakeWireAmbientGen = newAmbientGen
             gatewayClient.setAmbientAutoMode(enabled)
@@ -1697,12 +1703,14 @@ class SessionController(
                         insightCards = updatedCards,
                     )
                     onInsightCardsChanged?.invoke(updatedCards)
-                    val alertBody = buildString {
-                        if (event.card.summary.isNotBlank()) append(event.card.summary).append("\n")
-                        event.card.keyPoints.take(2).forEach { pt -> append("• ").append(pt).append("\n") }
-                        if (event.card.suggestedAction.isNotBlank()) append("→ ").append(event.card.suggestedAction)
-                    }.trim().ifEmpty { event.card.headline }
-                    onProactiveAlert?.invoke("第二大脑：${event.card.headline}", alertBody)
+                    if (status == SessionStatus.ACTIVE) {
+                        val alertBody = buildString {
+                            if (event.card.summary.isNotBlank()) append(event.card.summary).append("\n")
+                            event.card.keyPoints.take(2).forEach { pt -> append("• ").append(pt).append("\n") }
+                            if (event.card.suggestedAction.isNotBlank()) append("→ ").append(event.card.suggestedAction)
+                        }.trim().ifEmpty { event.card.headline }
+                        onProactiveAlert?.invoke("第二大脑：${event.card.headline}", alertBody)
+                    }
                 }
             }
             is GatewayEvent.CueCancelled -> {

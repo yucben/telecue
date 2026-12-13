@@ -6,15 +6,17 @@ from dataclasses import dataclass
 
 from telecue_gateway.domain import SellerProfile
 
-# Concrete commercial commitments: unified Arabic/Chinese discount grammar + word-safe trailing 折半 + strict boundaries (B02/B19/B23/R4-B01).
+# Concrete commercial commitments: unified Arabic/Chinese discount grammar + closed allowlist on trailing 折半 + 对折/折半/promo isolation (B02/B19/B23/R4-B01/R5-B1..B3).
 _DISCOUNT_NUM_CHARS = r"\d.一二三四五六七八九十零两半点"
-_HALF_COMPOUND_HEAD_RE = (
-    r"年|载|月|个|周|星期|天|日|宿|夜|小时|钟头|分钟|秒|季|学期|期|程|途|路"
-    r"|价|费|款|额|数|套|单|仓|席|场|幅|版|页|边|壁"
-    r"|成品|成(?!交)|自动|托管|定制|私有|开放|封闭|导体|岛|径|买|卖半|送"
+_HALF_STEP_NEXT_ALLOW_RE = (
+    r"(?=$|[\s，。！？；、,.!?;:)\]）】\"”'’—\-]"
+    r"|(?:优惠|折扣|力度|水平|标准|成交|结算|签约|拿走|给您|给你|给到"
+    r"|的价格|的优惠|的折扣|的|了|呢|吧|啊|呀|嘛|左右|上下|以内|以上|以下|起|封顶))"
 )
 _DISCOUNT_RE = re.compile(
-    rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半(?!{_HALF_COMPOUND_HEAD_RE}))?"
+    rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半{_HALF_STEP_NEXT_ALLOW_RE})?"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])(?:打\s*)?对折(?![扣让旧中衷服射返线叠])"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?折半{_HALF_STEP_NEXT_ALLOW_RE}"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
     re.IGNORECASE,
@@ -38,8 +40,10 @@ _CN_DIGIT_MAP: dict[str, int] = {
 def _canonical_discount_token(raw: str) -> str | None:
     """Normalize equivalent Chinese/Arabic/mixed discount expressions to exact 4-decimal folded value; return None if invalid/ambiguous (B19/B23)."""
     s = re.sub(r"\s+", "", raw).lower()
-    if s in ("半价", "打半折", "半折", "半买半送", "半卖半送", "买一送一"):
+    if s in ("半价", "打半折", "半折", "对折", "打对折", "折半", "打折半"):
         return "discount:5.0000"
+    if s in ("买一送一", "半买半送", "半卖半送"):
+        return f"promo:{s}"
     if s in ("免费赠送", "全免", "免单"):
         return f"discount:{s}"
     m_pct = re.fullmatch(r"(\d+(?:\.\d+)?)%(?:off|折扣|优惠)", s)

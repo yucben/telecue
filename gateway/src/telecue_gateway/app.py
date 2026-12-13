@@ -1046,6 +1046,7 @@ def create_app(
                         episode_buffer.advance_topic_epoch(topic_epoch)
                         recent_utterances.clear()
                         active_partial = None
+                        first_unfinalized_audio_ts_ms = None
                         reset_mic = getattr(asr_stream, "reset_prompt_context", None)
                         if callable(reset_mic):
                             reset_mic(topic_epoch)

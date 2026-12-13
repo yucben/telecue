@@ -1279,3 +1279,92 @@ def test_r4_b01_discount_word_boundaries_and_r4_b02_offline_mute_unmute_barrier(
                 break
         assert got_ep1_utt and got_cue
         assert len(llm.fast_requests) == 1
+
+
+def test_r5_b1_b2_b3_promo_isolation_closed_half_allowlist_duizhe_and_auto_only_cancel() -> None:
+    now_ms = int(time.time() * 1000)
+
+    # 1) R5-B1: Promotional terms (买一送一 / 半买半送 / 半卖半送) NEVER cross-authorize 五折/半价 (or vice versa)!
+    p_bogo = SellerProfile(pricing_boundaries=["活动期间可买一送一"])
+    assert validate_cue_commercial_safety(["活动期间可以买一送一"], p_bogo, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["直接给您打五折"], p_bogo, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["这单半价"], p_bogo, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可以半买半送"], p_bogo, now_ms=now_ms).downgraded is True
+
+    p_half = SellerProfile(pricing_boundaries=["特批最低五折"])
+    assert validate_cue_commercial_safety(["这单可以半价"], p_half, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["这单可以打对折"], p_half, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["首年费用可以折半"], p_half, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["可以买一送一"], p_half, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["可以半买半送"], p_half, now_ms=now_ms).downgraded is True
+
+    # 2) R5-B2: Closed allowlist on X折半 blocks open-ended measure words/nouns ("半箱/半斤/半份/半包/半台/半次/半批/半块/半点/半折")
+    p_85 = SellerProfile(pricing_boundaries=["年框客户最低可给八五折"])
+    for bad_line in (
+        "可以打八折半箱送你",
+        "打八折半斤试用",
+        "打八折半份起售",
+        "打八折半包带走",
+        "打八折半台设备",
+        "打八折半次服务",
+        "打八折半批发货",
+        "打八折半块钱",
+        "打八折半点不让",
+        "打八折半折",
+    ):
+        assert validate_cue_commercial_safety([bad_line], p_85, now_ms=now_ms).downgraded is True, bad_line
+    for good_line in (
+        "可以给八折半",
+        "可以给八折半优惠",
+        "可以八折半成交",
+        "按八折半的价格结算",
+    ):
+        assert validate_cue_commercial_safety([good_line], p_85, now_ms=now_ms).downgraded is False, good_line
+
+    # 3) R5-B3: Bare 对折 and standalone 折半 detected as 5折 without false-positiving on "针对折扣"/"面对折扣"!
+    p_90 = SellerProfile(pricing_boundaries=["最低九折"])
+    assert validate_cue_commercial_safety(["可以给您打对折"], p_90, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["给您对折"], p_90, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["这个可以折半"], p_90, now_ms=now_ms).downgraded is True
+    assert validate_cue_commercial_safety(["针对折扣诉求先确认年度规模"], p_90, now_ms=now_ms).downgraded is False
+    assert validate_cue_commercial_safety(["面对折扣压力先锚定交付价值"], p_90, now_ms=now_ms).downgraded is False
+
+    # 4) R5-NB5: ambient_mode(true) while already enabled cancels in-flight auto cue while preserving manual cue!
+    class SlowCueLlm(AmbientFakeLlmProvider):
+        async def stream_merged_gate_and_cue(
+            self, request: CueGenerationRequest
+        ) -> AsyncIterator[LlmCueChunk]:
+            await asyncio.sleep(0.18)
+            async for chunk in super().stream_merged_gate_and_cue(request):
+                yield chunk
+
+    app = create_app(asr_provider=DualTrackScriptedAsrProvider(), llm_provider=SlowCueLlm(), ambient_settle_ms=30)
+    client = TestClient(app)
+    with client.websocket_connect("/ws/sessions/sess_r5_cancel_auto") as ws:
+        ws.send_json({"type": "session_start", "protocol_version": 3, "stream_epoch": 1, "context_version": 1})
+        assert ws.receive_json()["type"] == "session_ack"
+
+        ws.send_bytes(encode_v3_audio_frame(1, 1, _utf8_pcm("一般业务背景介绍"), track="mic", capture_wall_ms=10_000))
+        for _ in range(4):
+            if ws.receive_json()["type"] == "audio_ack":
+                break
+
+        # Launch both an in-flight auto_live cue and an in-flight manual_cue simultaneously!
+        ws.send_json({"type": "auto_cue", "trace_id": "tr_auto_inflight", "context_version": 1, "mode": "auto_live"})
+        ws.send_json({"type": "manual_cue", "trace_id": "tr_manual_inflight", "context_version": 1})
+        time.sleep(0.03)
+        # Replay true->true ambient_mode barrier: MUST cancel tr_auto_inflight while letting tr_manual_inflight finish!
+        ws.send_json({"type": "ambient_mode", "enabled": True})
+
+        auto_cancelled = False
+        manual_completed = False
+        for _ in range(15):
+            m = ws.receive_json()
+            if m["type"] == "cue_cancelled" and m["trace_id"] == "tr_auto_inflight":
+                auto_cancelled = True
+            elif m["type"] == "cue_final" and m["cue"]["trace_id"] == "tr_manual_inflight":
+                manual_completed = True
+            if auto_cancelled and manual_completed:
+                break
+        assert auto_cancelled is True
+        assert manual_completed is True
