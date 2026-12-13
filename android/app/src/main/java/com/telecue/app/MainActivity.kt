@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (::container.isInitialized) {
             container.isUiForeground.set(true)
+            container.refreshGatewayHealth()
         }
     }
 
@@ -193,6 +194,7 @@ fun TelecueShellScreen(
     val liveUi by container.sessionController.uiState.collectAsState()
     val playbackCaptureActive by InternalAudioProjectionBridge.isActiveFlow.collectAsState()
     val endpointCfg by container.endpointConfig.collectAsState()
+    val gatewayOnline by container.gatewayHealthOnline.collectAsState()
     val enrollment by container.enrollmentState.collectAsState()
     val sessions by container.database.sessionDao().observeAll().collectAsState(initial = emptyList())
     val knowledgeNotes by container.database.memoryFactDao().observeForScope("knowledge_note").collectAsState(initial = emptyList())
@@ -255,11 +257,19 @@ fun TelecueShellScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 val connStatus = when {
-                    liveUi.connected -> "网关已连接 · ${endpointCfg.wsUrl}"
+                    liveUi.connected -> "网关已连接（实时收音中） · ${endpointCfg.wsUrl}"
                     liveUi.reconnecting -> "弱网重连中（内存缓存 ${liveUi.bufferedAudioBytes / 1024} KB）"
-                    else -> "网关未连接 · ${endpointCfg.wsUrl}"
+                    gatewayOnline == true -> "网关在线（待命，点「开始会话」开启收音） · ${endpointCfg.wsUrl}"
+                    gatewayOnline == false -> "网关不可达 · ${endpointCfg.wsUrl}"
+                    else -> "正在检测网关… · ${endpointCfg.wsUrl}"
                 }
-                Text(text = connStatus, color = TextMuted, fontSize = 12.sp)
+                val connColor = when {
+                    liveUi.connected || gatewayOnline == true -> AccentCyan
+                    liveUi.reconnecting -> AccentAmber
+                    gatewayOnline == false -> DangerRed
+                    else -> TextMuted
+                }
+                Text(text = connStatus, color = connColor, fontSize = 12.sp)
                 liveUi.lastError?.let { err ->
                     Text(text = "异常：$err", color = DangerRed, fontSize = 12.sp)
                 }

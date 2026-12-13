@@ -105,6 +105,9 @@ class TelecueAppContainer(private val appContext: Context) {
     private val _endpointConfig = MutableStateFlow(loadEndpointConfig())
     val endpointConfig: StateFlow<GatewayEndpointConfig> = _endpointConfig.asStateFlow()
 
+    private val _gatewayHealthOnline = MutableStateFlow<Boolean?>(null)
+    val gatewayHealthOnline: StateFlow<Boolean?> = _gatewayHealthOnline.asStateFlow()
+
     val audioSource: BuiltInMicAudioStreamSource = BuiltInMicAudioStreamSource(appContext)
     val shadowCoordinator: ShadowModeCoordinator = ShadowModeCoordinator(
         shadowLogDao = database.shadowLogDao(),
@@ -191,6 +194,7 @@ class TelecueAppContainer(private val appContext: Context) {
     init {
         TelecueNotificationHelper.ensureHeadsUpChannel(appContext)
         interruptionObserver.start()
+        refreshGatewayHealth()
         appScope.launch {
             sessionRuntime.recoverAfterProcessRestart()
             dailyMemoryRepository.reclaimInterruptedJobsOnStartup()
@@ -235,6 +239,13 @@ class TelecueAppContainer(private val appContext: Context) {
             .apply()
         tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
+        refreshGatewayHealth()
+    }
+
+    fun refreshGatewayHealth() {
+        appScope.launch {
+            _gatewayHealthOnline.value = reviewApi.checkHealth()
+        }
     }
 
     fun startVoiceprintEnrollment() {

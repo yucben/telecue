@@ -11,6 +11,7 @@ import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CommitmentCandidate
 import com.telecue.app.domain.CommitmentStatus
 import com.telecue.app.domain.SellerProfile
+import com.telecue.app.network.buildTunSafeOkHttpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -98,19 +99,42 @@ interface ReviewGatewayApi {
 class OkHttpReviewGatewayApi(
     private val baseHttpUrlProvider: () -> String,
     private val authTokenProvider: () -> String = { "" },
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = buildTunSafeOkHttpClient(
+        connectTimeoutSeconds = 10L,
+        readTimeoutSeconds = 25L,
+        writeTimeoutSeconds = 15L,
+    ),
 ) : ReviewGatewayApi {
     constructor(
         baseHttpUrl: String,
         authToken: String = "",
-        httpClient: OkHttpClient = OkHttpClient(),
+        httpClient: OkHttpClient = buildTunSafeOkHttpClient(
+            connectTimeoutSeconds = 10L,
+            readTimeoutSeconds = 25L,
+            writeTimeoutSeconds = 15L,
+        ),
     ) : this({ baseHttpUrl }, { authToken }, httpClient)
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
+        val base = baseHttpUrlProvider().trim().trimEnd('/')
+        if (base.isEmpty()) return@withContext false
+        val reqBuilder = Request.Builder().url("$base/health").get()
+        val token = authTokenProvider().trim()
+        if (token.isNotEmpty()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        runCatching {
+            httpClient.newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .build()
+                .newCall(reqBuilder.build())
+                .execute()
+                .use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
 
     override suspend fun fetchReview(
         sessionId: String,

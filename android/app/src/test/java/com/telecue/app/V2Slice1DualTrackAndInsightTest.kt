@@ -1114,4 +1114,15 @@ class V2Slice1DualTrackAndInsightTest {
         controller.endSession()
         advanceUntilIdle()
     }
+
+    @Test
+    fun `TailscaleTunDirectProxySelector bypasses Android VPN system HTTP proxy for ts_net and CGNAT`() {
+        val sel = com.telecue.app.network.TailscaleTunDirectProxySelector
+        assertEquals(listOf(java.net.Proxy.NO_PROXY), sel.select(java.net.URI("https://workstation.example.ts.net:10000/health")))
+        assertEquals(listOf(java.net.Proxy.NO_PROXY), sel.select(java.net.URI("https://100.100.42.9:8000/health")))
+        assertEquals(listOf(java.net.Proxy.NO_PROXY), sel.select(java.net.URI("http://192.168.1.20:8000/health")))
+        assertEquals(listOf(java.net.Proxy.NO_PROXY), sel.select(java.net.URI("http://127.0.0.1:8000/health")))
+        assertFalse(sel.shouldBypassSystemHttpProxy("api.example.com"))
+        assertFalse(sel.shouldBypassSystemHttpProxy("100.128.0.1"))
+    }
 }

@@ -6,8 +6,14 @@ import com.telecue.app.data.db.UtteranceEntity
 import com.telecue.app.domain.CueCategory
 import com.telecue.app.domain.CueSource
 import com.telecue.app.domain.SellerProfile
+import java.io.IOException
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -367,15 +373,70 @@ class ExponentialBackoffPolicy(
     }
 }
 
+/**
+ * Bypasses Android VPN-injected system HTTP proxies (e.g. FlClash/Mihomo 127.0.0.1:7890) for
+ * Tailscale (*.ts.net, 100.64.0.0/10), loopback, and RFC1918 LAN endpoints so OkHttp dials directly
+ * through the OS/TUN routing table instead of sending an unroutable HTTP CONNECT domain tunnel.
+ */
+object TailscaleTunDirectProxySelector : ProxySelector() {
+    override fun select(uri: URI?): List<Proxy> {
+        val rawHost = uri?.host?.trim()?.trim('[', ']')?.lowercase().orEmpty()
+        if (rawHost.isEmpty() || shouldBypassSystemHttpProxy(rawHost)) {
+            return listOf(Proxy.NO_PROXY)
+        }
+        val fallback = runCatching { getDefault()?.select(uri) }.getOrNull()
+        return if (fallback.isNullOrEmpty()) listOf(Proxy.NO_PROXY) else fallback
+    }
+
+    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+
+    internal fun shouldBypassSystemHttpProxy(host: String): Boolean {
+        val h = host.trim().trim('[', ']').lowercase()
+        if (h == "localhost" || h == "::1" || h.endsWith(".ts.net") || h.endsWith(".local")) {
+            return true
+        }
+        if (h.startsWith("fd7a:115c:a1e0:")) {
+            return true
+        }
+        val parts = h.split('.')
+        if (parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } }) {
+            val o0 = parts[0].toIntOrNull() ?: return false
+            val o1 = parts[1].toIntOrNull() ?: return false
+            if (o0 == 127 || o0 == 10) return true
+            if (o0 == 192 && o1 == 168) return true
+            if (o0 == 172 && o1 in 16..31) return true
+            if (o0 == 100 && o1 in 64..127) return true
+        }
+        return false
+    }
+}
+
+fun buildTunSafeOkHttpClient(
+    connectTimeoutSeconds: Long = 10L,
+    readTimeoutSeconds: Long = 0L,
+    writeTimeoutSeconds: Long = 15L,
+    pingIntervalSeconds: Long = 0L,
+): OkHttpClient = OkHttpClient.Builder()
+    .proxySelector(TailscaleTunDirectProxySelector)
+    .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+    .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+    .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
+    .apply {
+        if (pingIntervalSeconds > 0L) {
+            pingInterval(pingIntervalSeconds, TimeUnit.SECONDS)
+        }
+    }
+    .build()
+
 class OkHttpGatewayClient(
     private val baseWsUrlProvider: () -> String,
     private val authTokenProvider: () -> String = { "" },
-    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val httpClient: OkHttpClient = buildTunSafeOkHttpClient(pingIntervalSeconds = 20L),
 ) : GatewayClient {
     constructor(
         baseWsUrl: String,
         authToken: String = "",
-        httpClient: OkHttpClient = OkHttpClient(),
+        httpClient: OkHttpClient = buildTunSafeOkHttpClient(pingIntervalSeconds = 20L),
     ) : this({ baseWsUrl }, { authToken }, httpClient)
 
     private val json = Json { ignoreUnknownKeys = true }
