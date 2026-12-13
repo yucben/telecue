@@ -134,6 +134,7 @@ data class SecondBrainInsightCard(
     val contextVersion: Int = 1,
     val createdAtMs: Long = 0L,
     val channel: String = "slow",
+    val vaultId: String = "",
 )
 
 data class SyncedSecondBrainMemory(
@@ -885,6 +886,7 @@ class OkHttpGatewayClient(
                         contextVersion = c["context_version"]?.jsonPrimitive?.intOrNull ?: 1,
                         createdAtMs = c["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                         channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                        vaultId = c["vault_id"]?.jsonPrimitive?.content.orEmpty(),
                     ),
                 )
             }

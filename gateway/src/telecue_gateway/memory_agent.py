@@ -329,146 +329,164 @@ class MemoryArchivalService:
             if self._model is None:
                 return []
 
-            mic_query = " ".join(
-                u.text.strip() for u in active_utterances if u.track == "mic" and u.speaker != "media"
-            )[-320:]
-            prefetched, _dt = self._vault.search(mic_query, limit=4)
-            messages = build_memory_archival_messages(
-                session_id=session_id,
-                topic_epoch=topic_epoch,
-                reason=reason,
-                utterances=active_utterances,
-                profile=profile,
-                prefetched_existing=prefetched,
-            )
-            utterances_by_id = {u.utterance_id: u for u in active_utterances}
             saved_items: list[MemoryItem] = []
 
             try:
                 async with asyncio.timeout(self._job_timeout_sec):
-                    for _step in range(self._max_steps):
-                        if self._vault.is_session_deleted(session_id):
-                            return []
-                        assistant_msg = await self._model.complete_tool_calls(
-                            messages=messages,
-                            tools=MEMORY_AGENT_TOOLS,
-                            max_tokens=550,
+                    for _rev_retry in range(2):
+                        mic_query = " ".join(
+                            u.text.strip() for u in active_utterances if u.track == "mic" and u.speaker != "media"
+                        )[-320:]
+                        prefetched, _dt = self._vault.search(mic_query, limit=4)
+                        messages = build_memory_archival_messages(
+                            session_id=session_id,
+                            topic_epoch=topic_epoch,
+                            reason=reason,
+                            utterances=active_utterances,
+                            profile=profile,
+                            prefetched_existing=prefetched,
                         )
-                        raw_tcs = assistant_msg.get("tool_calls")
-                        if not isinstance(raw_tcs, list) or not raw_tcs:
-                            break
-                        messages.append(
-                            {
-                                "role": "assistant",
-                                "content": assistant_msg.get("content") or "",
-                                "tool_calls": raw_tcs,
-                            }
-                        )
-                        need_another_turn = False
-                        for tc in raw_tcs[:6]:
-                            if not isinstance(tc, dict):
-                                continue
-                            tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:6]}")
-                            fn_obj = tc.get("function") or {}
-                            fn_name = str(fn_obj.get("name") or "")
-                            raw_args = fn_obj.get("arguments") or "{}"
-                            try:
-                                args = (
-                                    json.loads(raw_args)
-                                    if isinstance(raw_args, str)
-                                    else (raw_args if isinstance(raw_args, dict) else {})
-                                )
-                            except json.JSONDecodeError:
-                                args = {}
-                            if not isinstance(args, dict):
-                                args = {}
+                        utterances_by_id = {u.utterance_id: u for u in active_utterances}
+                        revoked_midflight = False
 
-                            if fn_name == "search_memory":
-                                q = str(args.get("query") or mic_query)[:200]
-                                raw_cat = str(args.get("category") or "").strip().lower()
-                                cat: MemoryCategory | None = (
-                                    raw_cat if raw_cat in VALID_MEMORY_CATEGORIES else None  # type: ignore[assignment]
-                                )
-                                hits, _search_ms = self._vault.search(q, limit=4, category=cat)
-                                tool_payload = [
-                                    {
-                                        "memory_id": h.memory_id,
-                                        "category": h.category,
-                                        "title": h.title,
-                                        "summary": h.summary,
-                                        "tags": h.tags,
-                                    }
-                                    for h in hits
-                                ]
-                                messages.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": tc_id,
-                                        "content": json.dumps(tool_payload, ensure_ascii=False),
-                                    }
-                                )
-                                need_another_turn = True
-                            elif fn_name == "upsert_memory":
-                                raw_tags = args.get("tags")
-                                tag_list = (
-                                    [str(t) for t in raw_tags if str(t).strip()]
-                                    if isinstance(raw_tags, list)
-                                    else []
-                                )
-                                outcome = await asyncio.to_thread(
-                                    self._vault.upsert_from_agent,
-                                    session_id=session_id,
-                                    category=str(args.get("category") or "knowledge_insight"),
-                                    title=str(args.get("title") or ""),
-                                    summary=str(args.get("summary") or ""),
-                                    tags=tag_list,
-                                    source_utterance_id=str(args.get("source_utterance_id") or ""),
-                                    source_quote=str(args.get("source_quote") or ""),
-                                    episode_utterances=utterances_by_id,
-                                    now_ms=self._clock_ms(),
-                                )
-                                if outcome.action in ("inserted", "merged") and outcome.item is not None:
-                                    saved_items.append(outcome.item)
-                                    self._logger.log(
-                                        "memory_agent_upserted",
-                                        session_id=session_id,
-                                        memory_id=outcome.item.memory_id,
-                                        action=outcome.action,
-                                        category=outcome.item.category,
+                        for _step in range(self._max_steps):
+                            if self._vault.is_session_deleted(session_id):
+                                return []
+                            assistant_msg = await self._model.complete_tool_calls(
+                                messages=messages,
+                                tools=MEMORY_AGENT_TOOLS,
+                                max_tokens=550,
+                            )
+                            # R5-P1-3: Re-check revoked_utterances AFTER model returns so an utterance revoked
+                            # while the model was running can NEVER be summarized via a surviving utterance's ID!
+                            latest_active = await asyncio.to_thread(
+                                self._vault.filter_non_revoked_utterances,
+                                session_id,
+                                active_utterances,
+                            )
+                            if len(latest_active) != len(active_utterances):
+                                active_utterances = latest_active
+                                if not active_utterances:
+                                    return []
+                                revoked_midflight = True
+                                break
+                            raw_tcs = assistant_msg.get("tool_calls")
+                            if not isinstance(raw_tcs, list) or not raw_tcs:
+                                break
+                            messages.append(
+                                {
+                                    "role": "assistant",
+                                    "content": assistant_msg.get("content") or "",
+                                    "tool_calls": raw_tcs,
+                                }
+                            )
+                            need_another_turn = False
+                            for tc in raw_tcs[:6]:
+                                if not isinstance(tc, dict):
+                                    continue
+                                tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:6]}")
+                                fn_obj = tc.get("function") or {}
+                                fn_name = str(fn_obj.get("name") or "")
+                                raw_args = fn_obj.get("arguments") or "{}"
+                                try:
+                                    args = (
+                                        json.loads(raw_args)
+                                        if isinstance(raw_args, str)
+                                        else (raw_args if isinstance(raw_args, dict) else {})
                                     )
-                                    if on_memory_saved is not None:
-                                        try:
-                                            await on_memory_saved(outcome.item)
-                                        except Exception:
-                                            pass
+                                except json.JSONDecodeError:
+                                    args = {}
+                                if not isinstance(args, dict):
+                                    args = {}
+
+                                if fn_name == "search_memory":
+                                    q = str(args.get("query") or mic_query)[:200]
+                                    raw_cat = str(args.get("category") or "").strip().lower()
+                                    cat: MemoryCategory | None = (
+                                        raw_cat if raw_cat in VALID_MEMORY_CATEGORIES else None  # type: ignore[assignment]
+                                    )
+                                    hits, _search_ms = self._vault.search(q, limit=4, category=cat)
+                                    tool_payload = [
+                                        {
+                                            "memory_id": h.memory_id,
+                                            "category": h.category,
+                                            "title": h.title,
+                                            "summary": h.summary,
+                                            "tags": h.tags,
+                                        }
+                                        for h in hits
+                                    ]
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": tc_id,
+                                            "content": json.dumps(tool_payload, ensure_ascii=False),
+                                        }
+                                    )
+                                    need_another_turn = True
+                                elif fn_name == "upsert_memory":
+                                    raw_tags = args.get("tags")
+                                    tag_list = (
+                                        [str(t) for t in raw_tags if str(t).strip()]
+                                        if isinstance(raw_tags, list)
+                                        else []
+                                    )
+                                    outcome = await asyncio.to_thread(
+                                        self._vault.upsert_from_agent,
+                                        session_id=session_id,
+                                        category=str(args.get("category") or "knowledge_insight"),
+                                        title=str(args.get("title") or ""),
+                                        summary=str(args.get("summary") or ""),
+                                        tags=tag_list,
+                                        source_utterance_id=str(args.get("source_utterance_id") or ""),
+                                        source_quote=str(args.get("source_quote") or ""),
+                                        episode_utterances=utterances_by_id,
+                                        now_ms=self._clock_ms(),
+                                    )
+                                    if outcome.action in ("inserted", "merged") and outcome.item is not None:
+                                        saved_items.append(outcome.item)
+                                        self._logger.log(
+                                            "memory_agent_upserted",
+                                            session_id=session_id,
+                                            memory_id=outcome.item.memory_id,
+                                            action=outcome.action,
+                                            category=outcome.item.category,
+                                        )
+                                        if on_memory_saved is not None:
+                                            try:
+                                                await on_memory_saved(outcome.item)
+                                            except Exception:
+                                                pass
+                                    else:
+                                        self._logger.log(
+                                            "memory_agent_upsert_filtered",
+                                            session_id=session_id,
+                                            action=outcome.action,
+                                        )
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": tc_id,
+                                            "content": json.dumps(
+                                                {
+                                                    "status": outcome.action,
+                                                    "memory_id": outcome.item.memory_id if outcome.item else None,
+                                                },
+                                                ensure_ascii=False,
+                                            ),
+                                        }
+                                    )
                                 else:
-                                    self._logger.log(
-                                        "memory_agent_upsert_filtered",
-                                        session_id=session_id,
-                                        action=outcome.action,
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": tc_id,
+                                            "content": '{"error": "unknown_tool"}',
+                                        }
                                     )
-                                messages.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": tc_id,
-                                        "content": json.dumps(
-                                            {
-                                                "status": outcome.action,
-                                                "memory_id": outcome.item.memory_id if outcome.item else None,
-                                            },
-                                            ensure_ascii=False,
-                                        ),
-                                    }
-                                )
-                            else:
-                                messages.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": tc_id,
-                                        "content": '{"error": "unknown_tool"}',
-                                    }
-                                )
-                        if not need_another_turn:
+                            if not need_another_turn:
+                                break
+                        if not revoked_midflight:
                             break
             except asyncio.CancelledError:
                 raise

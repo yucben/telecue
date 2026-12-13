@@ -149,6 +149,7 @@ class SessionController(
     private val onProactiveAlert: ((String, String) -> Unit)? = null,
     initialInsightCards: List<SecondBrainInsightCard> = emptyList(),
     private val onInsightCardsChanged: ((List<SecondBrainInsightCard>) -> Unit)? = null,
+    private val onInsightCardReceived: (suspend (SecondBrainInsightCard) -> Boolean)? = null,
     private val onMemorySavedReceived: (suspend (SyncedSecondBrainMemory) -> Boolean)? = null,
 ) {
     private val _uiState = MutableStateFlow(LiveSessionUiState(insightCards = initialInsightCards.take(30)))
@@ -483,6 +484,17 @@ class SessionController(
         if (updated != _uiState.value.insightCards) {
             _uiState.value = _uiState.value.copy(insightCards = updated)
             onInsightCardsChanged?.invoke(updated)
+        }
+    }
+
+    fun replaceInsightCards(cards: List<SecondBrainInsightCard>) {
+        val bounded = cards
+            .distinctBy { it.cardId }
+            .sortedByDescending { it.createdAtMs }
+            .take(30)
+        if (bounded != _uiState.value.insightCards) {
+            _uiState.value = _uiState.value.copy(insightCards = bounded)
+            onInsightCardsChanged?.invoke(bounded)
         }
     }
 
@@ -1747,6 +1759,11 @@ class SessionController(
                 if (isEndingSession || (status != SessionStatus.ACTIVE && status != SessionStatus.PAUSED)) return
                 if (!_uiState.value.ambientAutoEnabled) return
                 if (event.card.contextVersion >= cueArbiter.currentContextVersion) {
+                    val accepted = onInsightCardReceived?.invoke(event.card) ?: true
+                    if (!accepted) {
+                        _uiState.value = _uiState.value.copy(insightLoadingMessage = null)
+                        return
+                    }
                     val updatedCards = (listOf(event.card) + _uiState.value.insightCards)
                         .distinctBy { it.cardId }
                         .take(30)

@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any, Literal
 
@@ -90,6 +91,7 @@ class MemoryItem(BaseModel):
 
 class SyncedInsightCard(BaseModel):
     card_id: str
+    vault_id: str = ""
     cursor_seq: int = Field(ge=1)
     trace_id: str = ""
     session_id: str
@@ -131,7 +133,7 @@ class MemorySyncBatch(BaseModel):
 
 def build_cjk_fts_grams(text: str) -> list[str]:
     """Tokenize mixed Chinese + English text into safe CJK bigrams and alphanumeric terms for <5ms FTS5."""
-    lowered = text.lower()
+    lowered = unicodedata.normalize("NFKC", text).lower()
     tokens: list[str] = []
     for run in _CJK_RUN_RE.findall(lowered):
         if len(run) == 1:
@@ -151,26 +153,33 @@ def build_cjk_fts_grams(text: str) -> list[str]:
     return deduped
 
 
+_PROSE_PUNCT_ONLY_RE = re.compile(r"[，、；！？“”‘’（）【】《》()\[\]\"'!;?…]+")
+
+
 def _strip_prose_punctuation_preserving_numbers(text: str) -> str:
-    """Strip prose punctuation while preserving numeric operators/units and preventing digit fusion ('12、34' != '1234', '12.5' != '125')."""
-    protected = re.sub(r"(?<=\d)(?![.,:/\-~]\d)[^\w\u4e00-\u9fff]+(?=\d)", "|", text)
-    cleaned = re.sub(r"[\s，、；！？“”‘’（）【】《》()\[\]\"'!;?…]+", "", protected)
-    cleaned = re.sub(r"(?<!\d)[。.,:/\-~]+(?!\d)", "", cleaned)
-    return cleaned
+    """Strip prose punctuation while preserving all arithmetic/decimal/unit operators ('12 - 34' != '12 + 34', '12、34' != '1234', '12.5' != '125')."""
+    norm = unicodedata.normalize("NFKC", text).lower()
+    norm = re.sub(r"(?<=\d)[\s，、；;]+(?=\d)", "_", norm)
+    norm = re.sub(r"\s+", "", norm)
+    norm = _PROSE_PUNCT_ONLY_RE.sub("", norm)
+    norm = re.sub(r"(?<!\d)[。.,:]+(?!\d)", "", norm)
+    return norm
 
 
 def _extract_numeric_tokens(text: str) -> set[str]:
-    return set(re.findall(r"\d+(?:\.\d+)?%?", text.lower()))
+    norm = unicodedata.normalize("NFKC", text).lower()
+    return set(re.findall(r"\d+(?:\.\d+)?%?", norm))
 
 
 def _extract_firewall_tokens(text: str) -> set[str]:
-    return set(build_cjk_fts_grams(text)) | _extract_numeric_tokens(text)
+    norm = unicodedata.normalize("NFKC", text)
+    return set(build_cjk_fts_grams(norm)) | _extract_numeric_tokens(norm)
 
 
 def verify_utterance_quote(quote: str, utterance_text: str, *, min_substantive_chars: int = 4) -> bool:
-    """Deterministic anti-hallucination check preserving numeric decimals/separators (P1-1 / R3-P1)."""
-    norm_quote = re.sub(r"\s+", " ", quote).strip().lower()
-    norm_text = re.sub(r"\s+", " ", utterance_text).strip().lower()
+    """Deterministic anti-hallucination check preserving numeric decimals, separators, and operators (P1-1 / R3-P1 / R5-P1)."""
+    norm_quote = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", quote)).strip().lower()
+    norm_text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", utterance_text)).strip().lower()
     if not norm_quote or not norm_text or is_trivial_utterance(norm_quote):
         return False
     alnum_quote = re.sub(r"[^\w\u4e00-\u9fff]+", "", norm_quote)
@@ -668,6 +677,23 @@ class MemoryVault:
         ):
             return MemoryUpsertOutcome(action="rejected_invalid_quote")
 
+        # R5-P1-3: Block both direct revoked utterance citations AND content leaked from a concurrently
+        # revoked utterance in the same episode snapshot!
+        with self._lock:
+            revoked_ep_ids = self._get_revoked_utterance_ids_locked(clean_sid)
+        if clean_utt_id in revoked_ep_ids:
+            return MemoryUpsertOutcome(action="rejected_revoked_utterance")
+        revoked_in_snapshot = set(episode_utterances.keys()) & revoked_ep_ids
+        if revoked_in_snapshot:
+            rev_text = " ".join(episode_utterances[rid].text for rid in revoked_in_snapshot)
+            surv_text = " ".join(
+                u.text for uid, u in episode_utterances.items() if uid not in revoked_ep_ids
+            )
+            check_grams = _extract_firewall_tokens(f"{clean_title} {clean_summary} {' '.join(tags or [])}")
+            rev_exclusive = (check_grams & _extract_firewall_tokens(rev_text)) - _extract_firewall_tokens(surv_text)
+            if rev_exclusive:
+                return MemoryUpsertOutcome(action="rejected_revoked_utterance")
+
         norm_cat = _normalize_category(category)
         is_playback_source = src_utt.track == "playback" or src_utt.speaker == "media"
         has_owner_mic_engagement = any(
@@ -719,8 +745,7 @@ class MemoryVault:
                 pb_exclusive_overlap = len((mem_grams & all_pb_grams) - all_mic_grams)
                 mic_overlap = len(mem_grams & all_mic_grams)
                 has_pb_exclusive_tag = any(
-                    bool(_extract_firewall_tokens(t) & all_pb_grams)
-                    and not bool(_extract_firewall_tokens(t) & all_mic_grams)
+                    bool((_extract_firewall_tokens(t) & all_pb_grams) - all_mic_grams)
                     for t in clean_tags
                 )
                 has_pb_exclusive_num = bool((mem_nums & pb_nums) - mic_nums)
@@ -802,7 +827,7 @@ class MemoryVault:
         pb_nums = _extract_numeric_tokens(pb_text)
         pb_exclusive = len((note_grams & pb_grams) - mic_grams)
         has_pb_exclusive_tag = any(
-            bool(_extract_firewall_tokens(t) & pb_grams) and not bool(_extract_firewall_tokens(t) & mic_grams)
+            bool((_extract_firewall_tokens(t) & pb_grams) - mic_grams)
             for t in clean_tags
         )
         has_pb_exclusive_num = bool((note_nums & pb_nums) - mic_nums)
@@ -820,17 +845,17 @@ class MemoryVault:
         if pb_dominated and not clean_title.startswith(_MEDIA_PREFIX.strip()):
             clean_title = _single_line(f"{_MEDIA_PREFIX}{clean_title}", 96)
 
-        # R3-P1 / R4-P1: Resolve ALL utterances matching source_excerpt (including multi-utterance excerpts!)
-        # so revoking the note scrubs every quoted utterance without touching unrelated utterances!
+        # R3-P1 / R4-P1 / R5-P1-2: Match clean_excerpt across ALL non-empty utterances (both tracks!)
+        # so mixed-track notes attribute and scrub BOTH mic and playback quoted utterances on revoke!
         track_pool = pb_utts if pb_dominated else (substantive_mic_utts or non_empty_utts)
         matched_utt_ids: list[str] = []
-        if clean_excerpt and track_pool:
+        if clean_excerpt and non_empty_utts:
             excerpt_clauses = [
                 seg.strip()
                 for seg in re.split(r"[\n/|；;，,。]+", clean_excerpt)
                 if len(re.sub(r"[^\w\u4e00-\u9fff]+", "", seg)) >= 3
             ]
-            for u in track_pool:
+            for u in non_empty_utts:
                 if (
                     verify_utterance_quote(clean_excerpt, u.text, min_substantive_chars=2)
                     or verify_utterance_quote(u.text, clean_excerpt, min_substantive_chars=3)
@@ -981,6 +1006,42 @@ class MemoryVault:
                                 is_own_dup = True
                                 break
                     if is_own_dup:
+                        # R5-P1-4: Even when text is a duplicate, record any newly quoted utterance IDs so
+                        # revoking the deduplicated item scrubs ALL quoted utterances!
+                        existing_row_utts = list(json.loads(row["source_utterance_ids_json"] or "[]"))
+                        new_extra_utts = [
+                            uid
+                            for uid in effective_utt_ids
+                            if uid != "manual_note" and uid not in existing_row_utts
+                        ]
+                        if new_extra_utts:
+                            for prev_c in reversed(contribs):
+                                if str(prev_c.get("session_id") or "") == session_id:
+                                    prev_c["source_utterance_ids"] = list(
+                                        dict.fromkeys(
+                                            [
+                                                *self._extract_contrib_utterance_ids(prev_c),
+                                                *new_extra_utts,
+                                            ]
+                                        )
+                                    )
+                                    break
+                            merged_utts = list(dict.fromkeys([*existing_row_utts, *new_extra_utts]))
+                            self._conn.execute(
+                                """
+                                UPDATE memory_items
+                                SET contributions_json = ?,
+                                    source_utterance_ids_json = ?
+                                WHERE memory_id = ?
+                                """,
+                                (
+                                    json.dumps(contribs, ensure_ascii=False),
+                                    json.dumps(merged_utts, ensure_ascii=False),
+                                    cand.memory_id,
+                                ),
+                            )
+                            self._conn.commit()
+                            cand = cand.model_copy(update={"source_utterance_ids": merged_utts})
                         matched_outcome = MemoryUpsertOutcome(action="noop_duplicate", item=cand)
                         break
 
@@ -1120,7 +1181,7 @@ class MemoryVault:
         order: list[str] = []
         for idx, c in enumerate(contributions):
             sid = str(c.get("session_id") or "")
-            new_sum = _single_line(str(c.get("summary") or ""), 240)
+            new_sum = _single_line(str(c.get("summary") or ""), 360)
             if sid not in by_sid:
                 order.append(sid)
                 copied = dict(c)
@@ -1502,6 +1563,7 @@ class MemoryVault:
             self._conn.commit()
             return SyncedInsightCard(
                 card_id=card.card_id,
+                vault_id=self._vault_id,
                 cursor_seq=cursor_seq,
                 trace_id=card.trace_id,
                 session_id=clean_sid,
@@ -1695,6 +1757,7 @@ class MemoryVault:
         raw_status = str(row["status"] or "active")
         return SyncedInsightCard(
             card_id=str(row["card_id"]),
+            vault_id=self._vault_id,
             cursor_seq=int(row["cursor_seq"]),
             trace_id=str(row["trace_id"] or ""),
             session_id=str(row["session_id"]),
@@ -1800,7 +1863,18 @@ class MemoryVault:
                     updated_iso=ts_iso,
                     items=subset,
                 )
-                self._write_if_changed(self._vault_dir / filename, content, expected_view=view_name)
+                primary_thematic = self._vault_dir / filename
+                written_thematic = self._write_if_changed(primary_thematic, content, expected_view=view_name)
+                if written_thematic == primary_thematic:
+                    stale_fb = self._vault_dir / f"telecue_{filename}"
+                    if stale_fb.exists() and self._is_telecue_managed_markdown(
+                        stale_fb, expected_view_prefix=view_name
+                    ):
+                        self._mirror_hashes.pop(str(stale_fb), None)
+                        try:
+                            stale_fb.unlink()
+                        except OSError:
+                            pass
 
     @staticmethod
     def _is_telecue_managed_markdown(path: Path, expected_view_prefix: str = "") -> bool:

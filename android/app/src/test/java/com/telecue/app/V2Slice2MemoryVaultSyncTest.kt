@@ -935,4 +935,249 @@ class V2Slice2MemoryVaultSyncTest {
         assertEquals("slow", d2.await().channel)
         assertEquals(1, onlineReviewCalls)
     }
+
+    @Test
+    fun `r5 regressions ws binds unbound vault, triple vault switch A-B-C isolates cursor, manual mem_ note & 31 Room cards & review job respect vault boundaries`() = runTest {
+        // 1) [R5-P1-7] Unbound store (vaultId="", cursor=0): first live WS push binds to vault_A so switching to vault_B blocks undo leak!
+        val firstWsPush = SyncedSecondBrainMemory(
+            memoryId = "mem_ws_bind_1",
+            vaultId = "vault_A",
+            cursorSeq = 1L,
+            sessionId = "sess_ws_1",
+            triggerSessionId = "sess_ws_1",
+            contributingSessionIds = listOf("sess_ws_1"),
+            category = "client_project",
+            title = "首条WS绑定记忆",
+            summary = "自动绑定Vault A",
+            status = "active",
+            createdAtMs = 1000L,
+            updatedAtMs = 1000L,
+        )
+        assertTrue(memoryRepo.applyLiveSyncedMemory(firstWsPush))
+        assertEquals("vault_A", cursorStore.getVaultId())
+
+        var sentToWrongVaultB = false
+        val wrongVaultBApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(vaultId = "vault_B", nextCursor = 0L)
+
+            override suspend fun revokeMemoryReturningUpdated(
+                memoryId: String,
+                sessionId: String?,
+            ): Pair<Boolean, SyncedSecondBrainMemory?> {
+                sentToWrongVaultB = true
+                return true to null
+            }
+        }
+        memoryRepo.revokeMemoryFact("mem_ws_bind_1", gatewayApi = wrongVaultBApi, scopeSessionId = "sess_ws_1")
+        assertTrue(!sentToWrongVaultB)
+        assertTrue("mem_ws_bind_1@sess_ws_1" in cursorStore.getPendingRevokedMemories())
+        cursorStore.removePendingRevokedMemory("mem_ws_bind_1@sess_ws_1")
+
+        // 2) [R5-P1-9] Gateway-backed manual note (`mem_manual_A`) saved on vault_A is wiped on vault_B switch!
+        db.sessionDao().upsert(SessionEntity("sess_ws_1", "WS1", "ACTIVE", "NONE", 1000L, null))
+        assertTrue(
+            memoryRepo.saveKnowledgeNoteFact(
+                sessionId = "sess_ws_1",
+                factId = "mem_manual_A",
+                title = "Vault A 知识卡",
+                summary = "切到 Vault B 后不可残留",
+                keyPoints = emptyList(),
+                tags = listOf("GEO"),
+                sourceExcerpt = "excerpt",
+                originVaultId = "vault_A",
+            ),
+        )
+        assertNotNull(db.memoryFactDao().getById("mem_manual_A"))
+
+        // 3) [R5-P1-10] Live WS insight card from vault_A is cleared on vault reset!
+        val controller = SessionController(
+            audioSource = SilentAudioSource(),
+            gatewayClient = MemoryPushFakeGateway(),
+            sessionDao = db.sessionDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            sellerProfileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            onInsightCardReceived = { card -> memoryRepo.applyLiveInsightCard(card) },
+        )
+        val liveCardA = SecondBrainInsightCard(
+            cardId = "card_live_A",
+            traceId = "tr_live",
+            sessionId = "sess_ws_1",
+            triggerTurnId = "u_1",
+            kind = "voice_answer",
+            headline = "Vault A 实时洞察卡",
+            summary = "切库后应清空",
+            createdAtMs = 1500L,
+            vaultId = "vault_A",
+        )
+        assertTrue(memoryRepo.applyLiveInsightCard(liveCardA))
+        controller.replaceInsightCards(listOf(liveCardA))
+        assertEquals(listOf("card_live_A"), controller.uiState.value.insightCards.map { it.cardId })
+
+        // 4) [R5-P1-8] & [R5-P2-4] & [R5-P2-5] Triple vault transition A -> B -> C during syncFromGateway
+        // resets twice cleanly, persists all 31 cards of C in Room, and recovers card #31 when card #1 is dismissed!
+        cursorStore.setCursor(25L)
+        var callIdx = 0
+        val cards31 = (1..31).map { idx ->
+            SyncedInsightCardDelta(
+                card = SecondBrainInsightCard(
+                    cardId = "card_C_$idx",
+                    traceId = "tr_$idx",
+                    sessionId = "sess_C",
+                    triggerTurnId = "u_$idx",
+                    kind = "voice_answer",
+                    headline = "卡片 $idx",
+                    summary = "内容 $idx",
+                    createdAtMs = 10_000L + idx,
+                    vaultId = "vault_C",
+                ),
+                cursorSeq = idx.toLong(),
+                status = "active",
+                updatedAtMs = 10_000L + idx,
+            )
+        }
+        val tripleSwitchApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch {
+                callIdx += 1
+                return if (callIdx == 1) {
+                    // First call (afterCursor=25) responds from B -> triggers reset #1 to B (cursor=0)
+                    GatewayMemorySyncBatch(vaultId = "vault_B", nextCursor = 5L, hasMore = false)
+                } else {
+                    // Restarted call (afterCursor=0) now responds from C -> triggers reset #2 to C!
+                    GatewayMemorySyncBatch(
+                        vaultId = "vault_C",
+                        memories = emptyList(),
+                        cards = cards31,
+                        nextCursor = 31L,
+                        hasMore = false,
+                    )
+                }
+            }
+        }
+        memoryRepo.syncFromGateway(
+            gatewayApi = tripleSwitchApi,
+            onCardsSynced = { active, revoked -> controller.applySyncedInsightCards(active, revoked) },
+            onVaultReset = { _ ->
+                controller.clearLatestAutoSavedMemory()
+                controller.replaceInsightCards(emptyList())
+            },
+        )
+        assertEquals("vault_C", cursorStore.getVaultId())
+        assertEquals(31L, cursorStore.getCursor())
+        assertNull(db.memoryFactDao().getById("mem_manual_A"))
+        assertTrue("card_live_A" !in controller.uiState.value.insightCards.map { it.cardId })
+        assertEquals(30, controller.uiState.value.insightCards.size)
+
+        // Dismiss newest card_C_31 -> 31st card (card_C_1) is immediately recovered from Room!
+        val afterDismiss = memoryRepo.dismissSyncedInsightCard("card_C_31", limit = 30)
+        controller.replaceInsightCards(afterDismiss)
+        assertEquals(30, controller.uiState.value.insightCards.size)
+        assertTrue("card_C_1" in controller.uiState.value.insightCards.map { it.cardId })
+
+        // [R5-P2-5] Remote revocation delta clears latestAutoSavedMemory live banner!
+        val liveC = firstWsPush.copy(memoryId = "mem_live_C", vaultId = "vault_C", cursorSeq = 32L)
+        assertTrue(memoryRepo.applyLiveSyncedMemory(liveC))
+        var revokedCallbackIds: Set<String> = emptySet()
+        val remoteRevokeApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? = null
+
+            override suspend fun fetchMemorySync(afterCursor: Long, limit: Int): GatewayMemorySyncBatch =
+                GatewayMemorySyncBatch(
+                    vaultId = "vault_C",
+                    memories = listOf(liveC.copy(cursorSeq = 33L, status = "revoked")),
+                    nextCursor = 33L,
+                )
+        }
+        memoryRepo.syncFromGateway(
+            gatewayApi = remoteRevokeApi,
+            onMemoriesRevoked = { ids -> revokedCallbackIds = ids },
+        )
+        assertEquals(setOf("mem_live_C"), revokedCallbackIds)
+
+        // 5) [R5-P1-11] & [R5-P2-2] Review job recorded on vault_C MUST NOT upload transcript when switched to vault_D,
+        // and preferCachedOnline regenerates review once new utterances arrive!
+        db.sessionDao().upsert(SessionEntity("sess_rev_C", "RevC", "ACTIVE", "NONE", 5000L, null))
+        db.utteranceDao().upsert(UtteranceEntity("u_r1", "sess_rev_C", "首轮探讨独立站架构", "OWNER", null, 0L, 1000L))
+        val sellerReviewRepo = SellerReviewRepository(
+            reviewDao = db.sessionReviewDao(),
+            utteranceDao = db.utteranceDao(),
+            cueDao = db.cueDao(),
+            profileRepository = SellerProfileRepository(db.sellerProfileDao()),
+            sessionDao = db.sessionDao(),
+        )
+        var reviewFetchCalls = 0
+        val reviewApiC = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData {
+                reviewFetchCalls += 1
+                return SessionReviewData(
+                    sessionId = sessionId,
+                    newKnowledgeAndBlindSpots = listOf("已覆盖${utterances.size}条语句"),
+                    requirementGapsAndNextSteps = emptyList(),
+                    commitmentCandidates = emptyList(),
+                    sellerCommunicationUpgrades = emptyList(),
+                    channel = "slow",
+                )
+            }
+        }
+        // Mid-session online review with 1 utterance
+        val midRev = sellerReviewRepo.loadOfflineOrRefresh("sess_rev_C", reviewApiC, preferCachedOnline = true)
+        assertEquals(listOf("已覆盖1条语句"), midRev.newKnowledgeAndBlindSpots)
+        assertEquals(1, reviewFetchCalls)
+
+        // Add second utterance and end session -> preferCachedOnline detects new fingerprint and regenerates!
+        db.utteranceDao().upsert(UtteranceEntity("u_r2", "sess_rev_C", "周五前发GEO方案清单", "OWNER", null, 1100L, 2000L))
+        db.sessionDao().upsert(SessionEntity("sess_rev_C", "RevC", "ENDED", "NONE", 5000L, 7000L))
+        val endRev = sellerReviewRepo.loadOfflineOrRefresh("sess_rev_C", reviewApiC, preferCachedOnline = true)
+        assertEquals(listOf("已覆盖2条语句"), endRev.newKnowledgeAndBlindSpots)
+        assertEquals(2, reviewFetchCalls)
+
+        // Enqueue review job on vault_C for another session, switch mirror to vault_D -> transcript MUST NOT upload to vault_D!
+        db.sessionDao().upsert(SessionEntity("sess_secret_C", "SecretC", "ENDED", "NONE", 8000L, 9000L))
+        memoryRepo.enqueueReviewJob("sess_secret_C", originEndpoint = "https://vault-c.example")
+        cursorStore.resetActiveVaultMirror("vault_D")
+        var leakedTranscriptToD = false
+        val vaultDReviewApi = object : ReviewGatewayApi {
+            override suspend fun fetchReview(
+                sessionId: String,
+                utterances: List<UtteranceEntity>,
+                cues: List<CueEntity>,
+                profile: SellerProfile,
+            ): SessionReviewData? {
+                leakedTranscriptToD = true
+                return null
+            }
+        }
+        memoryRepo.processPendingReviewJobs(
+            reviewRepository = sellerReviewRepo,
+            gatewayApi = vaultDReviewApi,
+            currentEndpoint = "https://vault-d.example",
+        )
+        assertTrue(!leakedTranscriptToD)
+        assertEquals("PENDING", db.reviewJobDao().getBySessionId("sess_secret_C")!!.status)
+    }
 }

@@ -160,9 +160,13 @@ def create_app(
         session_id: str,
         payload: SellerReviewRequest,
         authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
     ) -> SellerReviewResponse:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
         normalized = payload.model_copy(update={"session_id": session_id})
         return await generate_seller_review(
             normalized,
@@ -309,12 +313,18 @@ def create_app(
     ) -> KnowledgeNoteResponse:
         if not _token_matches(auth_token, _extract_bearer(authorization)):
             raise HTTPException(status_code=401, detail="Unauthorized")
-        recent_texts = [u.text.strip() for u in payload.recent_utterances[-16:] if u.text.strip()]
+        active_recent = await asyncio.to_thread(
+            vault.filter_non_revoked_utterances,
+            session_id,
+            payload.recent_utterances[-16:],
+        )
+        recent_texts = [u.text.strip() for u in active_recent if u.text.strip()]
         utterances_text = "\n".join(recent_texts)
         joined_excerpt = " ".join(recent_texts[-4:])[:140]
         if not utterances_text:
             return KnowledgeNoteResponse(
                 session_id=session_id,
+                vault_id=vault.vault_id,
                 title="空白摘录",
                 summary="当前还没有可记录的转写内容，请先收听几句话再点「记为知识」。",
                 key_points=[],
@@ -340,10 +350,11 @@ def create_app(
                 key_points=fb_pts,
                 tags=fb_tags,
                 source_excerpt=joined_excerpt,
-                recent_utterances=payload.recent_utterances[-16:],
+                recent_utterances=active_recent,
             )
             return KnowledgeNoteResponse(
                 session_id=session_id,
+                vault_id=vault.vault_id,
                 memory_id=saved_fb.memory_id if saved_fb is not None else "",
                 title=fb_title,
                 summary=joined_excerpt,
@@ -375,11 +386,12 @@ def create_app(
             key_points=key_points,
             tags=tags,
             source_excerpt=source_excerpt,
-            recent_utterances=payload.recent_utterances[-16:],
+            recent_utterances=active_recent,
         )
         safe_logger.log("knowledge_note_captured", session_id=session_id, channel=channel)
         return KnowledgeNoteResponse(
             session_id=session_id,
+            vault_id=vault.vault_id,
             memory_id=saved_note.memory_id if saved_note is not None else "",
             title=title,
             summary=summary,

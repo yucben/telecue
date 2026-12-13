@@ -197,7 +197,7 @@ interface MemoryFactDao {
     @Query("DELETE FROM memory_facts WHERE factId = :factId")
     suspend fun deleteById(factId: String)
 
-    @Query("DELETE FROM memory_facts WHERE scopeId = 'second_brain'")
+    @Query("DELETE FROM memory_facts WHERE scopeId IN ('second_brain', 'synced_insight_card') OR factId LIKE 'mem_%'")
     suspend fun deleteAllSecondBrainFacts()
 
     @Query("DELETE FROM memory_facts WHERE sessionId = :sessionId")

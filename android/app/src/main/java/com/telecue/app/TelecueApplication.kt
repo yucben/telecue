@@ -168,6 +168,7 @@ class TelecueAppContainer(private val appContext: Context) {
         },
         initialInsightCards = startupInsightInbox,
         onInsightCardsChanged = { cards -> savePersistedInsightInbox(cards) },
+        onInsightCardReceived = { card -> dailyMemoryRepository.applyLiveInsightCard(card) },
         onMemorySavedReceived = { mem -> dailyMemoryRepository.applyLiveSyncedMemory(mem) },
     )
 
@@ -213,8 +214,16 @@ class TelecueAppContainer(private val appContext: Context) {
                 validSessionIds = validSids,
                 onlyAmongCardIds = startupInsightCardIds - gatewaySyncedCardIds,
             )
+            val roomCards = dailyMemoryRepository.loadActiveInsightCards(30)
+            if (roomCards.isNotEmpty()) {
+                sessionController.applySyncedInsightCards(roomCards, emptySet())
+            }
             syncSecondBrainWithGateway()
-            dailyMemoryRepository.processPendingReviewJobs(reviewRepository, reviewApi)
+            dailyMemoryRepository.processPendingReviewJobs(
+                reviewRepository,
+                reviewApi,
+                currentEndpoint = _endpointConfig.value.httpUrl,
+            )
             val existing = profileRepository.loadVoiceprintEmbedding()
             if (existing != null) {
                 _enrollmentState.value = EnrollmentUiState(
@@ -251,11 +260,22 @@ class TelecueAppContainer(private val appContext: Context) {
             onCardsSynced = { activeCards, revokedIds ->
                 sessionController.applySyncedInsightCards(activeCards, revokedIds)
             },
-            onVaultReset = { oldSyncedCardIds ->
+            onVaultReset = { _ ->
                 sessionController.clearLatestAutoSavedMemory()
-                sessionController.purgeCardsByIds(oldSyncedCardIds)
+                sessionController.replaceInsightCards(emptyList())
+            },
+            onMemoriesRevoked = { revokedMemoryIds ->
+                revokedMemoryIds.forEach { mid -> sessionController.clearLatestAutoSavedMemory(mid) }
             },
         )
+
+    fun dismissSecondBrainCard(cardId: String) {
+        sessionController.dismissInsightCard(cardId)
+        appScope.launch {
+            val reloaded = dailyMemoryRepository.dismissSyncedInsightCard(cardId, limit = 30)
+            sessionController.replaceInsightCards(reloaded)
+        }
+    }
 
     suspend fun revokeSecondBrainMemory(
         memoryId: String,
@@ -277,11 +297,16 @@ class TelecueAppContainer(private val appContext: Context) {
 
     suspend fun endExclusiveSession() {
         val endingSid = sessionController.uiState.value.session.sessionId
+        val endingEp = _endpointConfig.value.httpUrl
         sessionRuntime.endSession()
         appScope.launch {
             if (!endingSid.isNullOrBlank()) {
-                dailyMemoryRepository.enqueueReviewJob(endingSid)
-                dailyMemoryRepository.processPendingReviewJobs(reviewRepository, reviewApi)
+                dailyMemoryRepository.enqueueReviewJob(endingSid, originEndpoint = endingEp)
+                dailyMemoryRepository.processPendingReviewJobs(
+                    reviewRepository,
+                    reviewApi,
+                    currentEndpoint = _endpointConfig.value.httpUrl,
+                )
             }
             syncSecondBrainWithGateway()
             delay(2_500L)
@@ -293,6 +318,10 @@ class TelecueAppContainer(private val appContext: Context) {
         val cleanWs = wsUrl.trim().ifEmpty { "ws://127.0.0.1:8000" }
         val cleanHttp = httpUrl.trim().ifEmpty { deriveHttpUrl(cleanWs) }
         val cleanToken = authToken.trim()
+        val prevHttp = _endpointConfig.value.httpUrl
+        if (prevHttp.trim().trimEnd('/') != cleanHttp.trim().trimEnd('/')) {
+            syncCursorStore.freezeUnboundReviewJobsToOrigin(syncCursorStore.getVaultId(), prevHttp)
+        }
         prefs.edit()
             .putString(KEY_WS_URL, cleanWs)
             .putString(KEY_HTTP_URL, cleanHttp)

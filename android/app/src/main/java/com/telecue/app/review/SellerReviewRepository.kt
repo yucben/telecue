@@ -82,6 +82,7 @@ data class KnowledgeNoteResult(
     val sourceExcerpt: String,
     val channel: String,
     val memoryId: String = "",
+    val vaultId: String = "",
 )
 
 interface ReviewGatewayApi {
@@ -91,6 +92,14 @@ interface ReviewGatewayApi {
         cues: List<CueEntity>,
         profile: SellerProfile,
     ): SessionReviewData?
+
+    suspend fun fetchReview(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+        profile: SellerProfile,
+        expectedVaultId: String?,
+    ): SessionReviewData? = fetchReview(sessionId, utterances, cues, profile)
 
     suspend fun fetchDeepAssist(
         sessionId: String,
@@ -172,11 +181,23 @@ class OkHttpReviewGatewayApi(
         utterances: List<UtteranceEntity>,
         cues: List<CueEntity>,
         profile: SellerProfile,
+    ): SessionReviewData? = fetchReview(sessionId, utterances, cues, profile, expectedVaultId = null)
+
+    override suspend fun fetchReview(
+        sessionId: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+        profile: SellerProfile,
+        expectedVaultId: String?,
     ): SessionReviewData? = withContext(Dispatchers.IO) {
         val bodyJson = buildReviewRequestJson(sessionId, utterances, cues, profile)
         val reqBuilder = Request.Builder()
             .url("${baseHttpUrlProvider().trim().trimEnd('/')}/api/v1/sessions/$sessionId/review")
             .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        val cleanExpectedVid = expectedVaultId?.trim().orEmpty()
+        if (cleanExpectedVid.isNotEmpty()) {
+            reqBuilder.addHeader("X-Telecue-Vault-Id", cleanExpectedVid)
+        }
         val token = authTokenProvider().trim()
         if (token.isNotEmpty()) {
             reqBuilder.addHeader("Authorization", "Bearer $token")
@@ -312,6 +333,7 @@ class OkHttpReviewGatewayApi(
                     sourceExcerpt = root["source_excerpt"]?.jsonPrimitive?.content.orEmpty(),
                     channel = root["channel"]?.jsonPrimitive?.content ?: "slow",
                     memoryId = root["memory_id"]?.jsonPrimitive?.content.orEmpty(),
+                    vaultId = root["vault_id"]?.jsonPrimitive?.content.orEmpty(),
                 )
             }
         }.getOrNull()
@@ -459,6 +481,8 @@ class OkHttpReviewGatewayApi(
                     contextVersion = c["context_version"]?.jsonPrimitive?.intOrNull ?: 1,
                     createdAtMs = c["created_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
                     channel = c["channel"]?.jsonPrimitive?.content ?: "slow",
+                    vaultId = c["vault_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: root["vault_id"]?.jsonPrimitive?.content.orEmpty(),
                 ),
                 cursorSeq = c["cursor_seq"]?.jsonPrimitive?.longOrNull ?: 0L,
                 status = c["status"]?.jsonPrimitive?.content ?: "active",
@@ -618,27 +642,34 @@ class SellerReviewRepository(
         sessionId: String,
         onlineApi: ReviewGatewayApi? = null,
         preferCachedOnline: Boolean = false,
+        expectedVaultId: String? = null,
     ): SessionReviewData {
         val sessionLock = sessionFetchMutexes.computeIfAbsent(sessionId) { Mutex() }
         return sessionLock.withLock {
+            val allUtterances = utteranceDao.listForSession(sessionId)
+            val cues = cueDao.listForSession(sessionId)
+            val sessionStatus = sessionDao?.getById(sessionId)?.status.orEmpty()
+            val inputFp = computeReviewInputFingerprint(sessionStatus, allUtterances, cues)
             if (preferCachedOnline) {
                 val cachedOnline = reviewMutex.withLock {
                     reviewDao.getBySessionId(sessionId)
-                        ?.takeIf { it.channel.isNotBlank() && it.channel != "offline_local_fallback" }
+                        ?.takeIf {
+                            it.channel.isNotBlank() &&
+                                !it.channel.startsWith("offline_local_fallback") &&
+                                it.channel.substringAfter("#fp_", "") == inputFp
+                        }
                         ?.let { entityToDomain(it) }
                 }
                 if (cachedOnline != null) {
                     return@withLock cachedOnline
                 }
             }
-            val allUtterances = utteranceDao.listForSession(sessionId)
             val mediaUtteranceIds = allUtterances
                 .filter { it.track == "playback" || it.speakerRole.equals("MEDIA", ignoreCase = true) }
                 .mapTo(mutableSetOf()) { it.utteranceId }
             val refreshed = if (onlineApi != null) {
-                val cues = cueDao.listForSession(sessionId)
                 val profile = profileRepository.loadOrDefault()
-                onlineApi.fetchReview(sessionId, allUtterances, cues, profile)?.let { online ->
+                onlineApi.fetchReview(sessionId, allUtterances, cues, profile, expectedVaultId)?.let { online ->
                     // N17: Reject any online commitment referencing a playback/MEDIA utterance!
                     online.copy(
                         commitmentCandidates = online.commitmentCandidates.filter { cand ->
@@ -654,11 +685,18 @@ class SellerReviewRepository(
             reviewMutex.withLock {
                 // Never recreate a review row for a session deleted while online fetch was in flight (P0-12A).
                 val sessionDeleted = sessionDao != null && sessionDao.getById(sessionId) == null
+                val latestUtterances = utteranceDao.listForSession(sessionId)
+                val latestCues = cueDao.listForSession(sessionId)
+                val latestFp = computeReviewInputFingerprint(
+                    sessionDao?.getById(sessionId)?.status.orEmpty(),
+                    latestUtterances,
+                    latestCues,
+                )
                 val latestCached = reviewDao.getBySessionId(sessionId)?.let { entityToDomain(it) }
                 if (refreshed != null) {
                     val merged = mergePreservingDecisions(latestCached, refreshed)
                     if (!sessionDeleted) {
-                        persist(merged)
+                        persist(merged, latestFp)
                     }
                     return@withLock merged
                 }
@@ -666,11 +704,11 @@ class SellerReviewRepository(
 
                 val localFallback = buildLocalFallback(
                     sessionId = sessionId,
-                    utterances = utteranceDao.listForSession(sessionId),
-                    cues = cueDao.listForSession(sessionId),
+                    utterances = latestUtterances,
+                    cues = latestCues,
                 )
                 if (!sessionDeleted) {
-                    persist(localFallback)
+                    persist(localFallback, latestFp)
                 }
                 localFallback
             }
@@ -766,7 +804,28 @@ class SellerReviewRepository(
         return refreshed.copy(commitmentCandidates = merged + retainedUnmatched)
     }
 
-    private suspend fun persist(review: SessionReviewData) {
+    private fun computeReviewInputFingerprint(
+        sessionStatus: String,
+        utterances: List<UtteranceEntity>,
+        cues: List<CueEntity>,
+    ): String {
+        val raw = buildString {
+            append(sessionStatus).append("::")
+            utterances.forEach { u ->
+                append(u.utteranceId).append('|').append(u.track).append('|').append(u.text).append('\n')
+            }
+            append("::")
+            cues.forEach { c ->
+                append(c.cueId).append('|').append(c.dismissed).append('\n')
+            }
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private suspend fun persist(review: SessionReviewData, inputFingerprint: String = "") {
+        val baseChannel = review.channel.substringBefore("#fp_")
+        val storedChannel = if (inputFingerprint.isNotEmpty()) "$baseChannel#fp_$inputFingerprint" else baseChannel
         reviewDao.upsert(
             SessionReviewEntity(
                 sessionId = review.sessionId,
@@ -774,7 +833,7 @@ class SellerReviewRepository(
                 requirementGapsJson = json.encodeToString(review.requirementGapsAndNextSteps),
                 commitmentsJson = json.encodeToString(review.commitmentCandidates),
                 upgradesJson = json.encodeToString(review.sellerCommunicationUpgrades),
-                channel = review.channel,
+                channel = storedChannel,
                 updatedAtMs = clockMs(),
             ),
         )
@@ -787,7 +846,7 @@ class SellerReviewRepository(
             requirementGapsAndNextSteps = runCatching { json.decodeFromString<List<String>>(entity.requirementGapsJson) }.getOrDefault(emptyList()),
             commitmentCandidates = runCatching { json.decodeFromString<List<CommitmentCandidate>>(entity.commitmentsJson) }.getOrDefault(emptyList()),
             sellerCommunicationUpgrades = runCatching { json.decodeFromString<List<String>>(entity.upgradesJson) }.getOrDefault(emptyList()),
-            channel = entity.channel,
+            channel = entity.channel.substringBefore("#fp_"),
         )
 
     private fun buildLocalFallback(

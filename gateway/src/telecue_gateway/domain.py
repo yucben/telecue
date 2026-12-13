@@ -60,6 +60,7 @@ class Utterance(BaseModel):
 
 class InsightCardEnvelope(BaseModel):
     card_id: str
+    vault_id: str = ""
     trace_id: str
     session_id: str
     trigger_turn_id: str
@@ -140,6 +141,7 @@ class KnowledgeNoteRequest(BaseModel):
 
 class KnowledgeNoteResponse(BaseModel):
     session_id: str
+    vault_id: str = ""
     memory_id: str = ""
     title: str
     summary: str

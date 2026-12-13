@@ -1472,5 +1472,253 @@ def test_round4_review_regressions_fallback_md_revoked_barrier_multi_utt_chinese
     vault.close()
 
 
+def test_round5_review_regressions_thematic_fallback_mixed_track_inflight_revoke_dup_utts_fw_and_operators(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 5 Gateway findings: P1-1..P1-6, P1-11 (review 409), P2-1, P2-3."""
+    vault_dir = tmp_path / "r5_vault"
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    user_clients = vault_dir / "clients_and_projects.md"
+    user_clients.write_text("# 用户自有客户台账\n", encoding="utf-8")
+
+    vault = MemoryVault(db_path=tmp_path / "r5.db", vault_dir=vault_dir)
+    fb_clients = vault_dir / "telecue_clients_and_projects.md"
+    assert fb_clients.exists()
+
+    # [P1-1] Archive a client memory while user_clients exists -> written to telecue_clients_and_projects.md;
+    # move user_clients away, revoke memory -> telecue_clients_and_projects.md MUST be cleaned up!
+    u_c1 = Utterance(
+        utterance_id="u_c1",
+        session_id="sess_r5_md",
+        text="天枢外贸独立站AI改造预算五十万元",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=2000,
+    )
+    ins_c1 = vault.upsert_from_agent(
+        session_id="sess_r5_md",
+        category="client_project",
+        title="天枢外贸独立站项目",
+        summary="天枢外贸独立站AI改造预算五十万元",
+        tags=["AI改造"],
+        source_utterance_id="u_c1",
+        source_quote="AI改造预算五十万元",
+        episode_utterances={"u_c1": u_c1},
+    )
+    assert ins_c1.item is not None
+    assert "五十万元" in fb_clients.read_text(encoding="utf-8")
+    user_clients.unlink()
+    vault.revoke_memory(ins_c1.item.memory_id)
+    assert not fb_clients.exists()
+    assert user_clients.exists()
+    assert "五十万元" not in user_clients.read_text(encoding="utf-8")
+
+    # [P1-2] Mixed-track manual note quoting BOTH mic and playback attributes and tombstones BOTH on revoke!
+    u_mix_mic = Utterance(
+        utterance_id="u_mix_mic",
+        session_id="sess_r5_mix",
+        text="客户独立站项目下周二开会讨论方案",
+        speaker="owner",
+        track="mic",
+        start_ms=0,
+        end_ms=1500,
+    )
+    u_mix_pb = Utterance(
+        utterance_id="u_mix_pb",
+        session_id="sess_r5_mix",
+        text="主播承诺签约即享80%折扣",
+        speaker="media",
+        track="playback",
+        start_ms=1600,
+        end_ms=3000,
+    )
+    mix_note = vault.save_manual_knowledge_note(
+        session_id="sess_r5_mix",
+        title="独立站会议与直播记录",
+        summary="客户独立站项目下周二开会讨论方案，主播提到80%折扣",
+        key_points=[],
+        tags=[],
+        source_excerpt="客户独立站项目下周二开会讨论方案 / 主播承诺签约即享80%折扣",
+        recent_utterances=[u_mix_mic, u_mix_pb],
+    )
+    assert mix_note is not None
+    assert set(mix_note.source_utterance_ids) == {"u_mix_mic", "u_mix_pb"}
+    vault.revoke_memory(mix_note.memory_id)
+    late_mix_mic = vault.upsert_from_agent(
+        session_id="sess_r5_mix",
+        category="client_project",
+        title="试图恢复麦克风语句",
+        summary="客户独立站项目下周二开会讨论方案",
+        tags=[],
+        source_utterance_id="u_mix_mic",
+        source_quote="客户独立站项目下周二开会讨论方案",
+        episode_utterances={"u_mix_mic": u_mix_mic},
+    )
+    assert late_mix_mic.action == "rejected_revoked_utterance"
+
+    # [P1-3] Revoked utterance in episode snapshot CANNOT be recreated by citing a surviving utterance u2!
+    u_inf_1 = Utterance(
+        utterance_id="u_inf_1",
+        session_id="sess_r5_inf",
+        text="独立站项目客户对接人是林一",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=0,
+        end_ms=1500,
+    )
+    u_inf_2 = Utterance(
+        utterance_id="u_inf_2",
+        session_id="sess_r5_inf",
+        text="下周三正式提交GEO报价单",
+        speaker="interlocutor",
+        track="mic",
+        start_ms=1600,
+        end_ms=3000,
+    )
+    inf_note = vault.save_manual_knowledge_note(
+        session_id="sess_r5_inf",
+        title="对接人记录",
+        summary="独立站项目客户对接人是林一",
+        key_points=[],
+        tags=[],
+        source_excerpt="独立站项目客户对接人是林一",
+        recent_utterances=[u_inf_1],
+    )
+    assert inf_note is not None
+    vault.revoke_memory(inf_note.memory_id)
+    sneak_via_u2 = vault.upsert_from_agent(
+        session_id="sess_r5_inf",
+        category="client_project",
+        title="独立站项目跟进",
+        summary="独立站项目客户对接人是林一，下周三正式提交GEO报价单",
+        tags=[],
+        source_utterance_id="u_inf_2",
+        source_quote="下周三正式提交GEO报价单",
+        episode_utterances={"u_inf_1": u_inf_1, "u_inf_2": u_inf_2},
+    )
+    assert sneak_via_u2.action == "rejected_revoked_utterance"
+
+    # [P1-4] Same-session noop_duplicate merges newly quoted utterance IDs so revoke scrubs u2 too!
+    u_d1 = Utterance(utterance_id="u_d1", session_id="sess_r5_dup", text="GEO白皮书需要补充三组实测对比", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    u_d2 = Utterance(utterance_id="u_d2", session_id="sess_r5_dup", text="周五前同步独立站着陆页结构", speaker="owner", track="mic", start_ms=1100, end_ms=2000)
+    kn_first = vault.save_manual_knowledge_note(
+        session_id="sess_r5_dup",
+        title="GEO白皮书与着陆页",
+        summary="GEO白皮书需要补充三组实测对比并同步着陆页结构",
+        key_points=[],
+        tags=["GEO"],
+        source_excerpt="GEO白皮书需要补充三组实测对比",
+        recent_utterances=[u_d1],
+    )
+    assert kn_first is not None
+    kn_second = vault.save_manual_knowledge_note(
+        session_id="sess_r5_dup",
+        title="GEO白皮书与着陆页",
+        summary="GEO白皮书需要补充三组实测对比并同步着陆页结构",
+        key_points=[],
+        tags=["GEO"],
+        source_excerpt="GEO白皮书需要补充三组实测对比 / 周五前同步独立站着陆页结构",
+        recent_utterances=[u_d1, u_d2],
+    )
+    assert kn_second is not None and kn_second.memory_id == kn_first.memory_id
+    assert set(kn_second.source_utterance_ids) == {"u_d1", "u_d2"}
+    vault.revoke_memory(kn_second.memory_id)
+    assert vault.record_episode(
+        episode_id="ep_r5_dup",
+        session_id="sess_r5_dup",
+        topic_epoch=1,
+        utterances=[u_d2],
+    ) is False
+
+    # [P1-5] Full-width percent ('3％' vs '3%') and compound tag ('客户折扣') MUST trigger playback firewall!
+    u_m_p5 = Utterance(utterance_id="u_m_p5", session_id="sess_r5_p5", text="客户独立站项目下周二开会讨论方案", speaker="interlocutor", track="mic", start_ms=0, end_ms=1500)
+    u_pb_fw_pct = Utterance(utterance_id="u_pb_p5_1", session_id="sess_r5_p5", text="年化利率为3％", speaker="media", track="playback", start_ms=1600, end_ms=2500)
+    u_pb_compound = Utterance(utterance_id="u_pb_p5_2", session_id="sess_r5_p5", text="主播承诺签约即享80%折扣", speaker="media", track="playback", start_ms=2600, end_ms=3500)
+    assert vault.upsert_from_agent(
+        session_id="sess_r5_p5",
+        category="client_project",
+        title="客户独立站项目下周二开会",
+        summary="客户独立站项目下周二开会讨论方案",
+        tags=["3%"],
+        source_utterance_id="u_m_p5",
+        source_quote="客户独立站项目下周二开会讨论方案",
+        episode_utterances={"u_m_p5": u_m_p5, "u_pb_p5_1": u_pb_fw_pct},
+    ).action == "rejected_playback_track_isolation"
+    assert vault.upsert_from_agent(
+        session_id="sess_r5_p5",
+        category="client_project",
+        title="客户独立站项目下周二开会",
+        summary="客户独立站项目下周二开会讨论方案",
+        tags=["客户折扣"],
+        source_utterance_id="u_m_p5",
+        source_quote="客户独立站项目下周二开会讨论方案",
+        episode_utterances={"u_m_p5": u_m_p5, "u_pb_p5_2": u_pb_compound},
+    ).action == "rejected_playback_track_isolation"
+
+    # [P1-6] Arithmetic operator tampering ('12 - 34' -> '12 + 34') MUST be rejected!
+    u_op = Utterance(utterance_id="u_op", session_id="sess_r5_op", text="客户预算12 - 34万元", speaker="interlocutor", track="mic", start_ms=0, end_ms=1500)
+    assert vault.upsert_from_agent(
+        session_id="sess_r5_op",
+        category="client_project",
+        title="客户预算区间",
+        summary="客户预算12 + 34万元",
+        tags=[],
+        source_utterance_id="u_op",
+        source_quote="客户预算12 + 34万元",
+        episode_utterances={"u_op": u_op},
+    ).action == "rejected_invalid_quote"
+
+    # [P2-1] 260-char 13th summary ending in '最终总预算为98765元' keeps '98765' after compaction!
+    long_last = None
+    for k in range(1, 14):
+        uid = f"u_long_{k}"
+        long_text = (
+            f"玄武AI改造项目第{k}轮需求评审记录：" + ("跨境客服工单自动化与知识库向量检索联调细节说明，" * 8)
+            + (f"最终总预算为98765元" if k == 13 else f"阶段预算核定{k * 10}万元")
+        )[:260]
+        assert ("98765" in long_text) if k == 13 else True
+        uk = Utterance(utterance_id=uid, session_id="sess_long_1", text=long_text, speaker="interlocutor", track="mic", start_ms=k * 1000, end_ms=k * 1000 + 800)
+        long_last = vault.upsert_from_agent(
+            session_id="sess_long_1",
+            category="client_project",
+            title="玄武AI改造项目",
+            summary=long_text,
+            tags=["AI改造"],
+            source_utterance_id=uid,
+            source_quote="最终总预算为98765元" if k == 13 else f"阶段预算核定{k * 10}万元",
+            episode_utterances={uid: uk},
+        ).item
+    assert long_last is not None and "98765" in long_last.summary
+
+    # [P1-11] & [P2-3] /review enforces X-Telecue-Vault-Id 409, and /knowledge-note on tombstoned utterance returns '空白摘录'!
+    app = create_app(
+        asr_provider=_DualTrackScriptedAsrProvider([], []),
+        llm_provider=_InspectingFastLlmProvider(),
+        gateway_auth_token="sec",
+        memory_vault=vault,
+    )
+    with TestClient(app) as client:
+        rev_409 = client.post(
+            "/api/v1/sessions/sess_r5_op/review",
+            headers={"Authorization": "Bearer sec", "X-Telecue-Vault-Id": "vault_mismatch"},
+            json={"session_id": "sess_r5_op", "utterances": [], "cues": []},
+        )
+        assert rev_409.status_code == 409
+        kn_revoked = client.post(
+            "/api/v1/sessions/sess_r5_inf/knowledge-note",
+            headers={"Authorization": "Bearer sec"},
+            json={
+                "session_id": "sess_r5_inf",
+                "recent_utterances": [u_inf_1.model_dump()],
+            },
+        )
+        assert kn_revoked.status_code == 200
+        assert kn_revoked.json()["memory_id"] == ""
+        assert kn_revoked.json()["title"] == "空白摘录"
+    vault.close()
+
+
+
 
 

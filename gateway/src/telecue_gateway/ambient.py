@@ -818,8 +818,9 @@ class AttentionRouter:
             )
         if self._record_insight_card is not None:
             res = self._record_insight_card(card)
-            if asyncio.iscoroutine(res):
-                await res
+            recorded = await res if asyncio.iscoroutine(res) else res
+            if recorded is not None and getattr(recorded, "vault_id", ""):
+                card = card.model_copy(update={"vault_id": recorded.vault_id})
         self._logger.log(
             "insight_card_emitted",
             session_id=turn.session_id,

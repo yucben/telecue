@@ -503,6 +503,7 @@ fun TelecueShellScreen(
                                             profile = sellerProfile,
                                         )
                                         if (note != null && note.title.isNotBlank() && note.title != "空白摘录") {
+                                            val syncedToGateway = note.memoryId.startsWith("mem_")
                                             val resolvedFactId = note.memoryId.ifBlank {
                                                 "kn_${UUID.randomUUID().toString().take(8)}"
                                             }
@@ -514,9 +515,14 @@ fun TelecueShellScreen(
                                                 keyPoints = note.keyPoints,
                                                 tags = note.tags,
                                                 sourceExcerpt = note.sourceExcerpt,
+                                                originVaultId = if (syncedToGateway) note.vaultId else "",
                                             )
                                             if (saved) {
-                                                noteBanner = "已存入第二大脑：${note.title}（已同步电脑记忆库，可在「复盘」页查看）"
+                                                noteBanner = if (syncedToGateway) {
+                                                    "已存入第二大脑：${note.title}（已同步电脑记忆库，可在「复盘」页查看）"
+                                                } else {
+                                                    "已保存在本机知识卡：${note.title}（未写入电脑记忆库）"
+                                                }
                                             } else {
                                                 noteBanner = "请先开启或选择一个有效会话再保存知识卡片"
                                             }
@@ -636,7 +642,7 @@ fun TelecueShellScreen(
                                             Text("存卡片", fontSize = 11.sp)
                                         }
                                         OutlinedButton(
-                                            onClick = { container.sessionController.dismissInsightCard(card.cardId) },
+                                            onClick = { container.dismissSecondBrainCard(card.cardId) },
                                         ) {
                                             Text("收起", fontSize = 11.sp)
                                         }
