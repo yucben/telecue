@@ -297,7 +297,7 @@ class MemoryVault:
         self._read_lock = threading.RLock()
         self._mirror_lock = threading.Lock()
         self._mirror_hashes: dict[str, str] = {}
-        self._recent_revoked_guards: deque[tuple[str, frozenset[str], frozenset[str]]] = deque(maxlen=128)
+        self._recent_revoked_guards: deque[tuple[str, str, frozenset[str], frozenset[str]]] = deque(maxlen=128)
         if self._db_path != ":memory:":
             Path(self._db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
@@ -511,6 +511,7 @@ class MemoryVault:
     def _record_revoked_guard_locked(
         self,
         *,
+        memory_id: str = "",
         source_track: str,
         title: str,
         summary: str,
@@ -520,7 +521,7 @@ class MemoryVault:
         full_raw = f"{clean_title} {summary} {' '.join(tags)}".strip()
         topic_tokens = frozenset(_extract_firewall_tokens(full_raw))
         if topic_tokens and full_raw:
-            self._recent_revoked_guards.append((source_track, topic_tokens, frozenset([full_raw])))
+            self._recent_revoked_guards.append((memory_id.strip(), source_track, topic_tokens, frozenset([full_raw])))
 
     def is_session_deleted(self, session_id: str) -> bool:
         clean_sid = session_id.strip()
@@ -1180,7 +1181,7 @@ class MemoryVault:
                                         title = _single_line(f"{_MEDIA_PREFIX}{title}", 96)
                                     break
                         if source_track == "mic":
-                            for g_track, g_topic, g_raw_set in self._recent_revoked_guards:
+                            for _g_mid, g_track, g_topic, g_raw_set in self._recent_revoked_guards:
                                 if g_track == "playback" and (g_topic & (ep_mic_tokens | mem_all_tokens)):
                                     g_raw = next(iter(g_raw_set), "")
                                     pb_untrusted = _foreign_exclusive_from_text(g_raw)
@@ -1196,7 +1197,7 @@ class MemoryVault:
 
                     # R7-P1-8 / R8-P1-4: Prevent mid-flight-revoked historical memories OR other sessions' ungrounded
                     # title/summary/tag facts from being copied into THIS session's own contribution (including title)!
-                    for _g_track, g_topic, g_raw_set in self._recent_revoked_guards:
+                    for _g_mid, _g_track, g_topic, g_raw_set in self._recent_revoked_guards:
                         if g_topic & (ep_mic_tokens | mem_all_tokens):
                             g_raw = next(iter(g_raw_set), "")
                             rev_exclusive = _foreign_exclusive_from_text(g_raw)
@@ -1709,6 +1710,7 @@ class MemoryVault:
                 row_track = "playback" if row["source_track"] == "playback" else "mic"
                 for rc in removed_contribs:
                     self._record_revoked_guard_locked(
+                        memory_id=clean_id,
                         source_track=row_track,
                         title=str(rc.get("title") or row["title"] or ""),
                         summary=str(rc.get("summary") or ""),
@@ -1716,6 +1718,7 @@ class MemoryVault:
                     )
                 if not removed_contribs:
                     self._record_revoked_guard_locked(
+                        memory_id=clean_id,
                         source_track=row_track,
                         title=str(row["title"] or ""),
                         summary=str(row["summary"] or ""),
@@ -1805,6 +1808,7 @@ class MemoryVault:
                 self._scrub_episode_utterances_locked(session_ids=sids, utterance_ids=utt_ids, now_ms=ts_ms)
                 row_track = "playback" if row["source_track"] == "playback" else "mic"
                 self._record_revoked_guard_locked(
+                    memory_id=clean_id,
                     source_track=row_track,
                     title=str(row["title"] or ""),
                     summary=str(row["summary"] or ""),
@@ -1812,6 +1816,7 @@ class MemoryVault:
                 )
                 for rc in all_contribs:
                     self._record_revoked_guard_locked(
+                        memory_id=clean_id,
                         source_track=row_track,
                         title=str(rc.get("title") or row["title"] or ""),
                         summary=str(rc.get("summary") or ""),
@@ -1865,7 +1870,9 @@ class MemoryVault:
         with self._lock:
             if self.is_session_deleted(clean_sid):
                 return None
-            # R8-P1-10: Reject persistent insight card if any retrieved historical memory was revoked or mutated mid-flight!
+            # R8-P1-10 / R9-P2-A / R9-P2-B: Reject persistent insight card if any cited historical memory was
+            # revoked (or had a revoked contribution overlapping the card), without penalizing unrelated revocations
+            # or benign same-topic additive merges!
             if card.source_memory_revisions:
                 placeholders = ",".join("?" for _ in card.source_memory_revisions)
                 mem_rows = self._conn.execute(
@@ -1875,25 +1882,31 @@ class MemoryVault:
                 actual_revs = {
                     str(r["memory_id"]): (str(r["status"]), int(r["cursor_seq"])) for r in mem_rows
                 }
+                mutated_cited_ids: set[str] = set()
                 for mid, expected_seq in card.source_memory_revisions.items():
-                    if actual_revs.get(mid) != ("active", int(expected_seq)):
+                    cur_state = actual_revs.get(mid)
+                    if cur_state is None or cur_state[0] != "active":
                         return None
-            if self._recent_revoked_guards:
-                card_tokens = _extract_firewall_tokens(
-                    f"{card.headline} {card.summary} {' '.join(card.key_points)} {card.suggested_action}"
-                )
-                ctx_norm = _collapse_unary_spaced_signs(
-                    unicodedata.normalize("NFKC", card.turn_context_text)
-                ).lower()
-                ctx_tokens = _extract_firewall_tokens(card.turn_context_text)
-                for _g_track, _g_topic, g_raw_set in self._recent_revoked_guards:
-                    g_raw = next(iter(g_raw_set), "")
-                    stripped = _strip_unspoken_generic_words(g_raw, ctx_norm)
-                    rev_only = (
-                        _extract_firewall_tokens(stripped) - ctx_tokens
-                    ) - _GENERIC_PARAPHRASE_TOKENS
-                    if card_tokens & rev_only:
-                        return None
+                    if cur_state[1] != int(expected_seq):
+                        mutated_cited_ids.add(mid)
+                if mutated_cited_ids and self._recent_revoked_guards:
+                    card_tokens = _extract_firewall_tokens(
+                        f"{card.headline} {card.summary} {' '.join(card.key_points)} {card.suggested_action}"
+                    )
+                    ctx_norm = _collapse_unary_spaced_signs(
+                        unicodedata.normalize("NFKC", card.turn_context_text)
+                    ).lower()
+                    ctx_tokens = _extract_firewall_tokens(card.turn_context_text)
+                    for g_mid, _g_track, _g_topic, g_raw_set in self._recent_revoked_guards:
+                        if g_mid not in mutated_cited_ids:
+                            continue
+                        g_raw = next(iter(g_raw_set), "")
+                        stripped = _strip_unspoken_generic_words(g_raw, ctx_norm)
+                        rev_only = (
+                            _extract_firewall_tokens(stripped) - ctx_tokens
+                        ) - _GENERIC_PARAPHRASE_TOKENS
+                        if card_tokens & rev_only:
+                            return None
             cursor_seq = self._next_cursor_locked()
             created_ms = card.created_at_ms if card.created_at_ms > 0 else ts_ms
             self._conn.execute(
@@ -1971,6 +1984,7 @@ class MemoryVault:
                 for rc in raw_row_contribs:
                     if str(rc.get("session_id") or "") == clean_sid:
                         self._record_revoked_guard_locked(
+                            memory_id=memory_id,
                             source_track=row_track,
                             title=str(rc.get("title") or row["title"] or ""),
                             summary=str(rc.get("summary") or ""),
@@ -1983,6 +1997,7 @@ class MemoryVault:
                 ]
                 if not contribs:
                     self._record_revoked_guard_locked(
+                        memory_id=memory_id,
                         source_track=row_track,
                         title=str(row["title"] or ""),
                         summary=str(row["summary"] or ""),

@@ -2576,6 +2576,54 @@ async def test_round8_review_regressions_title_isolation_uncapped_pb_positional_
     assert not any(f.get("type") == "insight_card" for f in mgr_frames)
     assert mgr_frames[-1].get("type") == "insight_loading" and mgr_frames[-1].get("message") == ""
     assert vault.sync_changes(after_cursor=0).cards == []
+
+    # [R9-P2-A] Unrelated recent revocation ('王总确认采购预算五十万') MUST NOT drop an unrelated session's live insight card!
+    u_unrel = Utterance(utterance_id="u_unrel", session_id="s_r9_x", text="王总确认采购预算五十万", speaker="owner", track="mic", start_ms=0, end_ms=1000)
+    unrel_mem = vault.upsert_from_agent(
+        session_id="s_r9_x",
+        category="client_project",
+        title="王总采购",
+        summary="王总确认采购预算五十万",
+        tags=[],
+        source_utterance_id="u_unrel",
+        source_quote="王总确认采购预算五十万",
+        episode_utterances={"u_unrel": u_unrel},
+    )
+    assert unrel_mem.item is not None
+    vault.revoke_memory(unrel_mem.item.memory_id)
+
+    ok_frames: list[dict[str, Any]] = []
+    ok_router = AttentionRouter(
+        episode_buffer=EpisodeBuffer(),
+        complete_json_fn=lambda _m: asyncio.sleep(
+            0,
+            result=({"headline": "交付建议", "summary": "建议先确认预算范围与验收节点", "key_points": [], "suggested_action": ""}, "slow"),
+        ),
+        trigger_auto_fast_cue_fn=lambda _t, _e: asyncio.sleep(0),
+        send_json_fn=lambda payload: _append_async(ok_frames, payload),
+        get_profile_fn=SellerProfile,
+        get_context_version_fn=lambda: 1,
+        get_topic_epoch_fn=lambda: 1,
+        get_ambient_state_fn=lambda: (True, 1),
+        logger=PrivacySafeLogger(),
+        prefetch_memories_fn=lambda q: vault.prefetch_for_fast_loop(q, limit=3),
+        record_insight_card_fn=lambda c: vault.record_insight_card(c),
+    )
+    y_turn = SemanticTurn(
+        turn_id="turn_y",
+        session_id="s_r9_y",
+        track="mic",
+        text="客户问交付周期要多久",
+        trigger_utterance_id="u_qy",
+        utterance_ids=("u_qy",),
+        start_wall_ms=100,
+        end_wall_ms=900,
+        context_version=1,
+        topic_epoch=1,
+    )
+    await ok_router.emit_second_brain_insight(y_turn, kind="voice_answer", captured_ambient_gen=1)
+    assert any(f.get("type") == "insight_card" for f in ok_frames)
+    assert len(vault.sync_changes(after_cursor=0).cards) == 1
     vault.close()
 
 

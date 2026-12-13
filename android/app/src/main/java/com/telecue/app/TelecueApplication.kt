@@ -176,7 +176,7 @@ class TelecueAppContainer(private val appContext: Context) {
             if (originEp.isNotBlank() && originEp != currentEp) {
                 false
             } else {
-                dailyMemoryRepository.applyLiveInsightCard(card)
+                dailyMemoryRepository.applyLiveInsightCard(card, currentEndpoint = currentEp)
             }
         },
         onMemorySavedReceived = { mem ->
@@ -186,7 +186,7 @@ class TelecueAppContainer(private val appContext: Context) {
             if (originEp.isNotBlank() && originEp != currentEp) {
                 false
             } else {
-                dailyMemoryRepository.applyLiveSyncedMemory(mem)
+                dailyMemoryRepository.applyLiveSyncedMemory(mem, currentEndpoint = currentEp)
             }
         },
         canConnectSessionToGateway = { sid ->
@@ -443,11 +443,13 @@ class TelecueAppContainer(private val appContext: Context) {
         memoryId: String,
         scopeSessionId: String? = null,
     ): Boolean {
+        val cfg = _endpointConfig.value
         sessionController.clearLatestAutoSavedMemory(memoryId)
         return dailyMemoryRepository.revokeMemoryFact(
             factId = memoryId,
-            gatewayApi = reviewApi,
+            gatewayApi = reviewApi.pinnedTo(cfg.httpUrl, cfg.authToken),
             scopeSessionId = scopeSessionId,
+            currentEndpoint = cfg.httpUrl,
         )
     }
 
@@ -533,7 +535,9 @@ class TelecueAppContainer(private val appContext: Context) {
             .apply()
         tokenStore.saveToken(cleanToken)
         _endpointConfig.value = GatewayEndpointConfig(cleanWs, cleanHttp, cleanToken)
+        _gatewayHealthOnline.value = null
         if (endpointChanged) {
+            healthProbeJob?.cancel()
             appScope.launch {
                 if (sessionController.uiState.value.session.status == SessionStatus.ACTIVE) {
                     pauseExclusiveSession()
@@ -541,10 +545,11 @@ class TelecueAppContainer(private val appContext: Context) {
                 dailyMemoryRepository.resetMirrorForEndpointSwitch()
                 val existingSids = database.sessionDao().observeAll().first().map { it.sessionId }
                 syncCursorStore.bindUnboundSessionsToOrigin(existingSids, prevVid, prevHttp)
+                refreshGatewayHealth()
             }
+        } else {
+            refreshGatewayHealth()
         }
-        _gatewayHealthOnline.value = null
-        refreshGatewayHealth()
     }
 
     fun refreshGatewayHealth() {

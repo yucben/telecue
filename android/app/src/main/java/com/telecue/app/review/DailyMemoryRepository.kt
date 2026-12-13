@@ -1505,7 +1505,10 @@ class DailyMemoryRepository(
         onSessionDeleted?.invoke(sessionId)
     }
 
-    suspend fun applyLiveInsightCard(card: SecondBrainInsightCard): Boolean = ledgerMutex.withLock {
+    suspend fun applyLiveInsightCard(
+        card: SecondBrainInsightCard,
+        currentEndpoint: String = "",
+    ): Boolean = ledgerMutex.withLock {
         val cleanCid = card.cardId.trim()
         val cleanSid = card.sessionId.trim()
         if (cleanCid.isEmpty() || cleanSid.isEmpty()) return@withLock false
@@ -1513,7 +1516,7 @@ class DailyMemoryRepository(
         val activeVid = syncCursorStore.getVaultId()
         if (cleanCardVid.isNotBlank()) {
             if (activeVid.isBlank() && syncCursorStore.getCursor() == 0L) {
-                syncCursorStore.adoptUnboundPendingOperations(cleanCardVid)
+                syncCursorStore.adoptUnboundPendingOperations(cleanCardVid, currentEndpoint)
             } else if (activeVid != cleanCardVid) {
                 return@withLock false
             }
@@ -1619,8 +1622,11 @@ class DailyMemoryRepository(
      * Applies a real-time WebSocket `memory_saved` push into Room `memory_facts` unless the
      * memory or its contributing sessions were already revoked/deleted locally.
      */
-    suspend fun applyLiveSyncedMemory(item: SyncedSecondBrainMemory): Boolean = ledgerMutex.withLock {
-        applySyncedMemoryLocked(item)
+    suspend fun applyLiveSyncedMemory(
+        item: SyncedSecondBrainMemory,
+        currentEndpoint: String = "",
+    ): Boolean = ledgerMutex.withLock {
+        applySyncedMemoryLocked(item, currentEndpoint)
     }
 
     /**
@@ -1633,6 +1639,7 @@ class DailyMemoryRepository(
         factId: String,
         gatewayApi: ReviewGatewayApi? = null,
         scopeSessionId: String? = null,
+        currentEndpoint: String = "",
     ): Boolean {
         val cleanId = factId.trim()
         val cleanScopeSid = scopeSessionId?.trim().orEmpty()
@@ -1678,7 +1685,7 @@ class DailyMemoryRepository(
                         if (syncCursorStore.getVaultId() == originVaultId) {
                             syncCursorStore.removePendingRevokedMemoryForVault(outboxToken, originVaultId)
                             if (updatedMem != null) {
-                                applySyncedMemoryLocked(updatedMem)
+                                applySyncedMemoryLocked(updatedMem, currentEndpoint)
                             } else if (cleanScopeSid.isNotEmpty()) {
                                 syncCursorStore.markMemoryTombstonedWithoutOutbox(cleanId)
                             }
