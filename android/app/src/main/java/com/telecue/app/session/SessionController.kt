@@ -390,12 +390,14 @@ class SessionController(
         var activeSid: String? = null
         var isActive = false
         var newAmbientGen = 0
+        var capturedToken = 0L
         var changed = false
         vadMutex.withLock {
             if (enabled == _uiState.value.ambientAutoEnabled) {
                 return@withLock
             }
             changed = true
+            capturedToken = sessionInstanceToken
             val currentSession = _uiState.value.session
             activeSid = currentSession.sessionId
             isActive = currentSession.status == SessionStatus.ACTIVE
@@ -420,7 +422,8 @@ class SessionController(
         if (activeSid != null && isActive) {
             drainOrBufferVadAudio(activeSid!!, allowTransmit = asrReady)
         }
-        if (newAmbientGen == activeAmbientGeneration &&
+        if (sessionInstanceToken == capturedToken &&
+            newAmbientGen == activeAmbientGeneration &&
             negotiatedProtocolVersion >= 3 &&
             asrReady &&
             _uiState.value.connected

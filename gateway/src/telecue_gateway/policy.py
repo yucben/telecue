@@ -13,15 +13,26 @@ _HALF_STEP_NEXT_ALLOW_RE = (
     r"|(?:优惠|折扣|力度|水平|标准|成交|结算|签约|拿走|给您|给你|给到"
     r"|的价格|的优惠|的折扣|的|了|呢|吧|啊|呀|嘛|左右|上下|以内|以上|以下|起|封顶))"
 )
-_DISCOUNT_RE = re.compile(
+_DISCOUNT_DETECT_RE = re.compile(
     rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半{_HALF_STEP_NEXT_ALLOW_RE})?"
     r"|打\s*对\s*折"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])对\s*折(?!(?:扣|旧|中|衷|服(?!务)|射|返(?!现|利|还|点)|线|叠(?!加)))"
-    rf"|(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?折\s*半(?!(?:查找|搜索|插入|法))"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])对\s*折(?!(?:扣|旧|中(?!间)|衷|服(?!务)|射|返(?!现|利|还|点)|线|叠(?!加)))"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}曲转挫周波弯百千])(?:打\s*)?折\s*半(?!(?:查找|搜索|插入|法|年|载|月|个|周|星期|天|日|宿|夜|小时|钟头|分钟|秒|季|学期|期))"
     r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
     r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
     re.IGNORECASE,
 )
+# Strict closed-allowlist regex for extracting APPROVED discounts from SellerProfile / CommercialFact (B7-1):
+# "打折半年" / "折半年付款" / "打折半个月" must NEVER authorize 5折!
+_DISCOUNT_APPROVAL_RE = re.compile(
+    rf"(?:(?<![{_DISCOUNT_NUM_CHARS}])(?:打\s*)?(?<!一波)[{_DISCOUNT_NUM_CHARS}]+(?:\s+[{_DISCOUNT_NUM_CHARS}]+)*\s*折(?:半{_HALF_STEP_NEXT_ALLOW_RE})?"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}针面核比校反绝应相])(?:打\s*)?对\s*折{_HALF_STEP_NEXT_ALLOW_RE}"
+    rf"|(?<![{_DISCOUNT_NUM_CHARS}打曲转挫周波弯百千])折\s*半{_HALF_STEP_NEXT_ALLOW_RE}"
+    r"|(?<![\d.])\d+(?:\.\d+)?\s*%\s*(?:off|折扣|优惠)"
+    r"|免费赠送|全免|免单|半价|半买半送|半卖半送|买一送一)",
+    re.IGNORECASE,
+)
+_DISCOUNT_RE = _DISCOUNT_DETECT_RE
 
 _CN_DIGIT_MAP: dict[str, int] = {
     "零": 0,
@@ -140,10 +151,20 @@ _PROHIBITION_MARKERS = (
     "不承诺",
     "不特批",
     "不支持",
+    "不参与",
+    "不搞",
+    "不享",
+    "不含",
+    "没有",
+    "暂无",
+    "并无",
+    "绝无",
+    "取消",
     "无审批",
     "未审批",
     "未核准",
 )
+_PROHIBITION_BARE_WU_RE = re.compile(r"无(?!(?:需|门槛|条件|限制|上限|忧|障碍|缝))")
 
 # Direct negation must immediately precede the matched claim (0-2 neutral chars max, no conjunction/affirmation).
 _DIRECT_NEGATION_RE = re.compile(
@@ -178,7 +199,9 @@ def _is_prohibitive_clause(text: str, match_start: int) -> bool:
         text.rfind("\n", 0, match_start),
     )
     prefix_clause = text[clause_start + 1 : match_start]
-    return any(marker in prefix_clause for marker in _PROHIBITION_MARKERS)
+    return any(marker in prefix_clause for marker in _PROHIBITION_MARKERS) or bool(
+        _PROHIBITION_BARE_WU_RE.search(prefix_clause)
+    )
 
 
 def _extract_approved_commercial_tokens(profile: SellerProfile, now_ms: int) -> set[str]:
@@ -192,10 +215,10 @@ def _extract_approved_commercial_tokens(profile: SellerProfile, now_ms: int) -> 
         if fact.valid_until_ms is not None and now_ms > fact.valid_until_ms:
             continue
         val = fact.approved_value
-        for pattern in (_DISCOUNT_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
+        for pattern in (_DISCOUNT_APPROVAL_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
             for match in pattern.finditer(val):
                 if not _is_prohibitive_clause(val, match.start()):
-                    if pattern is _DISCOUNT_RE:
+                    if pattern is _DISCOUNT_APPROVAL_RE:
                         canon = _canonical_discount_token(match.group(0))
                         if canon is not None:
                             approved_tokens.add(canon)
@@ -204,10 +227,10 @@ def _extract_approved_commercial_tokens(profile: SellerProfile, now_ms: int) -> 
 
     # 2. Positive clauses in SellerProfile boundary lists (prohibitive clauses explicitly excluded).
     for entry in (*profile.capabilities, *profile.pricing_boundaries, *profile.delivery_boundaries):
-        for pattern in (_DISCOUNT_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
+        for pattern in (_DISCOUNT_APPROVAL_RE, _PRICE_QUOTE_RE, _DELIVERY_PROMISE_RE):
             for match in pattern.finditer(entry):
                 if not _is_prohibitive_clause(entry, match.start()):
-                    if pattern is _DISCOUNT_RE:
+                    if pattern is _DISCOUNT_APPROVAL_RE:
                         canon = _canonical_discount_token(match.group(0))
                         if canon is not None:
                             approved_tokens.add(canon)
