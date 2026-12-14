@@ -76,7 +76,7 @@ if [[ "$MODE" == "privacy-only" ]]; then
 fi
 
 echo "=== [1/4] Gateway pytest seam verification ==="
-(cd "$ROOT_DIR/gateway" && uv run pytest -q --tb=short)
+(cd "$ROOT_DIR/gateway" && uv run --extra dev pytest -q --tb=short)
 
 if [[ "$MODE" == "quick" ]]; then
   run_privacy_audit
