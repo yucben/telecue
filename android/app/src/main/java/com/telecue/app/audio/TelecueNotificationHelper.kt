@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.telecue.app.MainActivity
+import com.telecue.app.R
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -73,7 +74,7 @@ object TelecueNotificationHelper {
 
         val id = 2100 + (nextNotificationId.incrementAndGet() % 8)
         val notification = Notification.Builder(context, INSIGHT_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_telecue)
             .setContentTitle(title.take(64))
             .setContentText(body.lineSequence().firstOrNull().orEmpty().take(80))
             .setStyle(Notification.BigTextStyle().bigText(body.take(420)))
