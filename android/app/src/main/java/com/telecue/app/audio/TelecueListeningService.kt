@@ -14,6 +14,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import com.telecue.app.MainActivity
+import com.telecue.app.R
 import com.telecue.app.TelecueApplication
 
 /**
@@ -249,7 +250,7 @@ class TelecueListeningService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Telecue 监听状态")
             .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_stat_telecue)
             .setContentIntent(contentPendingIntent)
             .addAction(pauseAction)
             .addAction(toggleAction)
