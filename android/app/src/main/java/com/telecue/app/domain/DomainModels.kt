@@ -153,7 +153,9 @@ object SessionLifecycleReducer {
         )
 
     fun pauseManual(state: SessionState): SessionState =
-        if (state.status == SessionStatus.ACTIVE) {
+        if (state.status == SessionStatus.ACTIVE ||
+            (state.status == SessionStatus.PAUSED && state.pauseReason == PauseReason.SYSTEM_INTERRUPTED)
+        ) {
             state.copy(status = SessionStatus.PAUSED, pauseReason = PauseReason.OWNER_MANUAL)
         } else {
             state

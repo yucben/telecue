@@ -60,6 +60,11 @@ ALLOWED_EVENTS = frozenset(
         "memory_agent_failed",
         "memory_revoked",
         "session_memory_deleted",
+        "speaker_profile_enrolled",
+        "speaker_profile_cleared",
+        "speaker_classify_failed",
+        "memory_archival_queue_full",
+        "backfill_utterance_transcribed",
     }
 )
 

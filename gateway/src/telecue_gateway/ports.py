@@ -22,6 +22,7 @@ class AsrEvent:
     capture_end_wall_ms: int = 0
     ambient_enabled: bool | None = None
     ambient_gen: int = 0
+    is_backfill: bool = False
 
 
 @dataclass(frozen=True)

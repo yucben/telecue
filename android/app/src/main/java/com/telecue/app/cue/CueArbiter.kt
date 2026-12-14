@@ -75,8 +75,11 @@ class CueArbiter(
     var currentContextVersion: Int = 0
         private set
 
-    private val topicLastShownAtMs = mutableMapOf<String, Long>()
-    private val dismissedLog = mutableListOf<DismissedCueEvent>()
+    private val topicLastShownAtMs = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > MAX_TRACKED_TOPICS
+    }
+    private val dismissedLog = ArrayDeque<DismissedCueEvent>()
 
     fun dismissalHistory(): List<DismissedCueEvent> = dismissedLog.toList()
 
@@ -193,6 +196,12 @@ class CueArbiter(
 
         val rendered = incoming.copy(renderedAtMs = nowMs)
         slotState = CueSlotState.Showing(rendered)
+        val iter = topicLastShownAtMs.entries.iterator()
+        while (iter.hasNext()) {
+            if ((nowMs - iter.next().value) >= config.topicCooldownMs) {
+                iter.remove()
+            }
+        }
         topicLastShownAtMs[rendered.topicKey] = nowMs
         return ArbiterDecision.ACCEPTED
     }
@@ -225,7 +234,10 @@ class CueArbiter(
             reason = reason.ifBlank { "swiped_left" },
             dismissedAtMs = nowMs,
         )
-        dismissedLog.add(event)
+        dismissedLog.addLast(event)
+        while (dismissedLog.size > MAX_DISMISSED_HISTORY) {
+            dismissedLog.removeFirst()
+        }
         return event
     }
 
@@ -241,5 +253,10 @@ class CueArbiter(
         val updated = current.cue.copy(feedback = feedback)
         slotState = CueSlotState.Showing(updated)
         return updated
+    }
+
+    companion object {
+        const val MAX_TRACKED_TOPICS = 256
+        const val MAX_DISMISSED_HISTORY = 128
     }
 }

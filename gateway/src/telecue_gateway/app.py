@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+from collections import OrderedDict
 import hmac
 import json
+import math
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -57,6 +61,14 @@ from telecue_gateway.ports import LlmProvider, StreamingAsrProvider
 from telecue_gateway.privacy import PrivacySafeLogger
 from telecue_gateway.prompts import build_deep_assist_messages, build_knowledge_note_messages
 from telecue_gateway.protocol import DecodedAudioFrame, parse_binary_audio_frame
+from telecue_gateway.speaker import (
+    AcousticLogMelSpeakerExtractor,
+    LEGACY_SPECTRAL16_MODEL_ID,
+    LOGMEL_PROSODY_MODEL_ID,
+    SessionSpeakerDiscriminator,
+    SpeakerEmbeddingBackend,
+    validate_speaker_profile,
+)
 from telecue_gateway.review import (
     MarkdownExportRequest,
     SellerReviewRequest,
@@ -65,6 +77,61 @@ from telecue_gateway.review import (
     generate_seller_review,
     render_review_markdown,
 )
+
+
+class _BoundedSeqGapTracker:
+    """O(1) bounded interval set tracking reported audio gap sequences without per-seq allocations or eviction double-counting."""
+
+    def __init__(self, max_ranges: int = 256) -> None:
+        self._max_ranges = max(16, max_ranges)
+        self._evicted_watermark: int = 0
+        self._ranges: list[list[int]] = []
+
+    def add_range(self, from_seq: int, to_seq: int) -> list[tuple[int, int]]:
+        lo = max(from_seq, self._evicted_watermark + 1)
+        if to_seq < lo:
+            return []
+
+        unreported: list[tuple[int, int]] = []
+        cursor = lo
+        for r_start, r_end in self._ranges:
+            if r_end < cursor:
+                continue
+            if r_start > to_seq:
+                break
+            if r_start > cursor:
+                unreported.append((cursor, min(to_seq, r_start - 1)))
+            cursor = max(cursor, r_end + 1)
+            if cursor > to_seq:
+                break
+        if cursor <= to_seq:
+            unreported.append((cursor, to_seq))
+        if not unreported:
+            return []
+
+        # Insert [lo, to_seq] and coalesce overlapping/adjacent ranges in-place.
+        merged: list[list[int]] = []
+        inserted = False
+        new_lo, new_hi = lo, to_seq
+        for r_start, r_end in self._ranges:
+            if r_end < new_lo - 1:
+                merged.append([r_start, r_end])
+            elif r_start > new_hi + 1:
+                if not inserted:
+                    merged.append([new_lo, new_hi])
+                    inserted = True
+                merged.append([r_start, r_end])
+            else:
+                new_lo = min(new_lo, r_start)
+                new_hi = max(new_hi, r_end)
+        if not inserted:
+            merged.append([new_lo, new_hi])
+
+        while len(merged) > self._max_ranges:
+            evicted = merged.pop(0)
+            self._evicted_watermark = max(self._evicted_watermark, evicted[1])
+        self._ranges = merged
+        return unreported
 
 
 def _token_matches(expected: str, provided: str | None) -> bool:
@@ -121,8 +188,10 @@ def create_app(
     memory_agent_model: MemoryAgentModel | None = None,
     memory_archival_service: MemoryArchivalService | None = None,
     episode_silence_archive_ms: int = 10_000,
+    speaker_backend: SpeakerEmbeddingBackend | None = None,
 ) -> FastAPI:
     safe_logger = logger or PrivacySafeLogger()
+    active_speaker_backend: SpeakerEmbeddingBackend = speaker_backend or AcousticLogMelSpeakerExtractor()
     vault = memory_vault if memory_vault is not None else MemoryVault(":memory:", vault_dir=None)
     archival_service = (
         memory_archival_service
@@ -574,6 +643,91 @@ def create_app(
         safe_logger.log("session_memory_deleted", session_id=session_id, **stats)
         return {"vault_id": vault.vault_id, "session_id": session_id, **stats}
 
+    @app.post("/api/v1/speaker/enroll")
+    async def enroll_speaker_profile(
+        payload: dict[str, Any] = Body(...),
+        authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
+
+        emb: list[float] | None = None
+        resolved_model = str(payload.get("model_id") or "").strip()
+        raw_b64 = payload.get("pcm16_base64")
+        if isinstance(raw_b64, str) and raw_b64.strip():
+            if len(raw_b64) > 3_000_000:
+                raise HTTPException(status_code=413, detail="Enrollment audio exceeds maximum size")
+            try:
+                pcm_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid base64 PCM16 payload") from exc
+            sample_rate = 16000
+            if "sample_rate_hz" in payload and payload["sample_rate_hz"] is not None:
+                try:
+                    sample_rate = _parse_bounded_int(payload["sample_rate_hz"], minimum=8000, maximum=48000)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="Invalid sample_rate_hz") from exc
+            emb = await asyncio.to_thread(
+                active_speaker_backend.extract_embedding,
+                pcm_bytes,
+                sample_rate,
+            )
+            if emb is None:
+                raise HTTPException(status_code=422, detail="low_signal_or_too_short")
+            resolved_model = active_speaker_backend.model_id
+        elif isinstance(payload.get("embedding"), list):
+            raw_emb = payload["embedding"]
+            if not (8 <= len(raw_emb) <= 512):
+                raise HTTPException(status_code=400, detail="embedding length must be between 8 and 512")
+            try:
+                parsed_floats = [float(x) for x in raw_emb if not isinstance(x, bool)]
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="embedding must contain finite numbers") from exc
+            if len(parsed_floats) != len(raw_emb) or not all(math.isfinite(v) for v in parsed_floats):
+                raise HTTPException(status_code=400, detail="embedding must contain finite numbers")
+            try:
+                emb, resolved_model = validate_speaker_profile(
+                    parsed_floats,
+                    model_id=resolved_model,
+                    backend=active_speaker_backend,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            raise HTTPException(status_code=400, detail="Provide pcm16_base64 or embedding")
+
+        await asyncio.to_thread(
+            vault.save_speaker_profile,
+            embedding=emb,
+            model_id=resolved_model,
+        )
+        safe_logger.log("speaker_profile_enrolled")
+        return {
+            "vault_id": vault.vault_id,
+            "status": "enrolled",
+            "model_id": resolved_model,
+            "embedding_dim": len(emb),
+        }
+
+    @app.delete("/api/v1/speaker/enroll")
+    async def clear_speaker_profile(
+        authorization: str | None = Header(default=None),
+        x_telecue_vault_id: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if not _token_matches(auth_token, _extract_bearer(authorization)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        expected_vid = (x_telecue_vault_id or "").strip()
+        if expected_vid and expected_vid != vault.vault_id:
+            raise HTTPException(status_code=409, detail="vault_id_mismatch")
+        cleared = await asyncio.to_thread(vault.clear_speaker_profile)
+        if cleared:
+            safe_logger.log("speaker_profile_cleared")
+        return {"vault_id": vault.vault_id, "cleared": cleared}
+
     @app.websocket("/ws/sessions/{session_id}")
     async def session_ws(websocket: WebSocket, session_id: str) -> None:
         # Require Authorization Bearer header only (never query-string tokens that leak in access logs).
@@ -642,10 +796,19 @@ def create_app(
         last_forwarded_seq = 0
         last_acked_seq = 0
         audio_gap_count = 0
-        reported_gap_seqs: set[int] = set()
-        audio_write_queue: asyncio.Queue[tuple[DecodedAudioFrame, int, bool, int] | None] = asyncio.Queue(maxsize=32)
+        gap_tracker = _BoundedSeqGapTracker(max_ranges=256)
+        audio_write_queue: asyncio.Queue[tuple[DecodedAudioFrame, int, bool, int] | None] = asyncio.Queue(maxsize=128)
         ack_tracker = DualTrackAckTracker()
         timeline_mapper = TrackTimelineMapper(sample_rate_hz=16000)
+        speaker_discriminator = SessionSpeakerDiscriminator(backend=active_speaker_backend)
+        persisted_speaker = vault.load_speaker_profile()
+        persisted_speaker_valid = False
+        if persisted_speaker is not None:
+            persisted_speaker_valid = speaker_discriminator.set_owner_voiceprint(
+                persisted_speaker[0],
+                model_id=persisted_speaker[1],
+                explicit=True,
+            )
         playback_asr_stream: Any = None
         playback_asr_task: asyncio.Task[None] | None = None
         episode_buffer = EpisodeBuffer()
@@ -832,21 +995,16 @@ def create_app(
                                 )
                             continue
                         if last_forwarded_seq > 0 and frame.audio_seq > last_forwarded_seq + 1:
-                            # Never double-count sequences already reported under gateway_backpressure (P1-05A).
-                            unreported = [
-                                s
-                                for s in range(last_forwarded_seq + 1, frame.audio_seq)
-                                if s not in reported_gap_seqs
-                            ]
-                            if unreported:
-                                reported_gap_seqs.update(unreported)
-                                audio_gap_count += len(unreported)
+                            # Never double-count sequences already reported under gateway_backpressure (P1-05A / R1-P1-7).
+                            unreported_ranges = gap_tracker.add_range(last_forwarded_seq + 1, frame.audio_seq - 1)
+                            for gap_lo, gap_hi in unreported_ranges:
+                                audio_gap_count += gap_hi - gap_lo + 1
                                 await send_json(
                                     {
                                         "type": "audio_gap",
                                         "stream_epoch": stream_epoch,
-                                        "from_seq": unreported[0],
-                                        "to_seq": unreported[-1],
+                                        "from_seq": gap_lo,
+                                        "to_seq": gap_hi,
                                         "reason": "sequence_gap",
                                     }
                                 )
@@ -868,7 +1026,10 @@ def create_app(
                             topic_epoch=frame_topic_epoch,
                             ambient_enabled=frame_ambient_enabled,
                             ambient_gen=frame_ambient_gen,
+                            is_backfill=frame.is_backfill,
                         )
+                        if target_track == "mic":
+                            speaker_discriminator.record_mic_frame(frame.pcm_bytes)
                         if frame.is_v2:
                             ack_tracker.enqueue(target_track, frame.audio_seq)
                         if target_deferred:
@@ -879,6 +1040,7 @@ def create_app(
                                 capture_wall_ms=effective_wall_ms,
                                 ambient_enabled=frame_ambient_enabled,
                                 ambient_gen=frame_ambient_gen,
+                                is_backfill=frame.is_backfill,
                             )
                         else:
                             await target_stream.send_audio(frame.pcm_bytes)
@@ -939,6 +1101,7 @@ def create_app(
                         orig_topic_epoch = event.topic_epoch
                         orig_ambient_enabled = bool(event.ambient_enabled)
                         orig_ambient_gen = event.ambient_gen
+                        orig_is_backfill = bool(getattr(event, "is_backfill", False))
                     else:
                         (
                             wall_start_ms,
@@ -946,7 +1109,8 @@ def create_app(
                             orig_topic_epoch,
                             orig_ambient_enabled,
                             orig_ambient_gen,
-                        ) = timeline_mapper.resolve_interval(
+                            orig_is_backfill,
+                        ) = timeline_mapper.resolve_interval_v3(
                             track=track,
                             asr_start_ms=event.start_ms,
                             asr_end_ms=event.end_ms,
@@ -968,11 +1132,34 @@ def create_app(
                             safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                             await emit_audio_ack(safe_seq)
                         continue
+                    if track == "playback":
+                        pred_speaker = "media"
+                        pred_conf = 1.0
+                    elif event.is_final:
+                        pred_speaker, pred_conf, sp_reason = await speaker_discriminator.classify_utterance_async(
+                            event.start_ms,
+                            event.end_ms,
+                            text=event.text,
+                        )
+                        if sp_reason == "speaker_backend_error":
+                            safe_logger.log(
+                                "speaker_classify_failed",
+                                session_id=session_id,
+                                trace_id=event.utterance_id,
+                            )
+                        # R2-P1-05: Re-evaluate topic validity after async classification suspension
+                        # so a mid-classification topic reset routes the utterance to historical archival
+                        # and never contaminates active recent_utterances!
+                        is_historical_topic = orig_topic_epoch < topic_epoch
+                    else:
+                        pred_speaker = "uncertain"
+                        pred_conf = 0.0
                     utt = Utterance(
                         utterance_id=event.utterance_id,
                         session_id=session_id,
                         text=event.text,
-                        speaker="media" if track == "playback" else "uncertain",
+                        speaker=pred_speaker,
+                        speaker_confidence=pred_conf,
                         track=track,
                         capture_start_wall_ms=wall_start_ms,
                         capture_wall_ms=wall_end_ms,
@@ -980,6 +1167,7 @@ def create_app(
                         start_ms=event.start_ms,
                         end_ms=event.end_ms,
                         is_final=event.is_final,
+                        is_backfill=orig_is_backfill,
                         revision=event.revision,
                         stability=event.stability,
                     )
@@ -1028,40 +1216,83 @@ def create_app(
                     if event.ack_seq > 0:
                         safe_seq = ack_tracker.complete_through(track, event.ack_seq)
                         await emit_audio_ack(safe_seq)
-                    if event.is_final and not is_historical_topic:
-                        if not session_end_requested:
-                            # B21 / B29 / B30: Historical topics, muted audio, and closing sessions NEVER trigger automatic routing!
-                            if (
-                                ambient_auto_enabled
-                                and orig_ambient_enabled
-                                and orig_ambient_gen == ambient_generation
-                            ):
+                    if event.is_final and orig_is_backfill:
+                        safe_logger.log(
+                            "backfill_utterance_transcribed",
+                            session_id=session_id,
+                            trace_id=event.utterance_id,
+                        )
+                        if not is_historical_topic:
+                            episode_buffer.append(
+                                utt,
+                                now_wall_ms=wall_end_ms,
+                                topic_epoch=orig_topic_epoch,
+                            )
+                        if orig_ambient_enabled:
+                            can_use_active_window = (
+                                not is_historical_topic
+                                and (
+                                    (
+                                        not session_end_requested
+                                        and ambient_auto_enabled
+                                        and orig_ambient_gen == ambient_generation
+                                    )
+                                    or (
+                                        session_end_requested
+                                        and closing_ambient_enabled
+                                        and orig_ambient_gen == closing_ambient_gen
+                                    )
+                                )
+                            )
+                            if can_use_active_window:
                                 episode_collector.ingest_final_utterance(
                                     utt,
                                     topic_epoch=orig_topic_epoch,
                                     ambient_enabled=True,
                                 )
-                                await turn_aggregator.ingest_final_utterance(
-                                    utt,
-                                    context_version=coordinator.current_context_version,
-                                    topic_epoch=orig_topic_epoch,
-                                )
                             else:
-                                episode_buffer.append(
+                                # R1-P1-3: Preserve silent archival for delayed historical backfill even after
+                                # topic_epoch resets or subsequent ambient-generation barriers!
+                                episode_collector.ingest_backfill_utterance(
                                     utt,
-                                    now_wall_ms=wall_end_ms,
                                     topic_epoch=orig_topic_epoch,
+                                    orig_ambient_enabled=True,
                                 )
-                        elif (
-                            closing_ambient_enabled
+                    elif event.is_final and not is_historical_topic and not session_end_requested:
+                        # B21 / B29 / B30: Historical topics, muted audio, and closing sessions NEVER trigger automatic routing!
+                        if (
+                            ambient_auto_enabled
                             and orig_ambient_enabled
-                            and orig_ambient_gen == closing_ambient_gen
+                            and orig_ambient_gen == ambient_generation
                         ):
                             episode_collector.ingest_final_utterance(
                                 utt,
                                 topic_epoch=orig_topic_epoch,
                                 ambient_enabled=True,
                             )
+                            await turn_aggregator.ingest_final_utterance(
+                                utt,
+                                context_version=coordinator.current_context_version,
+                                topic_epoch=orig_topic_epoch,
+                            )
+                        else:
+                            episode_buffer.append(
+                                utt,
+                                now_wall_ms=wall_end_ms,
+                                topic_epoch=orig_topic_epoch,
+                            )
+                    elif (
+                        event.is_final
+                        and not is_historical_topic
+                        and closing_ambient_enabled
+                        and orig_ambient_enabled
+                        and orig_ambient_gen == closing_ambient_gen
+                    ):
+                        episode_collector.ingest_final_utterance(
+                            utt,
+                            topic_epoch=orig_topic_epoch,
+                            ambient_enabled=True,
+                        )
                 # Premature ASR iterator termination before session_end is a terminal ASR failure (P1-2).
                 if not session_end_requested:
                     await fail_asr_session(
@@ -1112,10 +1343,10 @@ def create_app(
                     )
                     if audio_writer_task.done() or asr_failed:
                         break
-                    if protocol_version >= 2:
+                    if protocol_version >= 2 and not decoded_frame.is_backfill:
                         if audio_write_queue.full():
-                            if decoded_frame.audio_seq not in reported_gap_seqs:
-                                reported_gap_seqs.add(decoded_frame.audio_seq)
+                            added_ranges = gap_tracker.add_range(decoded_frame.audio_seq, decoded_frame.audio_seq)
+                            if added_ranges:
                                 audio_gap_count += 1
                                 await send_json(
                                     {
@@ -1131,7 +1362,8 @@ def create_app(
                             (decoded_frame, topic_epoch, ambient_auto_enabled, ambient_generation)
                         )
                     else:
-                        # Legacy v1 clients have no audio_gap protocol: apply backpressure instead of silent loss (P0-08).
+                        # Legacy v1 clients AND historical offline backfill frames apply backpressure instead of
+                        # discarding spooled audio under transient ASR burst load (P0-08 / R1-P1-1).
                         ok = await enqueue_audio_or_sentinel(
                             (decoded_frame, topic_epoch, ambient_auto_enabled, ambient_generation)
                         )
@@ -1201,6 +1433,18 @@ def create_app(
                             if "topic_epoch" in msg
                             else 1
                         )
+                        parsed_owner_vp: list[float] | None = None
+                        parsed_owner_vp_model = ""
+                        if "owner_voiceprint" in msg and msg["owner_voiceprint"] is not None:
+                            raw_vp = msg["owner_voiceprint"]
+                            if not isinstance(raw_vp, list) or not (8 <= len(raw_vp) <= 512):
+                                raise ValueError("owner_voiceprint must be a list of 8..512 floats")
+                            vp_vals = [float(x) for x in raw_vp if not isinstance(x, bool)]
+                            if len(vp_vals) != len(raw_vp) or not all(math.isfinite(v) for v in vp_vals):
+                                raise ValueError("owner_voiceprint must contain finite numbers")
+                            parsed_owner_vp = vp_vals
+                            if isinstance(msg.get("owner_voiceprint_model"), str):
+                                parsed_owner_vp_model = msg["owner_voiceprint_model"].strip()
                     except (ValidationError, ValueError, TypeError):
                         await send_json(
                             {
@@ -1215,6 +1459,20 @@ def create_app(
                     topic_epoch = parsed_topic_epoch
                     episode_buffer.advance_topic_epoch(topic_epoch)
                     episode_collector.set_initial_topic_epoch(topic_epoch)
+                    speaker_profile_rejected = False
+                    if parsed_owner_vp is not None and not (
+                        persisted_speaker_valid
+                        and persisted_speaker is not None
+                        and persisted_speaker[1] == active_speaker_backend.model_id
+                        and persisted_speaker[1].startswith("onnx-")
+                    ):
+                        accepted_vp = speaker_discriminator.set_owner_voiceprint(
+                            parsed_owner_vp,
+                            model_id=parsed_owner_vp_model,
+                            explicit=True,
+                        )
+                        if not accepted_vp:
+                            speaker_profile_rejected = True
                     if "ambient_auto" in msg and isinstance(msg["ambient_auto"], bool):
                         ambient_auto_enabled = msg["ambient_auto"]
                         explicit_ambient_muted = not ambient_auto_enabled
@@ -1279,10 +1537,21 @@ def create_app(
                                     "ambient_triage",
                                     "insight_cards",
                                     "memory_vault_sync",
+                                    "backfill_audio",
                                 ]
                             )
+                            if not speaker_profile_rejected:
+                                caps.append("speaker_diarization")
                         ack_payload["capabilities"] = caps
                     await send_json(ack_payload)
+                    if speaker_profile_rejected:
+                        await send_json(
+                            {
+                                "type": "error",
+                                "code": "invalid_voiceprint_profile",
+                                "message": "Invalid owner_voiceprint model or dimension; speaker diarization disabled",
+                            }
+                        )
 
                 elif msg_type == "ambient_mode":
                     if isinstance(msg.get("enabled"), bool):

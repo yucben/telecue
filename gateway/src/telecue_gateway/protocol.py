@@ -16,6 +16,7 @@ V3_AUDIO_HEADER_SIZE = V3_AUDIO_HEADER_STRUCT.size  # 29 bytes
 
 TRACK_ID_MIC = 1
 TRACK_ID_PLAYBACK = 2
+TRACK_FLAG_BACKFILL = 0x80
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,7 @@ class DecodedAudioFrame:
     track: AudioTrack = "mic"
     capture_wall_ms: int = 0
     frame_version: int = 1
+    is_backfill: bool = False
 
 
 def encode_v2_audio_frame(stream_epoch: int, audio_seq: int, pcm_bytes: bytes) -> bytes:
@@ -49,10 +51,13 @@ def encode_v3_audio_frame(
     *,
     track: AudioTrack = "mic",
     capture_wall_ms: int = 0,
+    is_backfill: bool = False,
 ) -> bytes:
-    """Encode a 29-byte big-endian TCQ3 header (dual-track + wall-clock timestamp) followed by PCM16."""
+    """Encode a 29-byte big-endian TCQ3 header (dual-track + backfill bit + wall-clock timestamp) followed by PCM16."""
     sample_count = len(pcm_bytes) // 2
     track_id = TRACK_ID_PLAYBACK if track == "playback" else TRACK_ID_MIC
+    if is_backfill:
+        track_id |= TRACK_FLAG_BACKFILL
     header = V3_AUDIO_HEADER_STRUCT.pack(
         V3_AUDIO_MAGIC,
         max(0, stream_epoch),
@@ -78,11 +83,13 @@ def parse_binary_audio_frame(
                 raise ValueError("TCQ3 frame received on protocol_version < 3 connection")
             if len(raw) < V3_AUDIO_HEADER_SIZE:
                 raise ValueError("Truncated v3 TCQ3 frame header")
-            _magic, stream_epoch, audio_seq, sample_count, track_id, capture_wall_ms = (
+            _magic, stream_epoch, audio_seq, sample_count, raw_track_id, capture_wall_ms = (
                 V3_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
             )
+            is_backfill = bool(raw_track_id & TRACK_FLAG_BACKFILL)
+            track_id = raw_track_id & ~TRACK_FLAG_BACKFILL
             if track_id not in (TRACK_ID_MIC, TRACK_ID_PLAYBACK):
-                raise ValueError(f"Unsupported TCQ3 track_id: {track_id}")
+                raise ValueError(f"Unsupported TCQ3 track_id: {raw_track_id}")
             pcm = raw[V3_AUDIO_HEADER_SIZE:]
             if sample_count <= 0 or len(pcm) != sample_count * 2:
                 raise ValueError("Invalid v3 audio frame: PCM byte length does not match declared sample_count")
@@ -96,6 +103,7 @@ def parse_binary_audio_frame(
                 track=track,
                 capture_wall_ms=capture_wall_ms,
                 frame_version=3,
+                is_backfill=is_backfill,
             )
 
         if len(raw) < V2_AUDIO_HEADER_SIZE or raw[:4] != V2_AUDIO_MAGIC:
@@ -116,7 +124,7 @@ def parse_binary_audio_frame(
         )
     if len(raw) >= V3_AUDIO_HEADER_SIZE and raw[:4] == V3_AUDIO_MAGIC:
         _m3, _ep3, _sq3, sc3, tid3, _cw3 = V3_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)
-        if tid3 in (TRACK_ID_MIC, TRACK_ID_PLAYBACK) and sc3 > 0 and (len(raw) - V3_AUDIO_HEADER_SIZE) == sc3 * 2:
+        if (tid3 & ~TRACK_FLAG_BACKFILL) in (TRACK_ID_MIC, TRACK_ID_PLAYBACK) and sc3 > 0 and (len(raw) - V3_AUDIO_HEADER_SIZE) == sc3 * 2:
             raise ValueError("TCQ3 frame received on protocol_version 1 connection")
     if len(raw) >= V2_AUDIO_HEADER_SIZE and raw[:4] == V2_AUDIO_MAGIC:
         _m2, ep2, sq2, sc2 = V2_AUDIO_HEADER_STRUCT.unpack_from(raw, 0)

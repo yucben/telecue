@@ -623,6 +623,7 @@ class _QueuedAsrChunk:
     ambient_enabled: bool | None
     ambient_gen: int
     prompt_gen: int
+    is_backfill: bool = False
 
 
 class OpenAITranscriptionsAsrStream:
@@ -668,11 +669,12 @@ class OpenAITranscriptionsAsrStream:
         self._buffer_topic_epoch = 0
         self._buffer_ambient_enabled: bool | None = None
         self._buffer_ambient_gen = 0
+        self._buffer_is_backfill = False
         self._buffer_max_seq = 0
         self._last_acked_seq = 0
         self._frame_spans: deque[tuple[int, int, int, int]] = deque()
         self._chunk_queue: asyncio.Queue[_QueuedAsrChunk | None] = asyncio.Queue(maxsize=16)
-        self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue()
+        self._event_queue: asyncio.Queue[AsrEvent | Exception | None] = asyncio.Queue(maxsize=256)
         self._in_flight_chunks = 0
         self._worker_task: asyncio.Task[None] | None = None
         self._idle_flush_task: asyncio.Task[None] | None = None
@@ -786,6 +788,7 @@ class OpenAITranscriptionsAsrStream:
                                     capture_end_wall_ms=item.capture_end_wall_ms,
                                     ambient_enabled=item.ambient_enabled,
                                     ambient_gen=item.ambient_gen,
+                                    is_backfill=item.is_backfill,
                                 )
                             )
                         continue
@@ -811,6 +814,7 @@ class OpenAITranscriptionsAsrStream:
                             capture_end_wall_ms=item.capture_end_wall_ms,
                             ambient_enabled=item.ambient_enabled,
                             ambient_gen=item.ambient_gen,
+                            is_backfill=item.is_backfill,
                         )
                     )
                 finally:
@@ -913,6 +917,7 @@ class OpenAITranscriptionsAsrStream:
             ambient_enabled=self._buffer_ambient_enabled,
             ambient_gen=self._buffer_ambient_gen,
             prompt_gen=self._prompt_generation,
+            is_backfill=self._buffer_is_backfill,
         )
 
     async def _idle_flush_after_delay(self) -> None:
@@ -947,6 +952,7 @@ class OpenAITranscriptionsAsrStream:
         capture_wall_ms: int = 0,
         ambient_enabled: bool | None = None,
         ambient_gen: int = 0,
+        is_backfill: bool = False,
     ) -> None:
         if self._closed or not pcm_bytes:
             return
@@ -956,11 +962,12 @@ class OpenAITranscriptionsAsrStream:
         if topic_epoch > self._active_topic_epoch:
             self._active_topic_epoch = topic_epoch
             self._last_transcript_tail = ""
-        # B12/B21: Never merge audio across topic_epoch or ambient_mode boundaries into one HTTP request!
+        # B12/B21/Slice3: Never merge audio across topic_epoch, ambient_mode, or backfill/live boundaries into one HTTP request!
         if len(self._buffer) > 0 and (
             topic_epoch != self._buffer_topic_epoch
             or ambient_enabled != self._buffer_ambient_enabled
             or ambient_gen != self._buffer_ambient_gen
+            or bool(is_backfill) != bool(self._buffer_is_backfill)
         ):
             await self._enqueue_chunk_safe(self._pop_buffered_chunk(len(self._buffer)))
 
@@ -970,6 +977,7 @@ class OpenAITranscriptionsAsrStream:
             self._buffer_topic_epoch = topic_epoch
             self._buffer_ambient_enabled = ambient_enabled
             self._buffer_ambient_gen = ambient_gen
+            self._buffer_is_backfill = bool(is_backfill)
 
         frame_w_end = max(0, capture_wall_ms)
         frame_w_start = max(0, frame_w_end - frame_dur_ms) if frame_w_end > 0 else 0
@@ -1022,7 +1030,16 @@ class OpenAITranscriptionsAsrStream:
         if self._owned_client is not None:
             await self._owned_client.aclose()
             self._owned_client = None
-        await self._event_queue.put(None)
+        # R2-P2-06: Never deadlock teardown if the bounded event queue is full and consumer is cancelled.
+        while True:
+            try:
+                self._event_queue.put_nowait(None)
+                break
+            except asyncio.QueueFull:
+                try:
+                    self._event_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
 
 
 class OpenAITranscriptionsAsrProvider:

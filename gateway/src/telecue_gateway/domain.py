@@ -47,6 +47,7 @@ class Utterance(BaseModel):
     session_id: str
     text: str
     speaker: SpeakerRole = "uncertain"
+    speaker_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     track: AudioTrack = "mic"
     capture_start_wall_ms: int = Field(default=0, ge=0)
     capture_wall_ms: int = Field(default=0, ge=0)
@@ -54,6 +55,7 @@ class Utterance(BaseModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     is_final: bool = True
+    is_backfill: bool = False
     revision: int = Field(default=1, ge=1)
     stability: float = Field(default=1.0, ge=0.0, le=1.0)
 

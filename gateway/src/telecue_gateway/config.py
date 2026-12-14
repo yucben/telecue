@@ -94,6 +94,7 @@ class GatewaySettings(BaseSettings):
     memory_db_path: str = ".data/gateway.db"
     memory_vault_dir: str = ".data/vault"
     episode_silence_archive_ms: int = Field(default=10000, ge=500, le=120000)
+    speaker_onnx_model_path: str = ""
 
     @model_validator(mode="after")
     def _validate_routing_boundaries(self) -> GatewaySettings:

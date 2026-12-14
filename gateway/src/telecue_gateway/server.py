@@ -10,6 +10,7 @@ from telecue_gateway.fast_cue import FastCueConfig
 from telecue_gateway.memory_agent import OpenAIMemoryAgentModel
 from telecue_gateway.memory_vault import MemoryVault
 from telecue_gateway.privacy import install_transport_log_redaction
+from telecue_gateway.speaker import build_speaker_backend
 from telecue_gateway.providers import (
     DashScopeParaformerAsrProvider,
     MockAsrProvider,
@@ -111,6 +112,8 @@ def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
         else None
     )
 
+    speaker_backend = build_speaker_backend(cfg.speaker_onnx_model_path)
+
     return create_app(
         asr_provider=asr_provider,
         llm_provider=llm_provider,
@@ -127,6 +130,7 @@ def build_runtime_app(settings: GatewaySettings | None = None) -> FastAPI:
         memory_vault=vault,
         memory_agent_model=memory_agent_model,
         episode_silence_archive_ms=cfg.episode_silence_archive_ms,
+        speaker_backend=speaker_backend,
     )
 
 

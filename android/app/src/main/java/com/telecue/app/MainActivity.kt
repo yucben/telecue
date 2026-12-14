@@ -252,7 +252,11 @@ fun TelecueShellScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = statusBanner(liveUi.session),
+                    text = statusBanner(
+                        liveUi.session,
+                        liveUi.recoveredPausedSessionId,
+                        liveUi.willAutoResumeOnClear,
+                    ),
                     color = if (liveUi.session.pauseReason == PauseReason.SYSTEM_INTERRUPTED) {
                         AccentAmber
                     } else {
@@ -263,6 +267,8 @@ fun TelecueShellScreen(
                 )
                 val connStatus = when {
                     liveUi.connected -> "网关已连接（实时收音中） · ${endpointCfg.wsUrl}"
+                    liveUi.reconnecting && liveUi.diskSpoolBytes > 0L ->
+                        "弱网重连中（Keystore 加密离线缓冲 ${liveUi.bufferedAudioBytes / 1024} KB / 64 MB）"
                     liveUi.reconnecting -> "弱网重连中（内存缓存 ${liveUi.bufferedAudioBytes / 1024} KB）"
                     gatewayOnline == true -> "网关在线（待命，点「开始会话」开启收音） · ${endpointCfg.wsUrl}"
                     gatewayOnline == false -> "网关不可达 · ${endpointCfg.wsUrl}"
@@ -361,13 +367,18 @@ fun TelecueShellScreen(
                             OutlinedButton(
                                 onClick = {
                                     container.appScope.launch {
-                                        container.sessionController.setAmbientAutoEnabled(!liveUi.ambientAutoEnabled)
+                                        container.toggleAmbientModeFromUi(!liveUi.ambientAutoEnabled)
                                     }
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
+                                val ambientLabel = when {
+                                    liveUi.ambientAutoEnabled -> "常驻思考：开启"
+                                    liveUi.ambientSnoozeUntilMs != null -> "常驻思考：静音15m"
+                                    else -> "常驻思考：静音"
+                                }
                                 Text(
-                                    text = if (liveUi.ambientAutoEnabled) "常驻思考：开启" else "常驻思考：静音",
+                                    text = ambientLabel,
                                     color = if (liveUi.ambientAutoEnabled) AccentCyan else TextMuted,
                                     fontSize = 12.sp,
                                 )
@@ -1140,7 +1151,7 @@ private fun SellerProfileAndGatewayEditor(
             Text("保存 Seller Profile（持久化到 Room）")
         }
 
-        Text("本地 Owner 声纹录入（Shadow 模式）", color = AccentCyan, fontWeight = FontWeight.Bold)
+        Text("Owner 声纹录入（默认本地，同步绑定当前网关）", color = AccentCyan, fontWeight = FontWeight.Bold)
         Text(enrollmentState.statusMessage, color = TextMuted, fontSize = 13.sp)
         if (enrollmentState.enrolling) {
             LinearProgressIndicator(
@@ -1190,12 +1201,21 @@ private fun SellerProfileAndGatewayEditor(
     }
 }
 
-fun statusBanner(state: SessionState): String =
+fun statusBanner(
+    state: SessionState,
+    recoveredPausedSessionId: String? = null,
+    willAutoResumeOnClear: Boolean = false,
+): String =
     when (state.status) {
         SessionStatus.IDLE -> "待命（手机麦优先，兼容蓝牙耳机）"
         SessionStatus.ACTIVE -> "监听中 · Session Active"
         SessionStatus.PAUSED -> when (state.pauseReason) {
-            PauseReason.SYSTEM_INTERRUPTED -> "系统通话/语音占用已自动暂停 · 请手动恢复"
+            PauseReason.SYSTEM_INTERRUPTED ->
+                when {
+                    recoveredPausedSessionId != null -> "进程重启已安全暂停 · 请手动恢复"
+                    willAutoResumeOnClear -> "通话/语音占用已暂停 · 结束后 2 秒自动恢复（异常时请手动恢复）"
+                    else -> "通话/语音占用已暂停 · 占用解除后请手动恢复"
+                }
             else -> "已手动暂停"
         }
         SessionStatus.ENDED -> "会话已结束 · 可查看复盘"

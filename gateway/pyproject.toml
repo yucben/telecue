@@ -11,6 +11,8 @@ dependencies = [
     "httpx>=0.28.0",
     "websockets>=13.1",
     "av>=13.1.0",
+    "numpy>=2.0.0",
+    "onnxruntime>=1.19.0",
 ]
 
 [project.optional-dependencies]

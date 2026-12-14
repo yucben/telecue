@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import re
@@ -14,6 +14,7 @@ from telecue_gateway.domain import (
     InsightCardEnvelope,
     InsightKind,
     SellerProfile,
+    SpeakerRole,
     Utterance,
 )
 from telecue_gateway.policy import (
@@ -125,6 +126,7 @@ class _TransmittedAudioSpan:
     topic_epoch: int
     ambient_enabled: bool = True
     ambient_gen: int = 1
+    is_backfill: bool = False
 
 
 class TrackTimelineMapper:
@@ -151,6 +153,7 @@ class TrackTimelineMapper:
         topic_epoch: int,
         ambient_enabled: bool = True,
         ambient_gen: int = 1,
+        is_backfill: bool = False,
     ) -> None:
         if pcm_byte_len <= 0:
             return
@@ -171,6 +174,7 @@ class TrackTimelineMapper:
                 topic_epoch=topic_epoch,
                 ambient_enabled=ambient_enabled,
                 ambient_gen=ambient_gen,
+                is_backfill=is_backfill,
             )
         )
         while len(dq) > self._max_spans:
@@ -178,7 +182,7 @@ class TrackTimelineMapper:
             if evicted.stream_end_ms > self._evicted_up_to_ms[track]:
                 self._evicted_up_to_ms[track] = evicted.stream_end_ms
 
-    def resolve_interval(
+    def resolve_interval_v3(
         self,
         *,
         track: AudioTrack,
@@ -187,14 +191,14 @@ class TrackTimelineMapper:
         fallback_now_ms: int,
         current_topic_epoch: int,
         is_final: bool = True,
-    ) -> tuple[int, int, int, bool, int]:
+    ) -> tuple[int, int, int, bool, int, bool]:
         if is_final and asr_end_ms > self._asr_completed_ms[track]:
             self._asr_completed_ms[track] = asr_end_ms
 
         dur = max(0, asr_end_ms - asr_start_ms)
         # B14 / B27: If any part of [asr_start_ms, asr_end_ms) was already capacity-evicted, fail closed immediately!
         if asr_start_ms < self._evicted_up_to_ms[track]:
-            return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0
+            return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0, False
 
         dq = self._spans[track]
         eff_end = max(asr_start_ms + 1, asr_end_ms)
@@ -216,14 +220,44 @@ class TrackTimelineMapper:
                 dq.popleft()
 
         if not overlapping:
-            return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0
+            return max(0, fallback_now_ms - dur), fallback_now_ms, 0, False, 0, False
 
         wall_start = overlapping[0].wall_start_ms
         wall_end = overlapping[-1].wall_end_ms
         orig_epoch = min(sp.topic_epoch for sp in overlapping)
         orig_ambient_enabled = all(sp.ambient_enabled for sp in overlapping)
         orig_ambient_gen = overlapping[-1].ambient_gen
-        return wall_start, max(wall_start, wall_end), orig_epoch, orig_ambient_enabled, orig_ambient_gen
+        # R1-P1-2: Treat any utterance overlapping historical backfill frames as backfill so mixed boundaries
+        # in streaming ASR never fire stale live FAST_RESCUE cues or proactive insight popups.
+        orig_is_backfill = any(sp.is_backfill for sp in overlapping)
+        return (
+            wall_start,
+            max(wall_start, wall_end),
+            orig_epoch,
+            orig_ambient_enabled,
+            orig_ambient_gen,
+            orig_is_backfill,
+        )
+
+    def resolve_interval(
+        self,
+        *,
+        track: AudioTrack,
+        asr_start_ms: int,
+        asr_end_ms: int,
+        fallback_now_ms: int,
+        current_topic_epoch: int,
+        is_final: bool = True,
+    ) -> tuple[int, int, int, bool, int]:
+        ws, we, ep, amb, gen, _bf = self.resolve_interval_v3(
+            track=track,
+            asr_start_ms=asr_start_ms,
+            asr_end_ms=asr_end_ms,
+            fallback_now_ms=fallback_now_ms,
+            current_topic_epoch=current_topic_epoch,
+            is_final=is_final,
+        )
+        return ws, we, ep, amb, gen
 
     def mark_completed(self, *, track: AudioTrack, asr_end_ms: int) -> None:
         if asr_end_ms > self._asr_completed_ms[track]:
@@ -262,6 +296,7 @@ class SemanticTurn:
     end_wall_ms: int
     context_version: int
     topic_epoch: int
+    speaker: SpeakerRole = "uncertain"
 
 
 class EpisodeBuffer:
@@ -360,7 +395,14 @@ class EpisodeBuffer:
             if prev_end is not None and (entry.wall_start_ms - prev_end) >= 8_000:
                 lines.append("--- [静音间隔 >=8s：新音频片段开始] ---")
             rel_sec = max(0, (entry.wall_start_ms - base) // 1000)
-            track_label = "耳机媒体" if entry.track == "playback" else "麦克风"
+            if entry.track == "playback":
+                track_label = "耳机媒体"
+            elif entry.speaker == "owner":
+                track_label = "麦克风/机主"
+            elif entry.speaker == "interlocutor":
+                track_label = "麦克风/对方"
+            else:
+                track_label = "麦克风"
             handled = f"[已提示:{entry.handled_tag}]" if entry.handled_tag else ""
             lines.append(f"[{rel_sec}s][{track_label}]{handled} {entry.text}")
             prev_end = max(prev_end or 0, entry.wall_end_ms)
@@ -402,6 +444,7 @@ class TurnAggregator:
         self._pending_mic: list[tuple[Utterance, int, int, int, int]] = []
         self._settle_task: asyncio.Task[None] | None = None
         self._turn_seq = 0
+        self._max_dispatched_tasks = 8
         self._dispatched_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
@@ -434,8 +477,24 @@ class TurnAggregator:
             # True inter-utterance silence gap (new start minus previous end, NOT end minus end! B09)
             silence_gap_ms = max(0, w_start - prev_end)
             span_ms = max(0, w_end - first_start)
+            # R1-P1-9: Compare against most recent KNOWN speaker in pending turn so short intervening
+            # UNCERTAIN fragments (e.g. INTERLOCUTOR -> UNCERTAIN -> OWNER) never defeat turn splitting!
+            last_known_speaker = next(
+                (
+                    u.speaker
+                    for u, *_ in reversed(self._pending_mic)
+                    if u.speaker in ("owner", "interlocutor")
+                ),
+                None,
+            )
+            speaker_switched = (
+                last_known_speaker is not None
+                and utt.speaker in ("owner", "interlocutor")
+                and last_known_speaker != utt.speaker
+            )
             if (
                 prev_topic != topic_epoch
+                or speaker_switched
                 or silence_gap_ms > self._max_merge_gap_ms
                 or span_ms > self._max_turn_span_ms
             ):
@@ -488,6 +547,12 @@ class TurnAggregator:
         merged_text = "".join(u.text.strip() for u, *_ in items)
         last_utt, _ls, end_wall, ctx_ver, topic_ep = items[-1]
         start_wall = items[0][1]
+        known_speakers = {
+            u.speaker for u, *_ in items if u.speaker in ("owner", "interlocutor")
+        }
+        resolved_speaker: SpeakerRole = (
+            next(iter(known_speakers)) if len(known_speakers) == 1 else "uncertain"
+        )
         turn = SemanticTurn(
             turn_id=f"turn_{self._session_id}_{self._turn_seq}",
             session_id=self._session_id,
@@ -499,8 +564,9 @@ class TurnAggregator:
             end_wall_ms=end_wall,
             context_version=ctx_ver,
             topic_epoch=topic_ep,
+            speaker=resolved_speaker,
         )
-        if not self._closed:
+        if not self._closed and len(self._dispatched_tasks) < self._max_dispatched_tasks:
             task = asyncio.create_task(self._on_mic_turn(turn))
             self._dispatched_tasks.add(task)
             task.add_done_callback(self._dispatched_tasks.discard)
@@ -556,6 +622,13 @@ def classify_turn_stage0(
     # 1) Explicit assistant-addressed voice query ("帮我看...", "这个视频...", "悟出...")
     if _VOICE_QUERY_RE.search(text):
         return "VOICE_QUERY"
+
+    # 1b) If server speaker attribution confirmed the Owner is speaking, never fire FAST_RESCUE on
+    # the Owner's own sales pitch/statements; route post-media or recall questions to VOICE_QUERY instead!
+    if turn.speaker == "owner":
+        if (has_recent_playback or _MEMORY_RECALL_RE.search(text)) and _INTERROGATIVE_RE.search(text):
+            return "VOICE_QUERY"
+        return "STAY_SILENT"
 
     # 2) Commercial objection / discount / pricing ("多少钱？", "太贵了！", "能不能打7折？") BEFORE generic length or media-question fallback (B03/P1)!
     if _has_commercial_signal(text, profile):
@@ -630,7 +703,7 @@ class AttentionRouter:
         self._record_insight_card = record_insight_card_fn
         self._rescue_cooldown_ms = rescue_cooldown_ms
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self._last_rescue_by_epoch: dict[int, int] = {}
+        self._last_rescue_by_epoch: OrderedDict[int, int] = OrderedDict()
 
     def _still_valid(self, turn: SemanticTurn, captured_ambient_gen: int) -> bool:
         enabled, current_gen = self._get_ambient_state()
@@ -709,6 +782,9 @@ class AttentionRouter:
             if last_rescue > 0 and (now_ms - last_rescue) < self._rescue_cooldown_ms:
                 return "STAY_SILENT"
             self._last_rescue_by_epoch[turn.topic_epoch] = now_ms
+            self._last_rescue_by_epoch.move_to_end(turn.topic_epoch)
+            while len(self._last_rescue_by_epoch) > 32:
+                self._last_rescue_by_epoch.popitem(last=False)
             self._episode.mark_handled(turn.utterance_ids, "FAST_RESCUE")
             episode_ctx = self._episode.render_window(
                 max_entries=20,
