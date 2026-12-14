@@ -1,3 +1,10 @@
+## Running & verification
+
+- `gateway/` Python probes and tests run inside `uv`: `cd gateway && uv run --extra dev pytest -q --tb=short` (use `uv run python`, not bare `python3`).
+- Quick local gate (gateway tests + privacy hygiene): `./scripts/verify_all.sh --quick` (or `local_ci.py ticiqi --tier quick`).
+- Full local gate (adds Slice 0 replay + Android unit tests/APK): `./scripts/verify_all.sh` (pass `--rerun-tasks` when forcing uncached Gradle verification).
+- Pre-commit privacy guardrail: `git config core.hooksPath .githooks`.
+
 ## Agent skills
 
 ### Issue tracker
